@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # tram
 
-AI-native, stateless-first full-stack web framework (`v0.3.0`) for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` with `smart-http` high-performance HTTP/1.1 server unification, zero-context `/healthz` & `/readyz` probe bypass, opt-in community LEGO adapters (`validator`, `captcha`, `policy-auth`, `webhook`, `job-queue`, `i18n`, `report`), vertical slices, `@Embed` rolling migrations, 5-layer hardened `/_install` wizard, zero-CDN `/_docs` interactive API documentation, `TRAM001`–`TRAM010` guardrails, tri-mode UI (`html | api | spa`), zero-dependency TypeScript SDK generation (`fetch | uni | taro`), and opt-in MLPS3 / GM-TLCP / PQC compliance.
+AI-native, stateless-first full-stack web framework (`v0.3.0`) for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` with `smart-http` high-performance HTTP/1.1 server unification, zero-context `/healthz` & `/readyz` probe bypass, opt-in community LEGO adapters (`validator`, `captcha`, `authz`, `webhook`, `queue`, `i18n`, `report`), vertical slices, `@Embed` rolling migrations, 5-layer hardened `/_install` wizard, zero-CDN `/_docs` interactive API documentation, `TRAM001`–`TRAM010` guardrails, tri-mode UI (`html | api | spa`), zero-dependency TypeScript SDK generation (`fetch | uni | taro`), and opt-in MLPS3 / GM-TLCP / PQC compliance.
 
 ## Installation
 
@@ -11,7 +11,7 @@ Requires **Lin `>=0.22.0`**.
 ```toml
 [dependencies]
 tram = { pkg = "lin-community/tram", version = "0.3.0" }
-# Opt-in community LEGO adapters (validator, captcha, policy-auth, webhook, job-queue, i18n, report):
+# Opt-in community LEGO adapters (validator, captcha, authz, webhook, queue, i18n, report):
 # tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["starter", "lego"] }
 # Full enterprise presets:
 # tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["pro"] }
@@ -29,9 +29,9 @@ tram = { pkg = "lin-community/tram", version = "0.3.0" }
 - **Opt-In Community LEGO Adapters (Zero Bloat in Core, `--features lego` or per-feature)**:
   - `validator ^0.1.0` (`--features validator`): JSON request validation middleware with multi-error RFC 9457 `422` collection, including China Mobile, **GB 11643-1999** Resident ID, and **GB 32100-2015** USCC rules.
   - `captcha ^0.1.0` (`--features captcha`): Stateless HMAC-SHA256 signed text/math/slider anti-bot challenge middleware with constant-time verification, TTL expiry, and bounded anti-replay `ReplayCache`.
-  - `policy-auth ^0.1.0` (`--features policy-auth`): Multi-tenant RBAC / ABAC / ReBAC policy enforcement middleware with Casbin-style `.conf`/`.csv` loading, atomic hot-reload, and MLPS3 Three-Officer checks.
+  - `authz ^0.1.0` (`--features authz`): Multi-tenant RBAC / ABAC / ReBAC policy enforcement middleware with Casbin-style `.conf`/`.csv` loading, atomic hot-reload, and MLPS3 Three-Officer checks.
   - `webhook ^0.1.0` (`--features webhook`): Standard Webhooks 1.0 HMAC-SHA256 signed outbound dispatch hook (fail-closed SSRF guard, retry backoff, per-endpoint circuit breaker, DLQ) + inbound signature verification middleware.
-  - `job-queue ^0.1.0` (`--features job-queue`, included in `jobs`): `JobBroker` DIP background job enqueue/dedup (`UniqueKey` TTL)/priority/delay/retry/DLQ adapter.
+  - `queue ^0.1.0` (`--features queue`, included in `jobs`): `JobBroker` DIP background job enqueue/dedup (`UniqueKey` TTL)/priority/delay/retry/DLQ adapter.
   - `i18n ^0.1.0` (`--features i18n`): RFC 9110 `Accept-Language` (`q`-weight + BCP-47 fallback chain) locale negotiation middleware stamping `Content-Language` & `Vary: Accept-Language` with CLDR plural & named interpolation helpers.
   - `report ^0.1.0` (`--features report`): Declarative enterprise BI report export route helper (`ReportExportHandler`) rendering XLSX (with OWASP formula-injection neutralization), PDF, HTML/SVG, and Table reports with grouping, exact `decimal` aggregations, and pagination.
 - **5-Layer Hardened `/_install` Setup Wizard**: Graphical + Sans-IO JSON 5-step installer (`GET /_install`, `POST /_install/{check,test-db,configure,migrate,finish}`) with CSPRNG one-time Bootstrap Token, HMAC-SHA256 signed external `install.lock` (permanent `404` fuse + fail-closed tamper detection), per-response CSPRNG script/style CSP `nonce`, Argon2id admin setup, `@Embed` rolling SQL migrations, and genesis audit logging.

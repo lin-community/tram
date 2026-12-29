@@ -1,16 +1,16 @@
-//! Opt-in distributed background job queue adapter (`--features job-queue`) powered by `dep_job_queue`.
+//! Opt-in distributed background job queue adapter (`--features queue`) powered by `dep_queue`.
 //!
-//! Bridges `tram.data.JobEnvelope` and `RequestContext` into `job_queue.JobBroker` (Memory/Redis/SQL)
+//! Bridges `tram.data.JobEnvelope` and `RequestContext` into `queue.JobBroker` (Memory/Redis/SQL)
 //! with priority queues, delayed `runAtMs`, `UniqueKey` TTL deduplication, retries, DLQ, and stats.
 
-@file:When(BuildTarget.Feature("job-queue"))
+@file:When(BuildTarget.Feature("queue"))
 
-import dep_job_queue as jq
+import dep_queue as jq
 import std.strings
 import tram.core as tcore
 import tram.data as tdata
 
-/// Adapter bridging `tram` domain jobs & `JobEnvelope` into any `job_queue.JobBroker` DIP backend.
+/// Adapter bridging `tram` domain jobs & `JobEnvelope` into any `queue.JobBroker` DIP backend.
 pub struct JobQueueAdapter {
 	broker: dyn jq.JobBroker
 	defaultQueue: String
@@ -22,12 +22,12 @@ fun MapJobErr(err: jq.JobError) -> tcore.TramError {
 		.InvalidJob => tcore.TramError.BadRequest("JOB_INVALID", err.ToString())
 		.NotFound => tcore.TramError.NotFound("JOB_NOT_FOUND", err.ToString())
 		.QueueFull => tcore.TramError.TooManyRequests(err.ToString(), 5)
-		_ => tcore.TramError.Internal("JOB_QUEUE_ERROR", err.ToString())
+		_ => tcore.TramError.Internal("QUEUE_ERROR", err.ToString())
 	}
 }
 
 def JobQueueAdapter {
-	/// Creates a `JobQueueAdapter` backed by any `job_queue.JobBroker` implementation.
+	/// Creates a `JobQueueAdapter` backed by any `queue.JobBroker` implementation.
 	pub fun New(broker: dyn jq.JobBroker, defaultQueue: String) -> JobQueueAdapter {
 		let q = if defaultQueue.Trim().Len() > 0 {
 			defaultQueue.Trim()

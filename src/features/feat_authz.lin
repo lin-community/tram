@@ -1,9 +1,9 @@
-//! Opt-in RBAC / Multi-Tenant Domain / ABAC / ReBAC policy enforcement adapter (`--features policy-auth`)
-//! powered by `dep_policy_auth` with atomic hot-reload and MLPS3 Three-Officer separation checks.
+//! Opt-in RBAC / Multi-Tenant Domain / ABAC / ReBAC policy enforcement adapter (`--features authz`)
+//! powered by `dep_authz` with atomic hot-reload and MLPS3 Three-Officer separation checks.
 
-@file:When(BuildTarget.Feature("policy-auth"))
+@file:When(BuildTarget.Feature("authz"))
 
-import dep_policy_auth as policy_auth
+import dep_authz as authz
 import tram.core as tcore
 import tram.security as tsec
 import tram.web as tweb
@@ -26,9 +26,9 @@ const DEFAULT_POLICY_MODEL_CONF: String = """
 	m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && r.act == p.act
 	"""
 
-/// Bridges `policy-auth`'s hot-reloadable `Enforcer` onto `tram`'s `RequestContext` & `TramMiddleware`.
+/// Bridges `authz`'s hot-reloadable `Enforcer` onto `tram`'s `RequestContext` & `TramMiddleware`.
 pub struct PolicyAuthBridge {
-	enforcer: policy_auth.Enforcer
+	enforcer: authz.Enforcer
 	enforceThreeOfficer: Bool
 }
 
@@ -39,9 +39,9 @@ def PolicyAuthBridge {
 		policiesCsv: String,
 		enforceThreeOfficer: Bool,
 	) -> PolicyAuthBridge ! tcore.TramError {
-		let enf = match policy_auth.Enforcer.FromConfAndCsv(modelConf, policiesCsv) {
+		let enf = match authz.Enforcer.FromConfAndCsv(modelConf, policiesCsv) {
 			.Ok(e) => e
-			.Err(e) => return .Err(tcore.TramError.InvalidConfig("POLICY_AUTH_INIT", e.ToString()))
+			.Err(e) => return .Err(tcore.TramError.InvalidConfig("AUTHZ_INIT", e.ToString()))
 		}
 		.Ok(PolicyAuthBridge{ enforcer: enf; enforceThreeOfficer: enforceThreeOfficer })
 	}
@@ -51,16 +51,16 @@ def PolicyAuthBridge {
 		PolicyAuthBridge.FromConfAndCsv(DEFAULT_POLICY_MODEL_CONF, policiesCsv, enforceThreeOfficer)
 	}
 
-	/// Wraps an already-constructed `policy_auth.Enforcer`.
-	pub fun FromEnforcer(enforcer: policy_auth.Enforcer, enforceThreeOfficer: Bool) -> PolicyAuthBridge {
+	/// Wraps an already-constructed `authz.Enforcer`.
+	pub fun FromEnforcer(enforcer: authz.Enforcer, enforceThreeOfficer: Bool) -> PolicyAuthBridge {
 		PolicyAuthBridge{ enforcer: enforcer; enforceThreeOfficer: enforceThreeOfficer }
 	}
 
-	/// Atomically reloads CSV policies on the underlying `policy_auth.Enforcer`.
+	/// Atomically reloads CSV policies on the underlying `authz.Enforcer`.
 	pub fun ReloadCsv(self, policiesCsv: String) -> I64 ! tcore.TramError {
 		match self.enforcer.ReloadCsv(policiesCsv) {
 			.Ok(ver) => .Ok(ver)
-			.Err(e) => .Err(tcore.TramError.InvalidConfig("POLICY_AUTH_RELOAD", e.ToString()))
+			.Err(e) => .Err(tcore.TramError.InvalidConfig("AUTHZ_RELOAD", e.ToString()))
 		}
 	}
 
@@ -70,14 +70,14 @@ def PolicyAuthBridge {
 	}
 
 	/// Enforces RBAC/ABAC/ReBAC policy for the authenticated principal in `ctx`, returning the full
-	/// `policy_auth.AuthDecision` on allow or `401`/`403` `TramError` on deny.
+	/// `authz.AuthDecision` on allow or `401`/`403` `TramError` on deny.
 	pub fun EnforceContext(
 		self,
 		ctx: dyn tcore.RequestContext,
 		object: String,
 		action: String,
 		requiredRelation: String,
-	) -> policy_auth.AuthDecision ! tcore.TramError {
+	) -> authz.AuthDecision ! tcore.TramError {
 		let actor = match ctx.Actor() {
 			.Some(p) => p
 			.None => return .Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "tram: authentication required"))
@@ -92,7 +92,7 @@ def PolicyAuthBridge {
 		} else {
 			tcore.DEFAULT_TENANT_ID
 		}
-		let req = policy_auth.AuthRequest{
+		let req = authz.AuthRequest{
 			subject: actor.subjectId
 			domain: dom
 			object: object
@@ -101,12 +101,12 @@ def PolicyAuthBridge {
 		}
 		let dec = match self.enforcer.Enforce(req) {
 			.Ok(d) => d
-			.Err(e) => return .Err(tcore.TramError.PolicyDenied("POLICY_AUTH_ERROR", e.ToString()))
+			.Err(e) => return .Err(tcore.TramError.PolicyDenied("AUTHZ_ERROR", e.ToString()))
 		}
 		if !dec.allowed {
 			return .Err(tcore.TramError.PolicyDenied(
 				"POLICY_DENIED",
-				"tram: policy-auth denied '" + action + "' on '" + object + "': " + dec.reason,
+				"tram: authz denied '" + action + "' on '" + object + "': " + dec.reason,
 			))
 		}
 		.Ok(dec)

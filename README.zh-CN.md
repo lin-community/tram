@@ -2,7 +2,7 @@
 
 # tram
 
-面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` 的 AI-Native 无状态全栈 Web 框架（`v0.3.0`），内置 `smart-http` 高性能 HTTP/1.1 服务端统一接入、`/healthz` & `/readyz` 零上下文快速旁路、按需启用的社区乐高适配器（`validator`、`captcha`、`policy-auth`、`webhook`、`job-queue`、`i18n`、`report`）、纵向切片、`@Embed` 滚动迁移、5 层纵深安全 `/_install` 安装向导、零 CDN `/_docs` 交互式 API 文档、`TRAM001`–`TRAM010` 静态护栏、三态前端（`html | api | spa`）、零依赖 TypeScript SDK 生成器（`fetch | uni | taro`）以及按需裁剪的三级等保 / 国密 TLCP / 抗量子合规基座。
+面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` 的 AI-Native 无状态全栈 Web 框架（`v0.3.0`），内置 `smart-http` 高性能 HTTP/1.1 服务端统一接入、`/healthz` & `/readyz` 零上下文快速旁路、按需启用的社区乐高适配器（`validator`、`captcha`、`authz`、`webhook`、`queue`、`i18n`、`report`）、纵向切片、`@Embed` 滚动迁移、5 层纵深安全 `/_install` 安装向导、零 CDN `/_docs` 交互式 API 文档、`TRAM001`–`TRAM010` 静态护栏、三态前端（`html | api | spa`）、零依赖 TypeScript SDK 生成器（`fetch | uni | taro`）以及按需裁剪的三级等保 / 国密 TLCP / 抗量子合规基座。
 
 ## 安装
 
@@ -11,7 +11,7 @@
 ```toml
 [dependencies]
 tram = { pkg = "lin-community/tram", version = "0.3.0" }
-# 按需启用社区乐高适配器（validator, captcha, policy-auth, webhook, job-queue, i18n, report）：
+# 按需启用社区乐高适配器（validator, captcha, authz, webhook, queue, i18n, report）：
 # tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["starter", "lego"] }
 # 全栈 / 合规预设：
 # tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["pro"] }
@@ -29,9 +29,9 @@ tram = { pkg = "lin-community/tram", version = "0.3.0" }
 - **按需启用社区乐高适配器（核心零膨胀，`--features lego` 或按单特性按需开启）**：
   - `validator ^0.1.0`（`--features validator`）：JSON 请求载荷校验中间件，收集多字段 RFC 9457 `422` 错误，内置中国大陆手机号、**GB 11643-1999** 身份证与 **GB 32100-2015** 统一社会信用代码校验。
   - `captcha ^0.1.0`（`--features captcha`）：无状态 HMAC-SHA256 签名字符/算术/滑块反爬虫中间件，支持常数时间校验、TTL 过期与有界 `ReplayCache` 防重放。
-  - `policy-auth ^0.1.0`（`--features policy-auth`）：多租户 RBAC / ABAC / ReBAC 策略执行中间件，支持 Casbin 风格 `.conf`/`.csv` 加载、原子热更新与等保三员分离检查。
+  - `authz ^0.1.0`（`--features authz`）：多租户 RBAC / ABAC / ReBAC 策略执行中间件，支持 Casbin 风格 `.conf`/`.csv` 加载、原子热更新与等保三员分离检查。
   - `webhook ^0.1.0`（`--features webhook`）：Standard Webhooks 1.0 HMAC-SHA256 签名出站分发钩子（fail-closed SSRF 防线、指数退避重试、端点熔断、死信队列）与入站验签中间件。
-  - `job-queue ^0.1.0`（`--features job-queue`，已纳入 `jobs`）：基于 `JobBroker` DIP 的后台任务入队、`UniqueKey` TTL 去重、优先级调度、延迟/重试与死信队列适配器。
+  - `queue ^0.1.0`（`--features queue`，已纳入 `jobs`）：基于 `JobBroker` DIP 的后台任务入队、`UniqueKey` TTL 去重、优先级调度、延迟/重试与死信队列适配器。
   - `i18n ^0.1.0`（`--features i18n`）：RFC 9110 `Accept-Language`（`q` 权重 + BCP-47 回退链）语言协商中间件，自动写入 `Content-Language` 与 `Vary: Accept-Language`，支持 CLDR 复数与安全插值。
   - `report ^0.1.0`（`--features report`）：企业级声明式 BI 报表导出路由辅助（`ReportExportHandler`），支持 XLSX（含 OWASP 公式注入中和）、PDF、HTML/SVG 与 Table 四大真实渲染器、分组聚合（精确 `decimal`）与动态分页。
 - **5 层纵深安全 `/_install` 图形化安装向导**：支持 HTML 与 Sans-IO JSON 5 步向导（CSPRNG 一次性 Bootstrap Token、HMAC-SHA256 签名外置 `install.lock` 永久 `404` 熔断、逐响应 CSPRNG script/style CSP `nonce`、Argon2id 强口令、`@Embed` 滚动 SQL 迁移与创世审计日志）。

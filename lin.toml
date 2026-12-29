@@ -14,15 +14,15 @@ entry = "cmd/tram"
 [features]
 default = ["starter"]
 starter = ["smart-http", "db-lindb", "db-postgres", "db-mysql", "orm", "views-html", "views-loom", "openapi", "auth-basic", "audit"]
-lego = ["validator", "captcha", "policy-auth", "webhook", "job-queue", "i18n", "report"]
+lego = ["validator", "captcha", "authz", "webhook", "queue", "i18n", "report"]
 pro = ["starter", "lego", "redis", "s3", "otel", "ck", "jobs", "mcp", "kb", "ai", "ws", "smtp", "report", "micro"]
 gov-pqc = ["starter", "mlps3", "gm-tlcp", "pqc-hybrid"]
 smart-http = ["dep_smart_http"]
 validator = ["dep_validator"]
 captcha = ["dep_captcha"]
-policy-auth = ["dep_policy_auth"]
+authz = ["dep_authz"]
 webhook = ["dep_webhook"]
-job-queue = ["dep_job_queue"]
+queue = ["dep_queue"]
 i18n = ["dep_i18n"]
 db-lindb = ["dep_lindb"]
 db-postgres = ["dep_postgres"]
@@ -39,7 +39,7 @@ redis = ["dep_redis"]
 s3 = ["dep_s3"]
 otel = ["dep_otel"]
 ck = ["dep_clickhouse"]
-jobs = ["dep_cron", "job-queue"]
+jobs = ["dep_cron", "queue"]
 mcp = ["dep_mcp"]
 kb = ["dep_vec_index", "dep_tiktoken", "dep_markdown", "dep_pdf", "dep_xlsx"]
 ai = ["dep_llm", "dep_tiktoken"]
@@ -109,8 +109,8 @@ dep_pqc = { pkg = "lin-community/pqc", version = ">=0.2.1", optional = true }
 dep_smart_http = { pkg = "lin-community/smart-http", version = "^0.1.0", optional = true }
 dep_validator = { pkg = "lin-community/validator", version = "^0.1.0", optional = true }
 dep_captcha = { pkg = "lin-community/captcha", version = "^0.1.0", optional = true }
-dep_policy_auth = { pkg = "lin-community/policy-auth", version = "^0.1.0", optional = true }
+dep_authz = { pkg = "lin-community/authz", version = "^0.1.0", optional = true }
 dep_webhook = { pkg = "lin-community/webhook", version = "^0.1.0", optional = true }
-dep_job_queue = { pkg = "lin-community/job-queue", version = "^0.1.0", optional = true }
+dep_queue = { pkg = "lin-community/queue", version = "^0.1.0", optional = true }
 dep_i18n = { pkg = "lin-community/i18n", version = "^0.1.0", optional = true }
 dep_report = { pkg = "lin-community/report", version = "^0.1.0", optional = true }
