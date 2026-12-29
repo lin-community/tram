@@ -1,0 +1,33 @@
+//! Portable graceful-shutdown drain helper for `TramApp` (works across native, `wasm32-wasi`, and `--bare`).
+
+import std.time
+
+@When(BuildTarget.HAS_THREADS)
+fun WaitForInFlightDrain(app: TramApp, drainTimeout: time.Duration, initialRemaining: I64) -> I64 {
+	var remaining = initialRemaining
+	let waitMs = drainTimeout.AsMillis()
+	if remaining > 0 && waitMs > 0 {
+		var waited: I64 = 0
+		for remaining > 0 && waited < waitMs {
+			time.SleepMillis(5)
+			waited += 5
+			remaining = app.InFlightCount()
+		}
+	}
+	remaining
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun WaitForInFlightDrain(_app: TramApp, _drainTimeout: time.Duration, initialRemaining: I64) -> I64 {
+	initialRemaining
+}
+
+/// Transitions `app` into `Draining` (`/readyz` immediately flips to `503 Service Unavailable`),
+/// waits up to `drainTimeout` for active in-flight requests to finish, then marks `app` `Stopped`.
+/// Returns the number of still-active in-flight requests when draining finished or timed out.
+pub fun DrainTramApp(app: TramApp, drainTimeout: time.Duration) -> I64 {
+	let initial = app.BeginShutdown()
+	let remaining = WaitForInFlightDrain(app, drainTimeout, initial)
+	app.MarkStopped()
+	remaining
+}

@@ -1,0 +1,75 @@
+//! Pure-Lin native `SIGINT`/`SIGTERM` graceful-shutdown watcher for `TramApp` (`Lin 0.22.0-rc.1`).
+//!
+//! Isolated behind `@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && ...)`
+//! so `tram` retains full `wasm32-wasi` and `--bare` target compatibility.
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+
+import core.atomic
+import std.os
+import std.time
+import tram.core as tcore
+
+/// Active `SIGINT`/`SIGTERM` graceful-shutdown watcher handle.
+///
+/// Call `Close()` (e.g. `defer hook.Close()`) when the server exits normally so the
+/// background watcher task exits cleanly and default OS signal handlers are restored.
+pub struct ShutdownHook {
+	sub: os.SignalSubscription
+	doneCh: Channel[Bool]
+	triggered: ^atomic.Bool
+	closed: ^atomic.Bool
+}
+
+def ShutdownHook {
+	/// Returns `true` if `SIGINT` or `SIGTERM` triggered graceful shutdown.
+	pub fun WasTriggered(self) -> Bool {
+		(*self.triggered).Load()
+	}
+}
+
+def ShutdownHook: Close {
+	/// Unsubscribes from OS signals and stops the background watcher task (idempotent).
+	pub fun Close(var self) {
+		if !(*self.closed).CompareExchange(false, true) {
+			return
+		}
+		self.sub.Close()
+		_ = self.doneCh.TrySend(true)
+	}
+}
+
+/// Subscribes to native `SIGINT`/`SIGTERM` via pure-Lin `std.os.ShutdownSignal()`.
+/// When a termination signal arrives, drains `app` up to `drainTimeout` and invokes `onShutdown()`.
+pub fun SpawnShutdownSignalWatcher(
+	app: TramApp,
+	drainTimeout: time.Duration,
+	onShutdown: () -> Unit,
+) -> ShutdownHook ! tcore.TramError {
+	let sub = match os.ShutdownSignal() {
+		.Ok(s) => s
+		.Err(e) => return .Err(tcore.TramError.Internal("SIGNAL_WATCH_FAILED", e.ToString()))
+	}
+	let doneCh = Channel[Bool].New(1)
+	let triggered = box atomic.Bool.New(false)
+	let closed = box atomic.Bool.New(false)
+	let sigCh = sub.ch
+	_ = spawn {
+		select {
+			let sig = <-sigCh {
+				if sig.IsSome() {
+					(*triggered).Store(true)
+					_ = DrainTramApp(app, drainTimeout)
+					onShutdown()
+				}
+			}
+			<-doneCh {}
+		}
+	}
+	.Ok(ShutdownHook{
+		sub: sub
+		doneCh: doneCh
+		triggered: triggered
+		closed: closed
+	})
+}

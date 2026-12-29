@@ -375,4 +375,18 @@ fun TestV03_StdHttpAdapterKeepAliveZeroAndFastProbeBypass(t: ^testing.Test) {
 	t.Equal(apiResp.status, 200, "StdHttpAdapter route -> 200")
 	t.Equal(apiResp.body, #"{"hello":"std"}"#, "StdHttpAdapter route body")
 	t.Equal(stdAdapter.AuthDispatchCount(), 1, "StdHttpAdapter route incremented dispatch count")
+
+	// Verify graceful shutdown drain + pure-Lin OS SIGINT/SIGTERM watcher hook lifecycle.
+	var hook = t.AssertOk(SpawnShutdownSignalWatcher(app, time.Duration.FromMillis(50)) { => })
+	t.Equal(hook.WasTriggered(), false, "shutdown hook not triggered before signal")
+	hook.Close()
+	let remaining = DrainTramApp(app, time.Duration.FromMillis(50))
+	t.Equal(remaining, 0, "DrainTramApp completes with zero in-flight requests")
+	let afterDrainReady = stdAdapter.HandleStdRequest(http.Request{
+		method: "GET"
+		path: "/readyz"
+		headers: Map[String, String].New()
+		body: ""
+	})
+	t.Equal(afterDrainReady.status, 503, "/readyz returns 503 Service Unavailable after DrainTramApp")
 }

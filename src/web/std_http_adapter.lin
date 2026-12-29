@@ -128,6 +128,40 @@ def StdHttpAdapter {
 			.Err(e) => .Err(tcore.TramError.Internal("STD_HTTP_SERVE_FAILED", e.ToString()))
 		}
 	}
+
+	/// Binds `host:port` via `std.http.Server`, registers a native `SIGINT`/`SIGTERM` graceful
+	/// shutdown watcher (when supported by the target), drains `TramApp` up to `shutdownTimeout`,
+	/// closes the listener cleanly, and returns `.Ok(.())` upon signal-initiated shutdown.
+	@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+	pub fun BindAndServeGraceful(
+		self,
+		host: String,
+		port: U16,
+		shutdownTimeout: time.Duration,
+	) -> Unit ! tcore.TramError {
+		let addr = match net.SocketAddr.FromHostPort(host, port) {
+			.Some(a) => a
+			.None => return .Err(tcore.TramError.InvalidConfig("INVALID_BIND_ADDR", "tram: invalid host or port"))
+		}
+		let server = match http.Server.Bind(addr, self.ServerConfig()) {
+			.Ok(s) => s
+			.Err(e) => return .Err(tcore.TramError.Internal("STD_HTTP_BIND_FAILED", e.ToString()))
+		}
+		let srvClose = server
+		var hook = try SpawnShutdownSignalWatcher(self.app, shutdownTimeout) { =>
+			var s = srvClose
+			s.Close()
+		}
+		defer hook.Close()
+		match server.Serve(req => self.HandleStdRequest(req)) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => if hook.WasTriggered() {
+				.Ok(.())
+			} else {
+				.Err(tcore.TramError.Internal("STD_HTTP_SERVE_FAILED", e.ToString()))
+			}
+		}
+	}
 }
 
 /// Converts a `TramResponse` into a `std.http.Response`.

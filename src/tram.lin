@@ -4,201 +4,144 @@
 //! - `tram.core`: `TramError`, `ProblemDetail`, `RequestContext`, `Principal`, `TramConfig`, `RecordMeta`, `TramLogger`, `McpToolAdapter`/`KnowledgeStore`/`AiProvider`
 //! - `tram.security`: `CryptoProfile`, `StandardProfile`, `SessionTokenCodec`, `StatelessTokenCodec`, `PasswordPolicy`, `PolicyEngine`, `AuditSink`, `AuditChain`
 //! - `tram.data`: `StateStore`/`CacheStore`/`RateLimitStore`, `IdempotencyStore`, `DbMigrationExecutor`, `RunEmbeddedMigrations`, `TransactionalOutbox`, `ObjectStorage`, `StorageRegistry`
-//! - `tram.web`: `SafeHtml`, `ViewEngine`, `HtmlViewEngine`, `TramApp`, `RouteMeta`, `ApiSchemaSpec`, `RenderApiDocsHtml`, `BuildOpenApiJsonFull`, TypeScript SDK generator
+//! - `tram.web`: `SafeHtml`, `ViewEngine`, `HtmlViewEngine`, `TramApp`, `RouteMeta`, `ApiSchemaSpec`, `RenderApiDocsHtml`, `BuildOpenApiJsonFull`, TypeScript SDK generator, graceful `SIGINT`/`SIGTERM` shutdown hooks
 //! - `tram.install`: 5-layer hardened `/_install` wizard (`InstallWizard`, `InstallLockStore`, `FileInstallLockStore`, `MemoryInstallLockStore`, `InstallDbAdapter`)
 //! - `tram.features`: opt-in `pro`, `gov-pqc`, and `micro` feature adapters (zero bytes when disabled)
 //!
-//! Root `import tram` provides `VERSION`, `Version()`, and high-frequency `struct`/`enum`/helper re-exports.
-//! Because Lin does not support trait re-exports (`pub import` / trait aliases), import DIP traits directly from
-//! their owning subpackage (e.g. `import tram.core as tcore`, `import tram.security as tsec`).
+//! Root `import tram` re-exports core types, DIP traits, constants, and helpers directly via
+//! explicit same-package `pub import` declarations (`Lin 0.22.0-rc.1`).
 
-import migrate
-import tram.core as tcore
-import tram.data as tdata
-import tram.install as tinst
-import tram.security as tsec
-import tram.web as tweb
+// --- tram.core ---
+pub import tram.core {
+	AiProvider
+	AppEnv
+	AppendOnlyMeta
+	BaseColumnsSql
+	BaseIndexesSql
+	ClientMeta
+	ClientPlatform
+	CryptoProfileKind
+	DEFAULT_TENANT_ID
+	DbDriverKind
+	FieldError
+	KnowledgeStore
+	McpToolAdapter
+	NewRecordMeta
+	OptionalColumnFlags
+	OptionalColumnsSql
+	PROBLEM_JSON_CONTENT_TYPE
+	Principal
+	ProblemDetail
+	RecordMeta
+	RedactSqlLiterals
+	RequestContext
+	SYSTEM_ACTOR_ID
+	TramConfig
+	TramError
+	TramErrorKind
+	TramRequestContext
+	TrustedProxyResolver
+	UiMode
+	UniqueActiveIndexSql
+	VERSION
+	ZeroizeBytes
+}
 
-/// Semantic version of the `tram` framework library aligned with `lin.toml`.
-pub const VERSION: String = tcore.VERSION
+// --- tram.security ---
+pub import tram.security {
+	AssertThreeOfficerSeparation
+	AuditChain
+	AuditEvent
+	AuditSink
+	Base64UrlEncode
+	CryptoProfile
+	PasswordPolicy
+	PolicyEngine
+	SessionTokenCodec
+	StandardProfile
+	StatelessTokenCodec
+}
+
+// --- tram.data ---
+pub import tram.data {
+	BucketRule
+	CacheStore
+	IdempotencyStore
+	JobEnvelope
+	JobQueue
+	LocalObjectStorage
+	ObjectStorage
+	RateLimitStore
+	StateStore
+	StorageRegistry
+}
+
+// --- tram.web ---
+pub import tram.web {
+	AdminPortalStatus
+	ApiDocsConfig
+	ApiSchemaSpec
+	ClampCursorLimit
+	ComposeTramMiddlewares
+	DefaultErrorCodes
+	DefaultSecurityHeaders
+	DrainTramApp
+	EncodeCursor
+	ErrorCodeSpec
+	GenerateAdapter
+	GenerateCspNonce
+	GenerateTsClient
+	GenerateTsTypes
+	HtmlViewEngine
+	InstallRouteHandler
+	RouteMeta
+	SafeHtml
+	SchemaFieldSpec
+	SdkAdapterKind
+	TramApp
+	TramMiddleware
+	TramRequest
+	TramResponse
+	TsDtoSpec
+	TsEndpointSpec
+	TsFieldSpec
+	ViewEngine
+}
+
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub import tram.web { ShutdownHook; SpawnShutdownSignalWatcher }
+
+@When(BuildTarget.HAS_NET)
+pub import tram.web { StdHttpAdapter; StdHttpServerOptions }
+
+@When(BuildTarget.Feature("smart-http"))
+pub import tram.web { SmartHttpTramHandler }
+
+@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+pub import tram.web {
+	SmartHttpAdapter
+	SmartHttpAdapterConfig
+	SmartHttpTlcpHookConfig
+	SmartHttpTlsHookConfig
+}
+
+@When(BuildTarget.Feature("views-loom"))
+pub import tram.web { AdminMetric; RenderAdminMetricCardSafe; RenderLoomAdminPortal }
+
+// --- tram.install ---
+pub import tram.install {
+	EmbeddedInstallDbAdapter
+	InstallDbAdapter
+	InstallLockStore
+	InstallWizard
+	InstallWizardConfig
+	MemoryInstallLockStore
+}
+
+@When(BuildTarget.HAS_FS)
+pub import tram.install { DirInstallDbAdapter; FileInstallLockStore }
 
 /// Returns the semantic version string of `tram`.
 pub fun Version() -> String {
 	VERSION
-}
-
-// --- High-frequency root struct / enum / constant re-exports ---
-pub const PROBLEM_JSON_CONTENT_TYPE: String = tcore.PROBLEM_JSON_CONTENT_TYPE
-pub const DEFAULT_TENANT_ID: String = tcore.DEFAULT_TENANT_ID
-pub const SYSTEM_ACTOR_ID: String = tcore.SYSTEM_ACTOR_ID
-
-pub alias TramErrorKind = tcore.TramErrorKind
-pub alias TramError = tcore.TramError
-pub alias FieldError = tcore.FieldError
-pub alias ProblemDetail = tcore.ProblemDetail
-pub alias AppEnv = tcore.AppEnv
-pub alias UiMode = tcore.UiMode
-pub alias CryptoProfileKind = tcore.CryptoProfileKind
-pub alias DbDriverKind = tcore.DbDriverKind
-pub alias TramConfig = tcore.TramConfig
-pub alias Principal = tcore.Principal
-pub alias ClientPlatform = tcore.ClientPlatform
-pub alias ClientMeta = tcore.ClientMeta
-pub alias TrustedProxyResolver = tcore.TrustedProxyResolver
-pub alias TramRequestContext = tcore.TramRequestContext
-pub alias RecordMeta = tcore.RecordMeta
-pub alias AppendOnlyMeta = tcore.AppendOnlyMeta
-pub alias OptionalColumnFlags = tcore.OptionalColumnFlags
-
-pub alias StandardProfile = tsec.StandardProfile
-pub alias PasswordPolicy = tsec.PasswordPolicy
-pub alias StatelessTokenCodec = tsec.StatelessTokenCodec
-pub alias PolicyEngine = tsec.PolicyEngine
-pub alias AuditEvent = tsec.AuditEvent
-pub alias AuditChain = tsec.AuditChain
-
-pub alias IdempotencyStore = tdata.IdempotencyStore
-pub alias JobEnvelope = tdata.JobEnvelope
-pub alias BucketRule = tdata.BucketRule
-pub alias LocalObjectStorage = tdata.LocalObjectStorage
-pub alias StorageRegistry = tdata.StorageRegistry
-
-pub alias SafeHtml = tweb.SafeHtml
-pub alias HtmlViewEngine = tweb.HtmlViewEngine
-pub alias AdminPortalStatus = tweb.AdminPortalStatus
-pub alias RouteMeta = tweb.RouteMeta
-pub alias TramRequest = tweb.TramRequest
-pub alias TramResponse = tweb.TramResponse
-pub alias TramMiddleware = tweb.TramMiddleware
-pub alias TramApp = tweb.TramApp
-
-@When(BuildTarget.HAS_NET)
-pub alias StdHttpServerOptions = tweb.StdHttpServerOptions
-
-@When(BuildTarget.HAS_NET)
-pub alias StdHttpAdapter = tweb.StdHttpAdapter
-
-@When(BuildTarget.Feature("smart-http"))
-pub alias SmartHttpTramHandler = tweb.SmartHttpTramHandler
-
-@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
-pub alias SmartHttpAdapterConfig = tweb.SmartHttpAdapterConfig
-
-@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
-pub alias SmartHttpTlsHookConfig = tweb.SmartHttpTlsHookConfig
-
-@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
-pub alias SmartHttpTlcpHookConfig = tweb.SmartHttpTlcpHookConfig
-
-@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
-pub alias SmartHttpAdapter = tweb.SmartHttpAdapter
-pub alias SchemaFieldSpec = tweb.SchemaFieldSpec
-pub alias ApiSchemaSpec = tweb.ApiSchemaSpec
-pub alias ErrorCodeSpec = tweb.ErrorCodeSpec
-pub alias ApiDocsConfig = tweb.ApiDocsConfig
-pub alias SdkAdapterKind = tweb.SdkAdapterKind
-pub alias TsFieldSpec = tweb.TsFieldSpec
-pub alias TsDtoSpec = tweb.TsDtoSpec
-pub alias TsEndpointSpec = tweb.TsEndpointSpec
-
-pub alias InstallWizardConfig = tinst.InstallWizardConfig
-pub alias InstallWizard = tinst.InstallWizard
-pub alias MemoryInstallLockStore = tinst.MemoryInstallLockStore
-pub alias EmbeddedInstallDbAdapter = tinst.EmbeddedInstallDbAdapter
-
-@When(BuildTarget.HAS_FS)
-pub alias FileInstallLockStore = tinst.FileInstallLockStore
-
-@When(BuildTarget.HAS_FS)
-pub alias DirInstallDbAdapter = tinst.DirInstallDbAdapter
-
-@When(BuildTarget.Feature("views-loom"))
-pub alias AdminMetric = tweb.AdminMetric
-
-// --- Root convenience forwarders ---
-pub fun NewRecordMeta(tenantId: String, actorId: String, nowMs: I64) -> RecordMeta {
-	tcore.NewRecordMeta(tenantId, actorId, nowMs)
-}
-
-pub fun BaseColumnsSql(dialect: migrate.SqlDialect) -> String {
-	tcore.BaseColumnsSql(dialect)
-}
-
-pub fun OptionalColumnsSql(dialect: migrate.SqlDialect, flags: OptionalColumnFlags) -> String {
-	tcore.OptionalColumnsSql(dialect, flags)
-}
-
-pub fun BaseIndexesSql(dialect: migrate.SqlDialect, tableName: String) -> String ! TramError {
-	tcore.BaseIndexesSql(dialect, tableName)
-}
-
-pub fun UniqueActiveIndexSql(tableName: String, colName: String) -> String ! TramError {
-	tcore.UniqueActiveIndexSql(tableName, colName)
-}
-
-pub fun RedactSqlLiterals(sql: String) -> String {
-	tcore.RedactSqlLiterals(sql)
-}
-
-pub fun ZeroizeBytes(buf: List[U8]) {
-	tcore.ZeroizeBytes(buf)
-}
-
-pub fun Base64UrlEncode(data: Slice[U8]) -> String {
-	tsec.Base64UrlEncode(data)
-}
-
-pub fun AssertThreeOfficerSeparation(roles: List[String]) -> Unit ! TramError {
-	tsec.AssertThreeOfficerSeparation(roles)
-}
-
-pub fun GenerateCspNonce() -> String ! TramError {
-	tweb.GenerateCspNonce()
-}
-
-pub fun DefaultSecurityHeaders(cspNonce: String, enableHsts: Bool) -> Map[String, String] {
-	tweb.DefaultSecurityHeaders(cspNonce, enableHsts)
-}
-
-pub fun EncodeCursor(sortKey: String, id: String) -> String {
-	tweb.EncodeCursor(sortKey, id)
-}
-
-pub fun ClampCursorLimit(requested: I64, defaultLimit: I64, maxLimit: I64) -> I64 {
-	tweb.ClampCursorLimit(requested, defaultLimit, maxLimit)
-}
-
-pub fun DefaultErrorCodes() -> List[ErrorCodeSpec] {
-	tweb.DefaultErrorCodes()
-}
-
-pub fun ComposeTramMiddlewares(finalHandler: tweb.TramHandler, middlewares: List[TramMiddleware]) -> tweb.TramHandler {
-	tweb.ComposeTramMiddlewares(finalHandler, middlewares)
-}
-
-pub fun GenerateTsTypes(dtos: List[TsDtoSpec]) -> String {
-	tweb.GenerateTsTypes(dtos)
-}
-
-pub fun GenerateTsClient(endpoints: List[TsEndpointSpec]) -> String {
-	tweb.GenerateTsClient(endpoints)
-}
-
-pub fun GenerateAdapter(kind: SdkAdapterKind) -> String {
-	tweb.GenerateAdapter(kind)
-}
-
-@When(BuildTarget.Feature("views-loom"))
-pub fun RenderAdminMetricCardSafe(title: String, value: String, delta: String) -> SafeHtml {
-	tweb.RenderAdminMetricCardSafe(title, value, delta)
-}
-
-@When(BuildTarget.Feature("views-loom"))
-pub fun RenderLoomAdminPortal(
-	pageTitle: String,
-	metrics: List[AdminMetric],
-	status: AdminPortalStatus,
-	note: String,
-) -> SafeHtml {
-	tweb.RenderLoomAdminPortal(pageTitle, metrics, status, note)
 }

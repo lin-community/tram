@@ -122,6 +122,7 @@ def SmartHttpAdapterConfig {
 /// Live `smart-http` server adapter bridging `TramApp` onto `smart_http.SmartHttpServer`
 /// and implementing `smart_http.HttpServerAdapter`.
 pub struct SmartHttpAdapter {
+	app: TramApp
 	cfg: SmartHttpAdapterConfig
 	handler: SmartHttpTramHandler
 	customizers: List[SmartHttpServerCustomizer]
@@ -144,6 +145,7 @@ def SmartHttpAdapter {
 			cfg.csrfCookieName,
 		)
 		.Ok(SmartHttpAdapter{
+			app: app
 			cfg: cfg
 			handler: handler
 			customizers: []
@@ -267,6 +269,32 @@ def SmartHttpAdapter {
 		try srv.Listen(host, port)
 		self.server = .Some(srv)
 		.Ok(.())
+	}
+
+	/// Starts the bound `SmartHttpServer` and blocks until `SIGINT`/`SIGTERM` arrives (via pure-Lin
+	/// `std.os.ShutdownSignal()`), then drains `TramApp` up to `drainTimeout` and calls `Shutdown()`.
+	@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+	pub fun ServeUntilShutdown(var self, drainTimeout: time.Duration) -> Unit ! smart_http.HttpError {
+		let srv = match self.server {
+			.Some(s) => s
+			.None => return .Err(smart_http.HttpError.InvalidConfig("call Listen before ServeUntilShutdown"))
+		}
+		var s = srv
+		try s.Start()
+		self.server = .Some(s)
+		let doneCh = Channel[Bool].New(1)
+		match SpawnShutdownSignalWatcher(self.app, drainTimeout, => {
+			_ = doneCh.TrySend(true)
+		}) {
+			.Ok(hook0) => {
+				var hook = hook0
+				defer hook.Close()
+				_ = <-doneCh
+				self.Shutdown()
+				.Ok(.())
+			}
+			.Err(_) => self.Serve()
+		}
 	}
 
 	/// Returns `RequestCtxPool` reuse and explicit zeroization telemetry.
