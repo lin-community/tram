@@ -1,0 +1,81 @@
+//! Cryptographic performance benchmarks for M3 `gov-pqc` (`gm-tlcp` & `pqc-hybrid`).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.Feature("gm-tlcp") && BuildTarget.Feature("pqc-hybrid"))
+
+import std.testing
+
+@Bench
+fun BenchTramGmSm4Envelope(b: ^testing.Bench) {
+	let gmProf = match GmTlcpProfile.FromMasterSecret("gm-b1", "bench-gm-master-secret-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		gmProf.Close()
+	}
+	let pt = "classified-government-order-record-payload-0123456789abcdef".Bytes()
+	let aad = "tenant:t_gov".Bytes()
+	b.Iter { =>
+		let env = match gmProf.SealEnvelope("gm-b1", pt, aad) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		let out = match gmProf.OpenEnvelope(env, aad) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchTramPqcHybridEnvelope(b: ^testing.Bench) {
+	let pqcProf = match PqcHybridProfile.FromMasterSecret("pqc-b1", "bench-pqc-master-secret-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		pqcProf.Close()
+	}
+	let pt = "post-quantum-protected-order-record-payload-0123456789abcdef".Bytes()
+	let aad = "tenant:t_pqc".Bytes()
+	b.Iter { =>
+		let env = match pqcProf.SealEnvelope("pqc-b1", pt, aad) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		}
+		let out = match pqcProf.OpenEnvelope(env, aad) {
+			.Ok(o) => o
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(out.Len())
+	}
+}
+
+@Bench
+fun BenchTramPqcAuditBatchMlDsa65(b: ^testing.Bench) {
+	let pqcProf = match PqcHybridProfile.FromMasterSecret("pqc-b2", "bench-pqc-audit-secret-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		pqcProf.Close()
+	}
+	let chain = AuditChain.NewBatched(pqcProf, "pqc-b2", 64)
+	let ev = AuditEvent{
+		tenantId: "t_pqc"
+		actorId: "u_aud"
+		action: "orders.approve"
+		resource: "orders"
+		resourceId: "ord_1"
+		outcome: "allow"
+		detail: "batched-pqc"
+	}
+	b.Iter { =>
+		let rec = match chain.Append(ev) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(rec.seq)
+	}
+}

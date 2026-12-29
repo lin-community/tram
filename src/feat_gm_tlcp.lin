@@ -1,0 +1,308 @@
+//! Opt-in Chinese National Cryptography (GM/T 0003/0004/0009/0024) & TLCP 1.1 dual-cert adapter (`--features gm-tlcp`):
+//! - `GmTlcpProfile` implementing `CryptoProfile` DIP: SM3 hash, SM4-128-GCM envelope encryption, SM2 sign/verify (DER), explicit key zeroization
+//! - `TlcpDualCertConfig` enforcing `ECC_SM4_GCM_SM3` (`0xE053`) and distinct signing vs encryption certs/keys
+
+@file:When(BuildTarget.Feature("gm-tlcp"))
+
+import dep_gm as gm
+import dep_tlcp as tlcp
+import std.rand
+import std.strings
+
+struct GmKeyEntry {
+	sm4Key16: List[U8]
+	sm2Priv: gm.Sm2PrivateKey
+	sm2Pub: gm.Sm2PublicKey
+}
+
+struct ResolvedGmKey {
+	kid: String
+	entry: GmKeyEntry
+}
+
+struct GmTlcpProfileState {
+	keys: Map[String, GmKeyEntry]
+	activeKid: String
+	closed: Bool
+}
+
+/// GM/T cryptographic profile implementing `CryptoProfile` DIP:
+/// - Hash: SM3 (GM/T 0004)
+/// - Envelope AEAD: SM4-128-GCM with 96-bit CSPRNG nonce + AAD + `kid` rotation
+/// - Digital signature: SM2 with SM3 (`Sm2DefaultUserId`, GM/T 0009 ASN.1 DER wire encoding)
+/// - Explicit zeroization of SM4 & SM2 private keys on `Close()`
+pub struct GmTlcpProfile {
+	state: ^GmTlcpProfileState
+	lock: TramLock
+}
+
+def GmTlcpProfile {
+	/// Creates a `GmTlcpProfile` with one primary key (`kid`, 16-byte SM4 key, SM2 private key).
+	pub fun New(kid: String, sm4Key16: Slice[U8], sm2Priv: gm.Sm2PrivateKey) -> GmTlcpProfile ! TramError {
+		if kid.Trim().Len() == 0 {
+			return .Err(TramError.InvalidConfig("GM_EMPTY_KID", "tram: GM key id must not be empty"))
+		}
+		if sm4Key16.Len() != 16 {
+			return .Err(TramError.InvalidConfig("GM_INVALID_SM4_KEY", "tram: SM4 key must be exactly 16 bytes"))
+		}
+		let keys = Map[String, GmKeyEntry].New()
+		keys.Set(kid, GmKeyEntry{
+			sm4Key16: CloneSlice(sm4Key16)
+			sm2Priv: sm2Priv
+			sm2Pub: sm2Priv.PublicKey()
+		})
+		let st = box GmTlcpProfileState{ keys: keys; activeKid: kid; closed: false }
+		.Ok(GmTlcpProfile{ state: st; lock: NewTramLock() })
+	}
+
+	/// Derives a deterministic `GmTlcpProfile` from a master secret (`>= 16` bytes) via SM3 domain separation.
+	pub fun FromMasterSecret(kid: String, masterSecret: String) -> GmTlcpProfile ! TramError {
+		if masterSecret.Bytes().Len() < 16 {
+			return .Err(TramError.InvalidConfig("GM_WEAK_SECRET", "tram: GM master secret must be >= 16 bytes"))
+		}
+		let sm4Full = gm.Sm3SumString("tram:gm:sm4:" + kid + ":" + masterSecret)
+		let sm4Key16 = List[U8].WithCapacity(16)
+		var i: I64 = 0
+		for i < 16 {
+			sm4Key16.Push(sm4Full[i])
+			i += 1
+		}
+		let sm2Seed = gm.Sm3SumString("tram:gm:sm2:" + kid + ":" + masterSecret)
+		let sm2Priv = match gm.Sm2PrivateKey.FromBytes(sm2Seed) {
+			.Ok(k) => k
+			.Err(e) => return .Err(TramError.Crypto("GM_SM2_KEY_DERIVE", e.ToString()))
+		}
+		defer {
+			ZeroizeBytes(sm4Full)
+			ZeroizeBytes(sm2Seed)
+		}
+		GmTlcpProfile.New(kid, sm4Key16.AsSlice(), sm2Priv)
+	}
+
+	/// Registers a rotated key under `kid` (older keys remain readable for decryption/verification).
+	pub fun AddKey(
+		self,
+		kid: String,
+		sm4Key16: Slice[U8],
+		sm2Priv: gm.Sm2PrivateKey,
+		makeActive: Bool,
+	) -> Unit ! TramError {
+		if kid.Trim().Len() == 0 || sm4Key16.Len() != 16 {
+			return .Err(TramError.InvalidConfig("GM_INVALID_KEY", "tram: invalid GM rotation key"))
+		}
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		if (*self.state).closed {
+			return .Err(TramError.Crypto("GM_PROFILE_CLOSED", "tram: GmTlcpProfile is closed"))
+		}
+		(*self.state).keys.Set(kid, GmKeyEntry{
+			sm4Key16: CloneSlice(sm4Key16)
+			sm2Priv: sm2Priv
+			sm2Pub: sm2Priv.PublicKey()
+		})
+		if makeActive {
+			(*self.state).activeKid = kid
+		}
+		.Ok(.())
+	}
+
+	/// Explicitly zeroizes all SM4 keys and SM2 private keys and closes the profile.
+	pub fun Close(self) {
+		let lock = self.lock
+		LockTram(lock)
+		for k in (*self.state).keys.Keys() {
+			if let .Some(ent) = (*self.state).keys.Get(k) {
+				ZeroizeBytes(ent.sm4Key16)
+				var priv = ent.sm2Priv
+				priv.Zeroize()
+			}
+		}
+		(*self.state).keys.Clear()
+		(*self.state).closed = true
+		UnlockTram(lock)
+	}
+
+	fun LookupKey(self, keyId: String) -> ResolvedGmKey ! TramError {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		if (*self.state).closed {
+			return .Err(TramError.Crypto("GM_PROFILE_CLOSED", "tram: GmTlcpProfile is closed"))
+		}
+		let kid = if keyId.Len() > 0 {
+			keyId
+		} else {
+			(*self.state).activeKid
+		}
+		match (*self.state).keys.Get(kid) {
+			.Some(e) => .Ok(ResolvedGmKey{ kid: kid; entry: e })
+			.None => .Err(TramError.Crypto("GM_UNKNOWN_KID", "tram: unknown GM key id: " + kid))
+		}
+	}
+}
+
+def GmTlcpProfile: CryptoProfile {
+	pub fun ProfileName(self) -> String {
+		"gm-tlcp"
+	}
+
+	pub fun Hash(self, data: Slice[U8]) -> List[U8] {
+		gm.Sm3Sum(CloneSlice(data))
+	}
+
+	pub fun SealEnvelope(self, keyId: String, plaintext: Slice[U8], aad: Slice[U8]) -> EnvelopeCipher ! TramError {
+		let resolved = try self.LookupKey(keyId)
+		let nonce = match rand.Bytes(12) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+		}
+		let ct = match gm.Sm4GcmSealChecked(resolved.entry.sm4Key16, nonce, CloneSlice(plaintext), CloneSlice(aad)) {
+			.Ok(c) => c
+			.Err(e) => return .Err(TramError.Crypto("SM4_GCM_SEAL_FAILED", e.ToString()))
+		}
+		.Ok(EnvelopeCipher{
+			kid: resolved.kid
+			alg: "SM4-128-GCM"
+			nonce: nonce
+			ciphertext: ct
+		})
+	}
+
+	pub fun OpenEnvelope(self, cipher: EnvelopeCipher, aad: Slice[U8]) -> List[U8] ! TramError {
+		if cipher.alg != "SM4-128-GCM" {
+			return .Err(TramError.Crypto("GM_ALG_MISMATCH", "tram: expected SM4-128-GCM envelope"))
+		}
+		if cipher.nonce.Len() != 12 {
+			return .Err(TramError.Crypto("GM_INVALID_NONCE", "tram: SM4-GCM nonce must be 12 bytes"))
+		}
+		let resolved = try self.LookupKey(cipher.kid)
+		match gm.Sm4GcmOpenChecked(resolved.entry.sm4Key16, cipher.nonce, cipher.ciphertext, CloneSlice(aad)) {
+			.Ok(pt) => .Ok(pt)
+			.Err(e) => .Err(TramError.Crypto("SM4_GCM_OPEN_FAILED", e.ToString()))
+		}
+	}
+
+	pub fun Sign(self, keyId: String, msg: Slice[U8]) -> List[U8] ! TramError {
+		let resolved = try self.LookupKey(keyId)
+		let sig = match gm.Sm2SignChecked(resolved.entry.sm2Priv, gm.Sm2DefaultUserId(), CloneSlice(msg)) {
+			.Ok(s) => s
+			.Err(e) => return .Err(TramError.Crypto("SM2_SIGN_FAILED", e.ToString()))
+		}
+		.Ok(sig.ToDerBytes())
+	}
+
+	pub fun Verify(self, keyId: String, msg: Slice[U8], sig: Slice[U8]) -> Bool ! TramError {
+		let resolved = try self.LookupKey(keyId)
+		let parsed = match gm.Sm2Signature.FromDerBytes(CloneSlice(sig)) {
+			.Ok(s) => s
+			.Err(_) => return .Ok(false)
+		}
+		.Ok(gm.Sm2Verify(resolved.entry.sm2Pub, gm.Sm2DefaultUserId(), CloneSlice(msg), parsed))
+	}
+}
+
+/// Fail-closed TLCP 1.1 (GM/T 0024) dual-certificate configuration enforcing:
+/// 1. `ECC_SM4_GCM_SM3` (`0xE053`) AEAD cipher suite present
+/// 2. Separate signing cert/key and encryption cert/key (rejects reused cert or reused private key)
+/// 3. Valid 32-byte SM2 private keys
+pub struct TlcpDualCertConfig {
+	pub signCertDer: List[U8]
+	pub signKey: List[U8]
+	pub encCertDer: List[U8]
+	pub encKey: List[U8]
+	pub rootCasDer: List[List[U8]] = []
+	pub serverName: String = ""
+	pub requireClientAuth: Bool = false
+	pub suites: List[tlcp.TlcpSuite] = [.EccSm4GcmSm3]
+}
+
+def TlcpDualCertConfig {
+	/// Strictly validates dual-cert separation, SM2 private keys, and `ECC_SM4_GCM_SM3` (`0xE053`) suite policy.
+	pub fun Validate(self) -> Unit ! TramError {
+		if self.signCertDer.Len() == 0 || self.encCertDer.Len() == 0 {
+			return .Err(TramError.InvalidConfig("TLCP_MISSING_CERT", "tram: TLCP requires both signing and encryption certificates"))
+		}
+		if self.signKey.Len() != 32 || self.encKey.Len() != 32 {
+			return .Err(TramError.InvalidConfig("TLCP_INVALID_KEY_LEN", "tram: TLCP SM2 private keys must be 32 bytes"))
+		}
+		if BytesEqualList(self.signCertDer, self.encCertDer) {
+			return .Err(TramError.InvalidConfig(
+				"TLCP_DUAL_CERT_IDENTICAL",
+				"tram: TLCP signing cert and encryption cert MUST be distinct (GM/T 0024)",
+			))
+		}
+		if BytesEqualList(self.signKey, self.encKey) {
+			return .Err(TramError.InvalidConfig(
+				"TLCP_DUAL_KEY_IDENTICAL",
+				"tram: TLCP signing key and encryption key MUST be distinct",
+			))
+		}
+		if let .Err(e) = gm.Sm2PrivateKey.FromBytes(self.signKey) {
+			return .Err(TramError.InvalidConfig("TLCP_INVALID_SIGN_KEY", e.ToString()))
+		}
+		if let .Err(e) = gm.Sm2PrivateKey.FromBytes(self.encKey) {
+			return .Err(TramError.InvalidConfig("TLCP_INVALID_ENC_KEY", e.ToString()))
+		}
+		var hasGcm = false
+		var i: I64 = 0
+		for i < self.suites.Len() {
+			if self.suites[i] == .EccSm4GcmSm3 {
+				hasGcm = true
+				break
+			}
+			i += 1
+		}
+		if !hasGcm {
+			return .Err(TramError.InvalidConfig("TLCP_GCM_SUITE_REQUIRED", "tram: TLCP must enable ECC_SM4_GCM_SM3 (0xE053)"))
+		}
+		.Ok(.())
+	}
+
+	/// Builds a validated `tlcp.TlcpServerConfig` ready for `TlcpServerHandshake` / `TlcpServer.Accept`.
+	pub fun ToServerConfig(self) -> tlcp.TlcpServerConfig ! TramError {
+		try self.Validate()
+		.Ok(tlcp.TlcpServerConfig{
+			signCertDer: self.signCertDer
+			signKey: self.signKey
+			encCertDer: self.encCertDer
+			encKey: self.encKey
+			suites: self.suites
+			requireClientAuth: self.requireClientAuth
+			clientCas: self.rootCasDer
+		})
+	}
+
+	/// Builds a strict `tlcp.TlcpClientConfig` with certificate verification always enabled (`insecureSkipVerify = false`).
+	pub fun ToClientConfig(rootCasDer: List[List[U8]], serverName: String) -> tlcp.TlcpClientConfig ! TramError {
+		if rootCasDer.Len() == 0 || serverName.Trim().Len() == 0 {
+			return .Err(TramError.InvalidConfig(
+				"TLCP_CLIENT_TRUST_REQUIRED",
+				"tram: TLCP client requires rootCasDer and serverName",
+			))
+		}
+		.Ok(tlcp.TlcpClientConfig{
+			serverName: serverName.Trim()
+			rootCas: rootCasDer
+			suites: [.EccSm4GcmSm3]
+			insecureSkipVerify: false
+		})
+	}
+}
+
+fun BytesEqualList(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var diff: U8 = 0u8
+	var i: I64 = 0
+	for i < a.Len() {
+		diff |= a[i] ^ b[i]
+		i += 1
+	}
+	diff == 0u8
+}
