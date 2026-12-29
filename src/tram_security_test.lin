@@ -1,0 +1,428 @@
+//! All 8 mandatory MLPS3/security regressions, dual-track auth (Cookie+CSRF / Bearer+Refresh replay), WS/SSE TicketStore, and CryptoProfile tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import sql_builder
+import std.testing
+import std.time
+
+@Test
+fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
+	let profile = MakeTestProfile(t)
+	defer {
+		profile.Close()
+	}
+	let clockMs = box 1700000000000
+	let codec = match StatelessTokenCodec.NewWithClock(profile, "k1", "tram-test", 900, 604800, .Some(=> *clockMs)) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let principal = Principal{
+		subjectId: "u_100"
+		tenantId: "t_alpha"
+		roles: ["member"]
+		authMethods: ["pwd", "totp"]
+		sessionId: "s_1"
+	}
+
+	// 1. Missing credentials -> 401 Unauthorized.
+	match AuthenticateDualTrack(codec, "GET", Map[String, String].New(), "tram_session", "tram_csrf") {
+		.Ok(_) => t.Fail("missing credentials must fail with 401")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "missing creds -> Unauthorized")
+	}
+
+	// 2. Forged/tampered access token -> 401 Unauthorized.
+	let pair = match codec.IssuePair(principal) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let forgedHdrs = Map[String, String].New()
+	forgedHdrs.Set("Authorization", "Bearer " + pair.accessToken + "X")
+	match AuthenticateDualTrack(codec, "POST", forgedHdrs, "tram_session", "tram_csrf") {
+		.Ok(_) => t.Fail("tampered bearer token must be rejected")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "tampered token -> Unauthorized")
+	}
+
+	// 3. Valid Bearer track (App / MiniProgram) succeeds on POST without CSRF.
+	let bearerHdrs = Map[String, String].New()
+	bearerHdrs.Set("Authorization", "Bearer " + pair.accessToken)
+	match AuthenticateDualTrack(codec, "POST", bearerHdrs, "tram_session", "tram_csrf") {
+		.Ok(ar) => {
+			t.Equal(ar.track, AuthTrack.BearerToken, "Bearer track detected")
+			t.Equal(ar.principal.subjectId, "u_100", "subject verified")
+			t.Equal(ar.principal.tenantId, "t_alpha", "tenant verified")
+		}
+		.Err(e) => t.Fail("valid bearer failed: " + e.ToString())
+	}
+
+	// 4. Browser Cookie track: GET allowed without CSRF; POST without CSRF rejected (403); POST with valid CSRF allowed; cross-site blocked!
+	let cookieHdrs = Map[String, String].New()
+	cookieHdrs.Set("Cookie", "tram_session=" + pair.accessToken + "; tram_csrf=csrf_token_0123456789abcdef")
+	match AuthenticateDualTrack(codec, "GET", cookieHdrs, "tram_session", "tram_csrf") {
+		.Ok(ar) => t.Equal(ar.track, AuthTrack.BrowserCookie, "Browser cookie GET allowed")
+		.Err(e) => t.Fail("cookie GET failed: " + e.ToString())
+	}
+	match AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
+		.Ok(_) => t.Fail("cookie POST without X-CSRF-Token must fail")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Forbidden, "missing CSRF -> 403 Forbidden")
+	}
+	cookieHdrs.Set("X-CSRF-Token", "csrf_token_0123456789abcdef")
+	cookieHdrs.Set("Sec-Fetch-Site", "same-origin")
+	match AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
+		.Ok(ar) => t.Equal(ar.track, AuthTrack.BrowserCookie, "Browser cookie POST with CSRF allowed")
+		.Err(e) => t.Fail("cookie POST with CSRF failed: " + e.ToString())
+	}
+	cookieHdrs.Set("Sec-Fetch-Site", "cross-site")
+	match AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
+		.Ok(_) => t.Fail("cross-site browser mutation must be rejected")
+		.Err(e) => t.Equal(e.code, "CSRF_CROSS_SITE", "Sec-Fetch-Site cross-site rejected")
+	}
+
+	// 5. Refresh rotation + Replay detection revokes entire token family!
+	let rotated = match codec.RotateRefresh(pair.refreshHash, *clockMs + 1000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("valid refresh rotation failed: " + e.ToString())
+			return
+		}
+	}
+	// Replay of already-consumed old refresh token MUST fail AND revoke the family!
+	match codec.RotateRefresh(pair.refreshHash, *clockMs + 2000) {
+		.Ok(_) => t.Fail("replayed refresh token must be rejected")
+		.Err(e) => t.Equal(e.code, "REFRESH_REPLAY_REVOKED", "replay detected and family revoked")
+	}
+	// Even the newly rotated token in the compromised family MUST now be rejected!
+	match codec.RotateRefresh(rotated.refreshHash, *clockMs + 3000) {
+		.Ok(_) => t.Fail("compromised family token must be rejected after replay")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "family revocation enforced")
+	}
+
+	// 6. Expired access token -> 401 TOKEN_EXPIRED.
+	*clockMs += 901000
+	match codec.VerifyAccess(pair.accessToken) {
+		.Ok(_) => t.Fail("expired access token must be rejected")
+		.Err(e) => t.Equal(e.code, "TOKEN_EXPIRED", "expired token rejected")
+	}
+
+	// 7. MiniProgram WS/SSE single-use short-lived TicketStore.
+	let ts = match TicketStore.New(64, 15000) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ticket = match ts.IssueAt(principal, "ws", 1000) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Wrong purpose rejected (and consumes ticket to prevent probing!).
+	let ticket2 = match ts.IssueAt(principal, "ws", 1000) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match ts.ConsumeAt(ticket2, "sse", 2000) {
+		.Ok(_) => t.Fail("wrong purpose ticket must fail")
+		.Err(e) => t.Equal(e.code, "TICKET_PURPOSE_MISMATCH", "purpose mismatch rejected")
+	}
+	// Valid first consume succeeds; second consume (replay) MUST fail!
+	match ts.ConsumeAt(ticket, "ws", 5000) {
+		.Ok(p) => t.Equal(p.subjectId, "u_100", "WS ticket verified")
+		.Err(e) => t.Fail("valid WS ticket failed: " + e.ToString())
+	}
+	match ts.ConsumeAt(ticket, "ws", 5001) {
+		.Ok(_) => t.Fail("reused WS ticket must be rejected")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "single-use ticket enforced")
+	}
+}
+
+@Test
+fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
+	// 1. @TenantScoped cross-tenant IDOR blocked.
+	let ctxA = MakeTestCtx("tenant_a", ["member"], "web", "1.0.0")
+	match AssertRecordTenant(ctxA, "tenant_a") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("same tenant should pass: " + e.ToString())
+	}
+	match AssertRecordTenant(ctxA, "tenant_b") {
+		.Ok(_) => t.Fail("cross-tenant IDOR must be blocked")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.NotFound, "cross-tenant IDOR returns 404 zero-leak")
+	}
+	let noTenant = MakeTestCtx("", [], "web", "1.0.0")
+	match RequireTenantId(noTenant) {
+		.Ok(_) => t.Fail("missing tenant must be rejected")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.PolicyDenied, "missing tenant -> PolicyDenied")
+	}
+
+	// 2. Default-deny PolicyEngine + Three-Officer mutual exclusion.
+	let engine = PolicyEngine.New(true)
+	engine.Grant("member", "orders", "create", false)
+	engine.Grant("secadmin", "keys", "rotate", true)
+
+	match engine.Authorize(ctxA, "orders", "create") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("granted role should pass: " + e.ToString())
+	}
+	match engine.Authorize(ctxA, "orders", "delete") {
+		.Ok(_) => t.Fail("ungranted action must be default-denied")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.PolicyDenied, "default-deny enforced")
+	}
+
+	// Combining sysadmin + secadmin MUST be rejected!
+	let dualOfficer = MakeTestCtx("tenant_a", ["sysadmin", "secadmin"], "web", "1.0.0")
+	match engine.Authorize(dualOfficer, "keys", "rotate") {
+		.Ok(_) => t.Fail("Three-Officer conflict must be rejected")
+		.Err(e) => t.Equal(e.code, "MLPS3_THREE_OFFICER_CONFLICT", "Three-Officer mutual exclusion enforced")
+	}
+	// Auditor can read audit logs, NEVER mutate audit logs!
+	let auditor = Principal{
+		subjectId: "aud_1"
+		tenantId: "t1"
+		roles: ["auditor"]
+		authMethods: ["totp"]
+		sessionId: "s"
+	}
+	match AuthorizeThreeOfficerAction(auditor, "audit_read") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("auditor audit_read should pass: " + e.ToString())
+	}
+	match AuthorizeThreeOfficerAction(auditor, "audit_mutate") {
+		.Ok(_) => t.Fail("audit_mutate must ALWAYS be denied")
+		.Err(e) => t.Equal(e.code, "AUDIT_IMMUTABLE", "WORM audit immutability enforced")
+	}
+
+	// 3. TRAM001: unprotected POST route without policyName rejected at registration time!
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let dummyHandler: TramHandler = (_c, _b) => .Ok(TramResponse{
+		status: 200
+		contentType: "application/json"
+		headers: Map[String, String].New()
+		body: "{}"
+	})
+	match app.RegisterRoute(
+		RouteMeta{
+			method: "POST"
+			path: "/api/v1/naked"
+			moduleName: "x"
+			handlerName: "x.Naked"
+			policyName: ""
+		},
+		dummyHandler,
+	) {
+		.Ok(_) => t.Fail("TRAM001 must reject unprotected mutation route")
+		.Err(e) => t.Equal(e.code, "TRAM001", "TRAM001 guardrail enforced")
+	}
+
+	// 4. @TenantScoped + @SoftDelete parameterized SQL condition neutralizes SQL injection.
+	let cond = match TenantActiveCond(ctxA) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let built = match sql_builder.SelectBuilder.New().From("orders").Columns(["id"]).Where(cond).Build(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(built.sql.Contains("tenant_id") && built.sql.Contains("$1"), true, "tenant predicate parameterized")
+	t.Equal(built.sql.Contains("deleted_at") && built.sql.Contains("IS NULL"), true, "soft-delete predicate attached")
+	t.Equal(built.params.Len(), 1, "tenant_id passed as bound parameter, never interpolated")
+}
+
+@Test
+fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAuditTamper(t: ^testing.Test) {
+	// 1. RFC 9457 prod leak stripping.
+	let dbErr = TramError.Database(
+		"DB_ERR",
+		"SQLSTATE 42601 syntax error at or near SELECT * FROM _tram_users on 10.0.1.9",
+	)
+	let pdProd = dbErr.ToProblemDetail("/api/v1/orders", "trc_1", true)
+	t.Equal(pdProd.status, 500, "DB error maps to 500")
+	t.Equal(pdProd.detail.Contains("SELECT"), false, "SQL stripped in prod")
+	t.Equal(pdProd.detail.Contains("10.0.1.9"), false, "internal IP stripped in prod")
+	let jsonBody = pdProd.ToJson()
+	t.Equal(jsonBody.Contains(#""trace_id":"trc_1""#), true, "trace_id included")
+
+	// Even 4xx error accidentally containing SQL/secret is stripped in prod!
+	let leaky400 = TramError.BadRequest("BAD_FILTER", "failed query postgres://admin:secret@10.0.0.5/db")
+	let pd400 = leaky400.ToProblemDetail("/api/v1/orders", "trc_2", true)
+	t.Equal(pd400.detail.Contains("postgres://"), false, "DSN stripped from 4xx in prod")
+
+	// 2. Idempotency-Key: 24h replay, 409 mismatch, 409 in-flight Retry-After: 1.
+	let idem = match IdempotencyStore.New(86400000, 1024) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let fp1 = IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":100}"#.Bytes())
+	let fp2 = IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":999}"#.Bytes())
+	let key = "idem_order_0123456789"
+	match idem.BeginAt("t1", key, fp1, 1000) {
+		.Ok(.Proceed) => {}
+		_ => t.Fail("first idempotent request must proceed")
+	}
+	// Concurrent in-flight duplicate -> 409 + Retry-After: 1.
+	match idem.BeginAt("t1", key, fp1, 1001) {
+		.Ok(_) => t.Fail("in-flight duplicate must return 409")
+		.Err(e) => {
+			t.Equal(e.kind, TramErrorKind.Conflict, "in-flight -> 409")
+			t.Equal(e.retryAfterSec, 1, "Retry-After: 1")
+		}
+	}
+	idem.CompleteAt("t1", key, 201, #"{"id":"ord_1"}"#, 1010)
+	// Same key + same fingerprint -> 24h replay!
+	match idem.BeginAt("t1", key, fp1, 5000) {
+		.Ok(.Replay(code, body)) => {
+			t.Equal(code, 201, "replayed status 201")
+			t.Equal(body, #"{"id":"ord_1"}"#, "replayed body matches")
+		}
+		_ => t.Fail("expected cached replay")
+	}
+	// Same key + different fingerprint -> 409 Conflict!
+	match idem.BeginAt("t1", key, fp2, 5001) {
+		.Ok(_) => t.Fail("different payload with same Idempotency-Key must return 409")
+		.Err(e) => t.Equal(e.code, "IDEMPOTENCY_FINGERPRINT_MISMATCH", "fingerprint mismatch -> 409")
+	}
+
+	// 3. 4-layer config precedence & fail-fast ValidateProd().
+	let envMap = Map[String, String].New()
+	envMap.Set("TRAM__SERVER__PORT", "9090")
+	envMap.Set("TRAM__AUTH__JWT_SECRET", "K9#mP2$vL8@nQ4!xR7&wT5^yB3*cF6+zA1")
+	let cliMap = Map[String, String].New()
+	cliMap.Set("server.port", "9443")
+	let loaded = match TramConfig.Load(.Some(#"[app]\#nname = "demo"\#nenv = "prod"\#n[server]\#nport = 8081\#n"#), envMap, cliMap) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("config load failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(loaded.appName, "demo", "TOML layer applied")
+	t.Equal(loaded.port, 9443, "CLI flag overrides TRAM__* env and TOML")
+	match loaded.ValidateProd() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid prod config should pass: " + e.ToString())
+	}
+	t.Equal(loaded.RedactedSummary().Contains("K9#mP2"), false, "RedactedSummary never leaks jwtSecret")
+
+	// Embedded tram.toml rejected with TRAM006!
+	let badEmbedded = TramConfig{ embeddedConfigDetected: true; jwtSecret: loaded.jwtSecret }
+	match badEmbedded.ValidateProd() {
+		.Ok(_) => t.Fail("embedded tram.toml must be rejected")
+		.Err(e) => t.Equal(e.code, "TRAM006", "embedded config -> TRAM006")
+	}
+	// Weak secret rejected!
+	let badWeak = TramConfig{ jwtSecret: "dev-secret-123456789012345678901234567890" }
+	match badWeak.ValidateProd() {
+		.Ok(_) => t.Fail("weak secret must fail ValidateProd")
+		.Err(e) => t.Equal(e.code, "WEAK_SECRET", "weak secret rejected")
+	}
+
+	// 4. Password policy (Argon2id with fast test memory) + 5-fail account/IP dual lockout.
+	let pp = PasswordPolicy{
+		argon2MemoryKiB: 1024 as U32
+		argon2Iterations: 1 as U32
+		argon2Parallelism: 1 as U32
+	}
+	match pp.Validate("weak") {
+		.Ok(_) => t.Fail("weak password must fail")
+		.Err(e) => t.Equal(e.code, "WEAK_PASSWORD", "weak password rejected")
+	}
+	let phc = match pp.Hash("Str0ng!Pass#2026") {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("password hash failed: " + e.ToString())
+			return
+		}
+	}
+	match pp.Verify("Str0ng!Pass#2026", phc) {
+		.Ok(ok) => t.Equal(ok, true, "correct password verified")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match pp.Verify("Wrong!Pass#2026", phc) {
+		.Ok(ok) => t.Equal(ok, false, "wrong password rejected")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let lockout = match LoginLockoutGuard.New(5, 900000, 1024) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	var f: I64 = 0
+	for f < 5 {
+		_ = lockout.RecordFailureAt("alice", "203.0.113.5", 10000 + f)
+		f += 1
+	}
+	match lockout.CheckAllowedAt("alice", "198.51.100.1", 11000) {
+		.Ok(_) => t.Fail("account must be locked after 5 failures")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "account locked -> 429")
+	}
+	match lockout.CheckAllowedAt("bob", "203.0.113.5", 11000) {
+		.Ok(_) => t.Fail("client IP must be locked after 5 failures")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "IP locked -> 429")
+	}
+
+	// 5. CryptoProfile AES-256-GCM envelope + kid rotation + AAD tamper detection + AuditChain 1-byte tamper detection!
+	let profile = MakeTestProfile(t)
+	defer {
+		profile.Close()
+	}
+	let cipher = match profile.SealEnvelope("k1", "sensitive-pii-ssn".Bytes(), "tenant_a".Bytes()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Wrong AAD must fail authentication!
+	match profile.OpenEnvelope(cipher, "tenant_b".Bytes()) {
+		.Ok(_) => t.Fail("wrong AAD must fail OpenEnvelope")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Crypto, "wrong AAD rejected")
+	}
+	match profile.OpenEnvelope(cipher, "tenant_a".Bytes()) {
+		.Ok(pt) => t.Equal(String.FromBytes(pt.AsSlice()), "sensitive-pii-ssn", "envelope decrypted cleanly")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// AuditChain 1-byte tamper detection!
+	let chain = AuditChain.New(profile, "k1")
+	let ctx = MakeTestCtx("tenant_a", ["member"], "ios", "4.0.0")
+	_ = chain.Append(AuditEvent.FromContext(ctx, "user.login", "auth", "u1", "allow", "ok-1"))
+	_ = chain.Append(AuditEvent.FromContext(ctx, "order.pay", "orders", "o9", "allow", "ok-2"))
+	_ = chain.Append(AuditEvent.FromContext(ctx, "order.ship", "orders", "o9", "allow", "ok-3"))
+	t.Equal(chain.TamperDetailForTest(2, "ok-X"), true, "simulated 1-byte tamper on seq 2")
+	match chain.VerifyRange(1, 3) {
+		.Ok(rep) => {
+			t.Equal(rep.valid, false, "1-byte tamper MUST fail VerifyRange")
+			t.Equal(rep.firstTamperedSeq, 2, "tampered record seq=2 pinpointed")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}

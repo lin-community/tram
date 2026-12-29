@@ -1,0 +1,397 @@
+//! Tests for frozen M1-A addenda (`#665` ObjectStorage + Sans-IO DispatchJson, `#669` UUIDv7, `#672` RecordMeta/DDL, `#677` 4-channel logging + redaction).
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.log
+import magic_mime
+import migrate
+import std.json
+import std.testing
+import uuid
+
+@Test
+fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Test) {
+	let profile = MakeTestProfile(t)
+	defer {
+		profile.Close()
+	}
+	let audit = AuditChain.New(profile, "k1")
+	let localStore = LocalObjectStorage.New("https://cdn.example.com", profile, "k1", .Some(audit))
+	let registry = StorageRegistry.New("local", localStore)
+
+	// Configure two isolated buckets: public-avatars (Public) and private-docs (Private).
+	match registry.RegisterBucket(BucketRule{
+		bucket: "public-avatars"
+		visibility: .Public
+		maxBytes: 1048576
+		allowedMimes: ["image/png", "image/jpeg"]
+		encrypt: false
+		policy: magic_mime.UploadPolicy.StrictImages()
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match registry.RegisterBucket(BucketRule{
+		bucket: "private-docs"
+		visibility: .Private
+		maxBytes: 2097152
+		allowedMimes: ["image/png", "application/pdf"]
+		encrypt: true
+		policy: magic_mime.UploadPolicy.SafeDocs()
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let png: List[U8] = [
+		0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8,
+		0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+	]
+
+	// Upload private doc for tenant-a -> forced UUIDv7 path <bucket>/<tenant>/<biz>/<yyyy>/<mm>/<dd>/<uuidv7>.png
+	let meta = match registry.UploadToBucket(
+		"local",
+		"private-docs",
+		"tenant-a",
+		"invoices",
+		"report.png",
+		"image/png",
+		png.AsSlice(),
+		2026,
+		12,
+		29,
+	) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("UploadToBucket failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		meta.key.StartsWith("private-docs/tenant-a/invoices/2026/12/29/"),
+		true,
+		"enterprise multi-bucket biz-folder key layout",
+	)
+	t.Equal(meta.key.EndsWith(".png"), true, "verified extension enforced")
+	t.Equal(meta.sha256Hex.Len(), 64, "SHA-256 digest recorded")
+	t.Equal(audit.Len(), 1, "ObjectStorage PutObject emitted audit event")
+
+	// Multi-bucket isolation: looking up in wrong bucket fails!
+	match localStore.GetObject("public-avatars", meta.key, "tenant-a") {
+		.Ok(_) => t.Fail("cross-bucket read must fail")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.NotFound, "bucket isolation enforced")
+	}
+
+	// Tenant ACL denial on Private object!
+	match localStore.GetObject("private-docs", meta.key, "tenant-b") {
+		.Ok(_) => t.Fail("cross-tenant Private object read must be denied")
+		.Err(e) => t.Equal(e.code, "OBJECT_ACL_DENIED", "tenant ACL denied cross-tenant read")
+	}
+	match localStore.GetObject("private-docs", meta.key, "tenant-a") {
+		.Ok(obj) => t.Equal(obj.bytes.Len(), png.Len(), "owning tenant reads Private object cleanly")
+		.Err(e) => t.Fail("owning tenant read failed: " + e.ToString())
+	}
+
+	// Path traversal key blocked!
+	match localStore.GetObject("private-docs", "../etc/passwd", "tenant-a") {
+		.Ok(_) => t.Fail("path traversal object key must be rejected")
+		.Err(e) => t.Equal(e.code, "OBJECT_KEY_TRAVERSAL", "object key traversal rejected")
+	}
+
+	// Polyglot rejected through StorageRegistry too!
+	let polyglot = "GIF89a<html><script>alert(1)</script></html>"
+	match registry.UploadToBucket(
+		"local",
+		"private-docs",
+		"tenant-a",
+		"invoices",
+		"bad.gif",
+		"image/gif",
+		polyglot.Bytes(),
+		2026,
+		12,
+		29,
+	) {
+		.Ok(_) => t.Fail("polyglot upload must be blocked")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "polyglot rejected")
+	}
+
+	// Signed download URL verification: valid, expired, tampered!
+	let expSec: I64 = 1700000300
+	let signedUrl = match SignLocalDownloadUrl(profile, "k1", "https://cdn.example.com", "private-docs", meta.key, expSec) {
+		.Ok(u) => u
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let sigMarker = "&sig="
+	let sigPos = FindSubstr(signedUrl, sigMarker, 0)
+	t.Equal(sigPos > 0, true, "signed URL includes sig query param")
+	let sigHex = signedUrl.Slice(sigPos + sigMarker.Len(), signedUrl.Len())
+
+	match VerifyLocalDownloadUrl(profile, "k1", "private-docs", meta.key, expSec, sigHex, 1700000100) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid signed URL should verify: " + e.ToString())
+	}
+	match VerifyLocalDownloadUrl(profile, "k1", "private-docs", meta.key, expSec, sigHex, 1700000300) {
+		.Ok(_) => t.Fail("expired signed URL must be rejected")
+		.Err(e) => t.Equal(e.code, "SIGNED_URL_EXPIRED", "expired signed URL rejected")
+	}
+	match VerifyLocalDownloadUrl(
+		profile,
+		"k1",
+		"private-docs",
+		meta.key,
+		expSec,
+		"00" + sigHex.Slice(2, sigHex.Len()),
+		1700000100,
+	) {
+		.Ok(_) => t.Fail("tampered signed URL must be rejected")
+		.Err(e) => t.Equal(e.code, "INVALID_SIGNED_URL", "tampered signed URL rejected")
+	}
+
+	// RFC 5987 attachment disposition & nosniff headers.
+	let dlHdrs = LocalDownloadHeaders("application/pdf", "my \"report\"\r\n.pdf", meta.sha256Hex)
+	t.Equal(dlHdrs.Get("X-Content-Type-Options") ?? "", "nosniff", "nosniff set on download")
+	let disp = dlHdrs.Get("Content-Disposition") ?? ""
+	t.Equal(disp.StartsWith("attachment; filename="), true, "attachment Content-Disposition set")
+	t.Equal(disp.Contains("filename*=UTF-8''"), true, "RFC 5987 UTF-8 filename* present")
+	t.Equal(disp.Contains("\r"), false, "CR neutralized in Content-Disposition")
+
+	// S3StorageConfig (RustFS / MinIO path-style vs virtual-host style).
+	let rustfs = S3StorageConfig{
+		endpoint: "https://rustfs.internal:9000/"
+		region: "cn-east-1"
+		bucket: "app-files"
+		accessKeyId: "AKIA_TEST"
+		secretAccessKey: "SECRET_TEST"
+		forcePathStyle: true
+	}
+	match rustfs.BuildObjectUrl("tenant/file.png") {
+		.Ok(u) => t.Equal(u, "https://rustfs.internal:9000/app-files/tenant/file.png", "RustFS/MinIO path-style URL")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let r2 = S3StorageConfig{
+		endpoint: "https://s3.example.com"
+		region: "auto"
+		bucket: "app-files"
+		accessKeyId: "AKIA_TEST"
+		secretAccessKey: "SECRET_TEST"
+		forcePathStyle: false
+	}
+	match r2.BuildObjectUrl("tenant/file.png") {
+		.Ok(u) => t.Equal(u, "https://app-files.s3.example.com/tenant/file.png", "virtual-host style URL")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestAddendum_SansIoDispatchRequestAndDispatchJson(t: ^testing.Test) {
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = app.RegisterRoute(RouteMeta{
+		method: "GET"
+		path: "/api/v1/echo"
+		moduleName: "echo"
+		handlerName: "echo.Get"
+		policyName: ""
+		isPublic: true
+	}) { ctx, _body =>
+		let body = #"{"trace_id":""# + ctx.TraceId() + #"","platform":""# + ctx.ClientMeta().platform.ToString() + "\"}"
+		.Ok(TramResponse{
+			status: 200
+			contentType: "application/json"
+			headers: Map[String, String].New()
+			body: body
+		})
+	}
+	app.MarkReady()
+
+	let reqJson = #"{"method":"GET","path":"/api/v1/echo","headers":{"X-Platform":"mp-weixin","X-Client-Version":"1.2.3"},"peer_ip":"127.0.0.1"}"#
+	let respJson = app.DispatchJson(reqJson)
+	let parsed = match json.Parse(respJson) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("DispatchJson output must be valid JSON: " + e.ToString())
+			return
+		}
+	}
+	match parsed.Get("status") {
+		.Some(.Int(code)) => t.Equal(code, 200, "DispatchJson returned HTTP 200")
+		_ => t.Fail("missing status in DispatchJson output")
+	}
+	t.Equal(respJson.Contains("mp-weixin"), true, "Sans-IO DispatchJson propagated X-Platform")
+
+	// Malformed JSON returns RFC 9457 400 JSON cleanly without crashing.
+	let badResp = app.DispatchJson("{not-json")
+	t.Equal(badResp.Contains(#""status":400"#), true, "malformed DispatchJson returns 400")
+}
+
+@Test
+fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
+	// Default tenant & system actor constants + UUIDv7 validity.
+	var meta = NewRecordMeta("", "", 1700000000000)
+	t.Equal(uuid.IsValid(meta.id), true, "RecordMeta.id is valid RFC 9562 UUID")
+	match uuid.Parse(meta.id) {
+		.Ok(u) => t.Equal(u.Version(), 7, "RecordMeta.id is UUIDv7")
+		.Err(e) => t.Fail(e)
+	}
+	t.Equal(meta.tenantId, DEFAULT_TENANT_ID, "empty tenant defaults to DEFAULT_TENANT_ID")
+	t.Equal(meta.createdBy, SYSTEM_ACTOR_ID, "empty actor defaults to SYSTEM_ACTOR_ID")
+	t.Equal(meta.updatedBy, SYSTEM_ACTOR_ID, "updatedBy defaults to SYSTEM_ACTOR_ID")
+	t.Equal(meta.deletedAt, 0, "active record has deletedAt == 0")
+	t.Equal(meta.version, 1, "initial optimistic lock version == 1")
+	t.Equal(meta.IsDeleted(), false, "active record IsDeleted == false")
+
+	// Touch bumps version and updates updatedAt/updatedBy.
+	let actor2 = uuid.NewV7().ToString()
+	meta.Touch(actor2, 1700000005000)
+	t.Equal(meta.version, 2, "Touch increments version to 2")
+	t.Equal(meta.updatedAt, 1700000005000, "Touch updates updatedAt")
+	t.Equal(meta.updatedBy, actor2, "Touch updates updatedBy")
+	t.Equal(meta.IsDeleted(), false, "Touch does not mark deleted")
+
+	// MarkDeleted sets deletedAt > 0 and bumps version.
+	meta.MarkDeleted(actor2, 1700000010000)
+	t.Equal(meta.IsDeleted(), true, "MarkDeleted flips IsDeleted to true")
+	t.Equal(meta.deletedAt, 1700000010000, "deletedAt set to timestamp")
+	t.Equal(meta.version, 3, "MarkDeleted increments version to 3")
+
+	// AppendOnlyMeta (4 columns).
+	let ao = NewAppendOnlyMeta("", "", 1700000000000)
+	t.Equal(uuid.IsValid(ao.id), true, "AppendOnlyMeta.id is valid UUIDv7")
+	t.Equal(ao.tenantId, DEFAULT_TENANT_ID, "AppendOnlyMeta default tenant")
+	t.Equal(ao.createdBy, SYSTEM_ACTOR_ID, "AppendOnlyMeta default actor")
+
+	// All 4 dialects DDL generation.
+	let pgSql = BaseColumnsSql(.Postgres)
+	t.Equal(pgSql.Contains("id UUID PRIMARY KEY"), true, "Postgres uses UUID PK")
+	t.Equal(pgSql.Contains("deleted_at BIGINT NOT NULL DEFAULT 0"), true, "Postgres non-NULL deleted_at=0")
+	t.Equal(pgSql.Contains("version BIGINT NOT NULL DEFAULT 1"), true, "Postgres optimistic lock version")
+
+	let mysqlSql = BaseColumnsSql(.MySql)
+	t.Equal(mysqlSql.Contains("id CHAR(36) PRIMARY KEY"), true, "MySQL uses CHAR(36) PK")
+
+	let lindbSql = BaseColumnsSql(.LinDb)
+	t.Equal(lindbSql.Contains("id TEXT PRIMARY KEY"), true, "LinDb uses TEXT PK")
+
+	let sqliteSql = BaseColumnsSql(.Sqlite)
+	t.Equal(sqliteSql.Contains("deleted_at INTEGER NOT NULL DEFAULT 0"), true, "Sqlite uses INTEGER deleted_at=0")
+
+	let optSql = OptionalColumnsSql(.Postgres, OptionalColumnFlags{
+		withRemark: true
+		withStatus: true
+		withSort: true
+		withExt: true
+	})
+	t.Equal(optSql.Contains("remark VARCHAR(500)"), true, "@WithRemark generated")
+	t.Equal(optSql.Contains("ext_json JSONB"), true, "@WithExt JSONB generated")
+
+	match BaseIndexesSql(.Postgres, "orders") {
+		.Ok(sql) => t.Equal(
+			sql.Contains("CONCURRENTLY") && sql.Contains("idx_orders_tenant_active"),
+			true,
+			"Postgres uses CONCURRENTLY index",
+		)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match UniqueActiveIndexSql("users", "email") {
+		.Ok(sql) => t.Equal(
+			sql.Contains("uk_users_tenant_email") && sql.Contains("(tenant_id, email, deleted_at)"),
+			true,
+			"soft-delete-safe unique index",
+		)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Reject SQL injection in table/column identifiers!
+	match BaseIndexesSql(.Postgres, "orders; DROP TABLE users") {
+		.Ok(_) => t.Fail("unsafe table name must be rejected")
+		.Err(e) => t.Equal(e.code, "INVALID_SQL_IDENT", "SQLi table name rejected")
+	}
+	match UniqueActiveIndexSql("users", "../evil") {
+		.Ok(_) => t.Fail("unsafe column name must be rejected")
+		.Err(e) => t.Equal(e.code, "INVALID_SQL_IDENT", "SQLi column name rejected")
+	}
+}
+
+@Test
+fun TestAddendum_FourChannelLoggingRedactionAndCrlfNeutralization(t: ^testing.Test) {
+	// 1. Secret auto-redaction firewall (case-insensitive).
+	t.Equal(RedactField("password", "s3cr3t"), "[REDACTED]", "password redacted")
+	t.Equal(RedactField("Authorization", "Bearer abc.def"), "[REDACTED]", "Authorization redacted")
+	t.Equal(RedactField("Set-Cookie", "sid=123"), "[REDACTED]", "Set-Cookie redacted")
+	t.Equal(RedactField("totp_code", "123456"), "[REDACTED]", "totp_code redacted")
+	t.Equal(RedactField("dek", "deadbeef"), "[REDACTED]", "dek redacted")
+	t.Equal(RedactField("order_id", "ord_42"), "ord_42", "non-secret field preserved")
+
+	// 2. PII masking helpers.
+	t.Equal(MaskPhone("13800138000"), "138****8000", "MaskPhone masks middle digits")
+	t.Equal(MaskEmail("alice@example.com"), "a***@example.com", "MaskEmail preserves domain")
+	t.Equal(MaskIdCard("110101199001011234"), "110***********1234", "MaskIdCard masks middle digits")
+
+	// 3. CRLF log injection neutralization.
+	let injected = SanitizeLogValue("ok\r\n{\"channel\":\"audit\",\"fake\":true}")
+	t.Equal(injected.Contains("\r"), false, "CR stripped/escaped")
+	t.Equal(injected.Contains("\n"), false, "LF stripped/escaped")
+
+	// 4. TramLogger emits valid single-line NDJSON across access, app, and sql channels.
+	let logger = match TramLogger.NewCaptured(LogConfig.Default()) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ctx = MakeTestCtx(DEFAULT_TENANT_ID, ["member"], "mp-weixin", "2.0.1")
+	let fields = Map[String, String].New()
+	fields.Set("password", "SuperSecret123!")
+	fields.Set("note", "line1\nline2")
+	let appLine = logger.LogApp(.Some(ctx), "orders", log.Level.Info, "order created\r\nforged", fields)
+	t.Equal(appLine.Contains("SuperSecret123!"), false, "secret value never enters app log")
+	t.Equal(appLine.Contains("[REDACTED]"), true, "redacted marker present")
+	t.Equal(appLine.Contains("\n"), false, "app NDJSON is strictly single-line")
+	match json.Parse(appLine) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("app NDJSON must parse as valid RFC 8259 JSON: " + e.ToString())
+	}
+
+	let accessLine = logger.LogAccess(AccessLogEntry{
+		traceId: ctx.TraceId()
+		tenantId: ctx.TenantId()
+		subjectId: "usr_01"
+		platform: "mp-weixin"
+		clientVer: "2.0.1"
+		clientIp: ctx.ClientIp()
+		method: "POST"
+		path: "/api/v1/orders"
+		status: 201
+		latencyMs: 4
+		bytesOut: 128
+	})
+	match json.Parse(accessLine) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("access NDJSON must parse as valid JSON: " + e.ToString())
+	}
+
+	let sqlLine = logger.LogSlowSql(SlowSqlLogEntry{
+		traceId: ctx.TraceId()
+		tenantId: ctx.TenantId()
+		sqlTemplate: "SELECT * FROM users WHERE password_hash = 'top_secret_val' AND id = $1"
+		paramCount: 1
+		durationMs: 312
+		isNPlusOne: false
+	})
+	t.Equal(sqlLine.Contains("top_secret_val"), false, "slow SQL log leaks zero literal values")
+	match json.Parse(sqlLine) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("sql NDJSON must parse as valid JSON: " + e.ToString())
+	}
+	t.Equal(logger.CapturedRecords().Len(), 3, "3 channel records captured")
+}

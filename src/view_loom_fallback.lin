@@ -1,0 +1,8 @@
+//! Fallback admin renderer when `views-loom` feature (`dep_loom_ui`) is compiled out.
+
+@file:When(!BuildTarget.Feature("views-loom"))
+
+/// Renders a safe escaped `/_admin` shell page when `views-loom` is disabled.
+pub fun RenderPlainAdminPage(pageTitle: String, bodyHtml: SafeHtml) -> SafeHtml {
+	RenderMobileShellHtml(pageTitle, bodyHtml, true)
+}

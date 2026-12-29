@@ -1,0 +1,33 @@
+//! Minimal OpenAPI 3.1.0 JSON fallback when `openapi` feature (`dep_openapi`) is disabled.
+
+@file:When(!BuildTarget.Feature("openapi"))
+
+import std.strings
+
+/// Builds a deterministic minimal OpenAPI 3.1.0 JSON document without `dep_openapi`.
+pub fun BuildOpenApiJson(appName: String, version: String, routes: List[RouteMeta]) -> String ! TramError {
+	let sb = StringBuilder.WithCapacity(256 + routes.Len() * 96)
+	sb.Append(#"{"openapi":"3.1.0","info":{"title":"#)
+	AppendJsonQuoted(sb, appName)
+	sb.Append(#","version":"#)
+	AppendJsonQuoted(sb, version)
+	sb.Append(#"},"paths":{"#)
+	var i: I64 = 0
+	for i < routes.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		let r = routes[i]
+		AppendJsonQuoted(sb, r.path)
+		sb.Append(":{")
+		AppendJsonQuoted(sb, r.method.ToAsciiLower())
+		sb.Append(#":{"operationId":"#)
+		AppendJsonQuoted(sb, r.handlerName)
+		sb.Append(#","summary":"#)
+		AppendJsonQuoted(sb, r.summary)
+		sb.Append(#","responses":{"200":{"description":"Success"}}}}"#)
+		i += 1
+	}
+	sb.Append("}}")
+	.Ok(sb.Build())
+}

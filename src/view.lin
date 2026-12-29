@@ -1,0 +1,650 @@
+//! Dual-mode view engine (`SafeHtml`, `ViewEngine` DIP, `grove.tmpl` extends/block/super/include/slot, Mobile-First HTML, SPA fallback, security headers).
+
+import core.embed
+import grove.tmpl
+import std.rand
+import std.strings
+
+/// Hard recursion limits preventing template include/extends bombs.
+pub const MAX_EXTENDS_DEPTH: I64 = 8
+pub const MAX_INCLUDE_DEPTH: I64 = 16
+
+/// Opaque trusted HTML fragment.
+///
+/// Only construct via `SafeHtml.Escaped(...)`, `SafeHtml.FromVNode(...)`, or `ViewEngine.RenderHtml(...)`;
+/// user strings passed to `SafeHtml.Escaped` are strictly HTML-escaped.
+pub struct SafeHtml {
+	raw: String
+}
+
+def SafeHtml {
+	/// Escapes untrusted text for safe HTML body/attribute interpolation.
+	pub fun Escaped(untrusted: String) -> SafeHtml {
+		SafeHtml{ raw: EscapeHtmlText(untrusted) }
+	}
+
+	/// Returns an empty trusted HTML fragment.
+	pub fun Empty() -> SafeHtml {
+		SafeHtml{ raw: "" }
+	}
+
+	/// Returns the underlying rendered HTML string.
+	pub fun AsString(self) -> String {
+		self.raw
+	}
+}
+
+/// Escapes `<`, `>`, `&`, `"`, and `'` for zero-trust HTML output.
+pub fun EscapeHtmlText(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	let sb = StringBuilder.WithCapacity(n + 16)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' {
+			sb.Append("&amp;")
+		} else if b == b'<' {
+			sb.Append("&lt;")
+		} else if b == b'>' {
+			sb.Append("&gt;")
+		} else if b == b'"' {
+			sb.Append("&quot;")
+		} else if b == b'\'' {
+			sb.Append("&#39;")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// 7. ViewEngine DIP trait (Spec 86 §2.2).
+pub trait ViewEngine {
+	pub fun RenderHtml(self, tplPath: String, ctx: tmpl.Context, slots: Map[String, SafeHtml]) -> SafeHtml ! TramError
+	pub fun RenderAdminSafe(self, pageTitle: String, body: SafeHtml) -> SafeHtml ! TramError
+	pub fun ReloadDev(self) -> Unit ! TramError
+}
+
+/// Generates a 128-bit CSPRNG CSP script nonce (URL-safe base64).
+pub fun GenerateCspNonce() -> String ! TramError {
+	let rnd = match rand.Bytes(16) {
+		.Ok(bs) => bs
+		.Err(e) => return .Err(TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+	}
+	let nonce = Base64UrlEncode(rnd.AsSlice())
+	ZeroizeBytes(rnd)
+	.Ok(nonce)
+}
+
+/// Builds default hardened HTTP security response headers (CSP with nonce, XFO, nosniff, Referrer-Policy, optional HSTS).
+pub fun DefaultSecurityHeaders(cspNonce: String, enableHsts: Bool) -> Map[String, String] {
+	let hdrs = Map[String, String].New()
+	let csp = if cspNonce.Len() > 0 {
+		"default-src 'self'; script-src 'self' 'nonce-" + cspNonce +
+			"'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+	} else {
+		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+	}
+	hdrs.Set("Content-Security-Policy", csp)
+	hdrs.Set("X-Frame-Options", "DENY")
+	hdrs.Set("X-Content-Type-Options", "nosniff")
+	hdrs.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	hdrs.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	if enableHsts {
+		hdrs.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+	hdrs
+}
+
+/// Renders a Mobile-First responsive HTML5 shell (zero Node.js, PWA viewport ready).
+pub fun RenderMobileShellHtml(pageTitle: String, body: SafeHtml, isAdmin: Bool) -> SafeHtml {
+	let safeTitle = EscapeHtmlText(pageTitle)
+	let themeClass = if isAdmin { "tram-admin" } else { "tram-app" }
+	let sb = StringBuilder.WithCapacity(body.raw.Len() + 512)
+	sb.Append(#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">"#)
+	sb.Append(#"<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">"#)
+	sb.Append(##"<meta name="theme-color" content="#06b6d4">"##)
+	sb.Append("<title>")
+	sb.Append(safeTitle)
+	sb.Append("</title>")
+	sb.Append("<style>:root{--tram-accent:#06b6d4;--tram-bg:#f8fafc;--tram-fg:#0f172a}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--tram-bg);color:var(--tram-fg);line-height:1.5}.tram-shell{max-width:1120px;margin:0 auto;padding:1rem}</style>")
+	sb.Append("</head><body class=\"")
+	sb.Append(themeClass)
+	sb.Append(#""><main class="tram-shell">"#)
+	sb.Append(body.raw)
+	sb.Append("</main></body></html>")
+	SafeHtml{ raw: sb.Build() }
+}
+
+/// Validates a template relative path (rejects empty, absolute, backslash, NUL, and `..` path traversal).
+pub fun ValidateTemplatePath(rawPath: String) -> String ! TramError {
+	let p = rawPath.Trim()
+	if p.Len() == 0 || p.Len() > 256 {
+		return .Err(TramError.BadRequest("INVALID_TPL_PATH", "tram: template path empty or too long"))
+	}
+	let bs = p.Bytes()
+	if bs[0] == b'/' || bs[0] == b'\\' {
+		return .Err(TramError.Forbidden("TPL_PATH_TRAVERSAL", "tram: absolute template path forbidden"))
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'\\' || b == 0u8 || b == b'\r' || b == b'\n' {
+			return .Err(TramError.Forbidden("TPL_PATH_TRAVERSAL", "tram: forbidden character in template path"))
+		}
+		i += 1
+	}
+	let segs = p.Split("/")
+	var s: I64 = 0
+	for s < segs.Len() {
+		if segs[s] == ".." || segs[s] == "." || segs[s].Len() == 0 {
+			return .Err(TramError.Forbidden("TPL_PATH_TRAVERSAL", "tram: path traversal segment in template path"))
+		}
+		s += 1
+	}
+	.Ok(p)
+}
+
+struct HtmlEngineState {
+	templates: Map[String, String]
+	reloadCount: I64
+}
+
+/// Extended HTML template engine layered cleanly atop `grove.tmpl`:
+/// - `{% extends "layouts/base.html" %}` with depth `<= 8` and cycle detection
+/// - `{% block name %}...{% endblock %}` with `{{ super() }}` parent block merging
+/// - `{% include "partials/nav.html" %}` with depth `<= 16` and strict path-traversal rejection
+/// - `{{ slot("card") }}` trusted `SafeHtml` injection without disabling default auto-escaping on normal variables
+/// - Supports both `@Embed` `core.embed.Fs` and in-memory maps / dev hot-reload
+pub struct HtmlViewEngine {
+	state: ^HtmlEngineState
+	lock: TramLock
+}
+
+def HtmlViewEngine {
+	/// Creates a `HtmlViewEngine` backed by an explicit template map (useful for unit tests and programmatic registration).
+	pub fun FromMap(templates: Map[String, String]) -> HtmlViewEngine {
+		let st = box HtmlEngineState{ templates: templates; reloadCount: 0 }
+		HtmlViewEngine{ state: st; lock: NewTramLock() }
+	}
+
+	/// Creates a `HtmlViewEngine` loaded from a zero-GC `@Embed("views/**/*.html")` `core.embed.Fs`.
+	pub fun FromEmbedFs(fs: embed.Fs, prefix: String) -> HtmlViewEngine {
+		let templates = Map[String, String].New()
+		let count = fs.Len()
+		let trimPrefix = if prefix.Len() > 0 && !prefix.EndsWith("/") {
+			prefix + "/"
+		} else {
+			prefix
+		}
+		var i: I64 = 0
+		for i < count {
+			if let .Some(pb) = fs.PathBytesAt(i) {
+				let fullPath = String.FromBytes(pb)
+				if let .Some(content) = fs.GetString(fullPath) {
+					templates.Set(fullPath, content)
+					if trimPrefix.Len() > 0 && fullPath.StartsWith(trimPrefix) {
+						let rel = fullPath.Slice(trimPrefix.Len(), fullPath.Len())
+						templates.Set(rel, content)
+					}
+				}
+			}
+			i += 1
+		}
+		HtmlViewEngine.FromMap(templates)
+	}
+
+	/// Registers or overrides a single template source in memory.
+	pub fun Register(self, path: String, source: String) -> Unit ! TramError {
+		let clean = try ValidateTemplatePath(path)
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).templates.Set(clean, source)
+		UnlockTram(lock)
+		.Ok(.())
+	}
+
+	/// Returns the number of `ReloadDev()` calls executed.
+	pub fun ReloadCount(self) -> I64 {
+		let lock = self.lock
+		LockTram(lock)
+		let n = (*self.state).reloadCount
+		UnlockTram(lock)
+		n
+	}
+
+	fun LoadSource(self, cleanPath: String) -> String ! TramError {
+		let lock = self.lock
+		LockTram(lock)
+		if let .Some(src) = (*self.state).templates.Get(cleanPath) {
+			UnlockTram(lock)
+			return .Ok(src)
+		}
+		UnlockTram(lock)
+		.Err(TramError.NotFound("TEMPLATE_NOT_FOUND", "tram: template not found: " + cleanPath))
+	}
+
+	/// Resolves `{% extends %}` inheritance chain (depth `<= 8`, cycle-checked) and `{% include %}` (depth `<= 16`).
+	fun ComposeTemplate(self, path: String) -> String ! TramError {
+		let clean = try ValidateTemplatePath(path)
+		let chain: List[String] = []
+		let visited = Map[String, Bool].New()
+		var curPath = clean
+		var depth: I64 = 0
+		for {
+			if depth > MAX_EXTENDS_DEPTH {
+				return .Err(TramError.BadRequest("EXTENDS_DEPTH_EXCEEDED", "tram: template extends depth exceeds 8"))
+			}
+			if visited.Has(curPath) {
+				return .Err(TramError.BadRequest("EXTENDS_CYCLE", "tram: template extends cycle detected at " + curPath))
+			}
+			visited.Set(curPath, true)
+			let src = try self.LoadSource(curPath)
+			chain.Push(src)
+			match ExtractExtendsPath(src) {
+				.Some(parentRaw) => {
+					curPath = try ValidateTemplatePath(parentRaw)
+					depth += 1
+				}
+				.None => break
+			}
+		}
+
+		// chain[len-1] is the root base layout; chain[0] is the leaf child template.
+		var merged = chain[chain.Len() - 1]
+		var idx = chain.Len() - 2
+		for idx >= 0 {
+			let childBlocks = ExtractBlocks(chain[idx])
+			merged = ApplyChildBlocks(merged, childBlocks)
+			idx -= 1
+		}
+		merged = StripBlockTags(merged)
+		self.ExpandIncludes(merged, 0)
+	}
+
+	fun ExpandIncludes(self, src: String, depth: I64) -> String ! TramError {
+		if depth > MAX_INCLUDE_DEPTH {
+			return .Err(TramError.BadRequest("INCLUDE_DEPTH_EXCEEDED", "tram: template include depth exceeds 16"))
+		}
+		let sb = StringBuilder.WithCapacity(src.Len())
+		var pos: I64 = 0
+		let n = src.Len()
+		for pos < n {
+			let start = FindSubstr(src, "{%", pos)
+			if start < 0 {
+				sb.Append(src.Slice(pos, n))
+				break
+			}
+			let end = FindSubstr(src, "%}", start + 2)
+			if end < 0 {
+				sb.Append(src.Slice(pos, n))
+				break
+			}
+			let inner = src.Slice(start + 2, end).Trim()
+			if inner.StartsWith("include ") {
+				sb.Append(src.Slice(pos, start))
+				let targetRaw = UnquoteDirectiveArg(inner.Slice(8, inner.Len()).Trim())
+				let cleanTarget = try ValidateTemplatePath(targetRaw)
+				let incSrc = try self.LoadSource(cleanTarget)
+				let expanded = try self.ExpandIncludes(incSrc, depth + 1)
+				sb.Append(expanded)
+				pos = end + 2
+			} else {
+				sb.Append(src.Slice(pos, end + 2))
+				pos = end + 2
+			}
+		}
+		.Ok(sb.Build())
+	}
+}
+
+def HtmlViewEngine: ViewEngine {
+	pub fun RenderHtml(self, tplPath: String, ctx: tmpl.Context, slots: Map[String, SafeHtml]) -> SafeHtml ! TramError {
+		let composed = try self.ComposeTemplate(tplPath)
+		// Replace {{ slot("name") }} with unique placeholder tokens before grove.tmpl auto-escaping,
+		// then substitute the trusted SafeHtml fragments after grove.tmpl renders!
+		let tokenMap = Map[String, String].New()
+		let prepared = ReplaceSlotCallsWithTokens(composed, slots, tokenMap)
+		let compiled = match tmpl.Template.Compile(prepared) {
+			.Ok(t) => t
+			.Err(e) => return .Err(TramError.Internal("TEMPLATE_COMPILE_FAILED", "tram: template compile error: " + e.ToString()))
+		}
+		let rendered = match compiled.Render(ctx) {
+			.Ok(s) => s
+			.Err(e) => return .Err(TramError.Internal("TEMPLATE_RENDER_FAILED", "tram: template render error: " + e.ToString()))
+		}
+		let finalHtml = InjectSlotTokens(rendered, tokenMap)
+		.Ok(SafeHtml{ raw: finalHtml })
+	}
+
+	pub fun RenderAdminSafe(self, pageTitle: String, body: SafeHtml) -> SafeHtml ! TramError {
+		.Ok(RenderMobileShellHtml(pageTitle, body, true))
+	}
+
+	pub fun ReloadDev(self) -> Unit ! TramError {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).reloadCount += 1
+		UnlockTram(lock)
+		.Ok(.())
+	}
+}
+
+/// Resolves SPA static asset or History API fallback (`index.html`) from `@Embed("web/dist/**/*")` `embed.Fs`.
+pub fun ResolveSpaAsset(fs: embed.Fs, requestPath: String) -> ?String {
+	let trimmed = requestPath.Trim()
+	if trimmed.StartsWith("/api/") || trimmed == "/api" {
+		return .None
+	}
+	let rel = if trimmed.StartsWith("/") {
+		trimmed.Slice(1, trimmed.Len())
+	} else {
+		trimmed
+	}
+	if rel.Len() > 0 && !rel.Contains("..") && !rel.Contains("\\") {
+		if let .Some(content) = fs.GetString(rel) {
+			return .Some(content)
+		}
+		if let .Some(content2) = fs.GetString("web/dist/" + rel) {
+			return .Some(content2)
+		}
+	}
+	// History API fallback to index.html for client-side routes without file extension.
+	if let .Some(idx) = fs.GetString("index.html") {
+		return .Some(idx)
+	}
+	fs.GetString("web/dist/index.html")
+}
+
+// ============================================================================
+// Template Directive Parsing Helpers (overflow-safe bounded scans)
+// ============================================================================
+
+fun FindSubstr(haystack: String, needle: String, from: I64) -> I64 {
+	let hb = haystack.Bytes()
+	let nb = needle.Bytes()
+	let hLen = hb.Len()
+	let nLen = nb.Len()
+	if nLen == 0 {
+		return from
+	}
+	if from < 0 || nLen > hLen || from > hLen - nLen {
+		return -1
+	}
+	var i = from
+	let limit = hLen - nLen
+	for i <= limit {
+		var j: I64 = 0
+		var matched = true
+		for j < nLen {
+			if hb[i + j] != nb[j] {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun UnquoteDirectiveArg(s: String) -> String {
+	let n = s.Len()
+	if n >= 2 {
+		let bs = s.Bytes()
+		if (bs[0] == b'"' && bs[n - 1] == b'"') || (bs[0] == b'\'' && bs[n - 1] == b'\'') {
+			return s.Slice(1, n - 1)
+		}
+	}
+	s
+}
+
+fun ExtractExtendsPath(src: String) -> ?String {
+	let start = FindSubstr(src, "{%", 0)
+	if start < 0 {
+		return .None
+	}
+	let end = FindSubstr(src, "%}", start + 2)
+	if end < 0 {
+		return .None
+	}
+	let inner = src.Slice(start + 2, end).Trim()
+	if !inner.StartsWith("extends ") {
+		return .None
+	}
+	let arg = UnquoteDirectiveArg(inner.Slice(8, inner.Len()).Trim())
+	if arg.Len() == 0 {
+		return .None
+	}
+	.Some(arg)
+}
+
+fun ExtractBlocks(src: String) -> Map[String, String] {
+	let blocks = Map[String, String].New()
+	var pos: I64 = 0
+	let n = src.Len()
+	for pos < n {
+		let start = FindSubstr(src, "{%", pos)
+		if start < 0 {
+			break
+		}
+		let end = FindSubstr(src, "%}", start + 2)
+		if end < 0 {
+			break
+		}
+		let inner = src.Slice(start + 2, end).Trim()
+		if inner.StartsWith("block ") {
+			let name = inner.Slice(6, inner.Len()).Trim()
+			let bodyStart = end + 2
+			let closeIdx = FindMatchingEndblock(src, bodyStart)
+			if closeIdx >= bodyStart {
+				blocks.Set(name, src.Slice(bodyStart, closeIdx))
+				let closeEnd = FindSubstr(src, "%}", closeIdx)
+				pos = if closeEnd >= 0 { closeEnd + 2 } else { n }
+				continue
+			}
+		}
+		pos = end + 2
+	}
+	blocks
+}
+
+fun FindMatchingEndblock(src: String, from: I64) -> I64 {
+	var pos = from
+	var depth: I64 = 1
+	let n = src.Len()
+	for pos < n {
+		let start = FindSubstr(src, "{%", pos)
+		if start < 0 {
+			return -1
+		}
+		let end = FindSubstr(src, "%}", start + 2)
+		if end < 0 {
+			return -1
+		}
+		let inner = src.Slice(start + 2, end).Trim()
+		if inner.StartsWith("block ") {
+			depth += 1
+		} else if inner == "endblock" {
+			depth -= 1
+			if depth == 0 {
+				return start
+			}
+		}
+		pos = end + 2
+	}
+	-1
+}
+
+fun ApplyChildBlocks(parentSrc: String, childBlocks: Map[String, String]) -> String {
+	let sb = StringBuilder.WithCapacity(parentSrc.Len() + 64)
+	var pos: I64 = 0
+	let n = parentSrc.Len()
+	for pos < n {
+		let start = FindSubstr(parentSrc, "{%", pos)
+		if start < 0 {
+			sb.Append(parentSrc.Slice(pos, n))
+			break
+		}
+		let end = FindSubstr(parentSrc, "%}", start + 2)
+		if end < 0 {
+			sb.Append(parentSrc.Slice(pos, n))
+			break
+		}
+		let inner = parentSrc.Slice(start + 2, end).Trim()
+		if inner.StartsWith("block ") {
+			let name = inner.Slice(6, inner.Len()).Trim()
+			let bodyStart = end + 2
+			let closeIdx = FindMatchingEndblock(parentSrc, bodyStart)
+			if closeIdx >= bodyStart {
+				let closeEnd = FindSubstr(parentSrc, "%}", closeIdx)
+				let parentBody = parentSrc.Slice(bodyStart, closeIdx)
+				sb.Append(parentSrc.Slice(pos, start))
+				sb.Append("{% block ")
+				sb.Append(name)
+				sb.Append(" %}")
+				match childBlocks.Get(name) {
+					.Some(childBody) => {
+						sb.Append(ReplaceSuperCall(childBody, parentBody))
+					}
+					.None => {
+						sb.Append(parentBody)
+					}
+				}
+				sb.Append("{% endblock %}")
+				pos = if closeEnd >= 0 { closeEnd + 2 } else { n }
+				continue
+			}
+		}
+		sb.Append(parentSrc.Slice(pos, end + 2))
+		pos = end + 2
+	}
+	sb.Build()
+}
+
+fun ReplaceSuperCall(childBody: String, parentBody: String) -> String {
+	let sb = StringBuilder.WithCapacity(childBody.Len() + parentBody.Len())
+	var pos: I64 = 0
+	let n = childBody.Len()
+	for pos < n {
+		let start = FindSubstr(childBody, "{{", pos)
+		if start < 0 {
+			sb.Append(childBody.Slice(pos, n))
+			break
+		}
+		let end = FindSubstr(childBody, "}}", start + 2)
+		if end < 0 {
+			sb.Append(childBody.Slice(pos, n))
+			break
+		}
+		let expr = childBody.Slice(start + 2, end).Trim()
+		if expr == "super()" {
+			sb.Append(childBody.Slice(pos, start))
+			sb.Append(parentBody)
+			pos = end + 2
+		} else {
+			sb.Append(childBody.Slice(pos, end + 2))
+			pos = end + 2
+		}
+	}
+	sb.Build()
+}
+
+fun StripBlockTags(src: String) -> String {
+	let sb = StringBuilder.WithCapacity(src.Len())
+	var pos: I64 = 0
+	let n = src.Len()
+	for pos < n {
+		let start = FindSubstr(src, "{%", pos)
+		if start < 0 {
+			sb.Append(src.Slice(pos, n))
+			break
+		}
+		let end = FindSubstr(src, "%}", start + 2)
+		if end < 0 {
+			sb.Append(src.Slice(pos, n))
+			break
+		}
+		let inner = src.Slice(start + 2, end).Trim()
+		if inner.StartsWith("block ") || inner == "endblock" || inner.StartsWith("extends ") {
+			sb.Append(src.Slice(pos, start))
+			pos = end + 2
+		} else {
+			sb.Append(src.Slice(pos, end + 2))
+			pos = end + 2
+		}
+	}
+	sb.Build()
+}
+
+fun ReplaceSlotCallsWithTokens(src: String, slots: Map[String, SafeHtml], tokenMap: Map[String, String]) -> String {
+	let sb = StringBuilder.WithCapacity(src.Len())
+	var pos: I64 = 0
+	var tokIdx: I64 = 0
+	let n = src.Len()
+	for pos < n {
+		let start = FindSubstr(src, "{{", pos)
+		if start < 0 {
+			sb.Append(src.Slice(pos, n))
+			break
+		}
+		let end = FindSubstr(src, "}}", start + 2)
+		if end < 0 {
+			sb.Append(src.Slice(pos, n))
+			break
+		}
+		let expr = src.Slice(start + 2, end).Trim()
+		if expr.StartsWith("slot(") && expr.EndsWith(")") {
+			let arg = UnquoteDirectiveArg(expr.Slice(5, expr.Len() - 1).Trim())
+			sb.Append(src.Slice(pos, start))
+			let token = "__TRAM_SAFE_SLOT_" + tokIdx.ToString() + "__"
+			tokIdx += 1
+			let htmlVal = match slots.Get(arg) {
+				.Some(sh) => sh.AsString()
+				.None => ""
+			}
+			tokenMap.Set(token, htmlVal)
+			sb.Append(token)
+			pos = end + 2
+		} else {
+			sb.Append(src.Slice(pos, end + 2))
+			pos = end + 2
+		}
+	}
+	sb.Build()
+}
+
+fun InjectSlotTokens(rendered: String, tokenMap: Map[String, String]) -> String {
+	var cur = rendered
+	for tok in tokenMap.Keys() {
+		if let .Some(val) = tokenMap.Get(tok) {
+			cur = ReplaceAllPlain(cur, tok, val)
+		}
+	}
+	cur
+}
+
+fun ReplaceAllPlain(src: String, needle: String, repl: String) -> String {
+	if needle.Len() == 0 {
+		return src
+	}
+	let sb = StringBuilder.WithCapacity(src.Len() + repl.Len())
+	var pos: I64 = 0
+	let n = src.Len()
+	for pos < n {
+		let idx = FindSubstr(src, needle, pos)
+		if idx < 0 {
+			sb.Append(src.Slice(pos, n))
+			break
+		}
+		sb.Append(src.Slice(pos, idx))
+		sb.Append(repl)
+		pos = idx + needle.Len()
+	}
+	sb.Build()
+}

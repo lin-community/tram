@@ -1,0 +1,423 @@
+//! Request context (`Principal`, `ClientMeta`, `TrustedProxyResolver`, `RequestContext`, `TramRequestContext`).
+
+import ip_trie
+import std.strings
+import std.time
+import uuid
+
+/// Authenticated subject attached to a request context.
+pub struct Principal {
+	pub subjectId: String
+	pub tenantId: String
+	pub roles: List[String]
+	pub authMethods: List[String]
+	pub sessionId: String
+}
+
+def Principal {
+	/// Returns `true` if this principal holds `role`.
+	pub fun HasRole(self, role: String) -> Bool {
+		var i: I64 = 0
+		for i < self.roles.Len() {
+			if self.roles[i] == role {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Returns `true` if this principal completed multi-factor authentication (e.g. `"totp"` or `"passkey"`).
+	pub fun HasMfa(self) -> Bool {
+		var i: I64 = 0
+		for i < self.authMethods.Len() {
+			let m = self.authMethods[i]
+			if m == "totp" || m == "passkey" || m == "webauthn" || m == "mfa" {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+}
+
+/// Client platform classification extracted from `X-Platform` for multi-channel / mobile / MiniProgram telemetry.
+pub enum ClientPlatform {
+	H5
+	MpWeixin
+	MpAlipay
+	Ios
+	Android
+	Harmony
+	Web
+	Api
+	Unknown
+}
+
+def ClientPlatform: Eq, ToString {
+	pub fun Eq(self, other: ClientPlatform) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.H5 => "h5"
+			.MpWeixin => "mp-weixin"
+			.MpAlipay => "mp-alipay"
+			.Ios => "ios"
+			.Android => "android"
+			.Harmony => "harmony"
+			.Web => "web"
+			.Api => "api"
+			.Unknown => "unknown"
+		}
+	}
+}
+
+def ClientPlatform {
+	/// Parses `X-Platform` header values (`h5|mp-weixin|mp-alipay|ios|android|harmony|web|api`).
+	pub fun Parse(raw: String) -> ClientPlatform {
+		let s = raw.Trim().ToAsciiLower()
+		if s == "h5" {
+			return .H5
+		}
+		if s == "mp-weixin" {
+			return .MpWeixin
+		}
+		if s == "mp-alipay" {
+			return .MpAlipay
+		}
+		if s == "ios" {
+			return .Ios
+		}
+		if s == "android" {
+			return .Android
+		}
+		if s == "harmony" {
+			return .Harmony
+		}
+		if s == "web" {
+			return .Web
+		}
+		if s == "api" {
+			return .Api
+		}
+		.Unknown
+	}
+}
+
+/// Normalized client platform and version metadata (`X-Platform`, `X-Client-Version`).
+pub struct ClientMeta {
+	pub platform: ClientPlatform
+	pub platformRaw: String
+	pub clientVersion: String
+}
+
+def ClientMeta {
+	/// Extracts and sanitizes `ClientMeta` from request headers.
+	pub fun FromHeaders(headers: Map[String, String]) -> ClientMeta {
+		let rawPlat = LookupHeaderCI(headers, "X-Platform") ?? ""
+		let rawVer = LookupHeaderCI(headers, "X-Client-Version") ?? ""
+		let safePlat = SanitizeHeaderToken(rawPlat, 32)
+		let safeVer = SanitizeHeaderToken(rawVer, 32)
+		ClientMeta{
+			platform: ClientPlatform.Parse(safePlat)
+			platformRaw: safePlat
+			clientVersion: safeVer
+		}
+	}
+}
+
+fun SanitizeHeaderToken(raw: String, maxLen: I64) -> String {
+	let trimmed = raw.Trim()
+	let bs = trimmed.Bytes()
+	let n = if bs.Len() < maxLen { bs.Len() } else { maxLen }
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if ok {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Resolves real client IP addresses using a trusted reverse-proxy CIDR trie (`ip-trie`).
+///
+/// Only peels `X-Forwarded-For` hops when the immediate peer IP belongs to a trusted CIDR;
+/// walks right-to-left and stops at the first non-trusted IP to prevent header spoofing.
+pub struct TrustedProxyResolver {
+	trie: ip_trie.IpTrie[Bool]
+	hasTrusted: Bool
+}
+
+def TrustedProxyResolver {
+	/// Builds a resolver from a list of trusted CIDR strings (e.g. `["127.0.0.1/32", "10.0.0.0/8"]`).
+	pub fun FromCidrs(cidrs: List[String]) -> TrustedProxyResolver ! TramError {
+		var trie = ip_trie.IpTrie[Bool].New()
+		var i: I64 = 0
+		for i < cidrs.Len() {
+			let raw = cidrs[i].Trim()
+			if raw.Len() == 0 {
+				i += 1
+				continue
+			}
+			let prefix = match ip_trie.IpPrefix.Parse(raw) {
+				.Ok(p) => p
+				.Err(e) => {
+					return .Err(TramError.InvalidConfig(
+						"INVALID_PROXY_CIDR",
+						"tram: invalid trusted proxy CIDR '" + raw + "': " + e.ToString(),
+					))
+				}
+			}
+			trie.Insert(prefix, true)
+			i += 1
+		}
+		.Ok(TrustedProxyResolver{ trie: trie; hasTrusted: !trie.IsEmpty() })
+	}
+
+	/// Returns `true` if `ipStr` parses as an IP matching one of the trusted proxy CIDRs.
+	pub fun IsTrusted(self, ipStr: String) -> Bool {
+		if !self.hasTrusted {
+			return false
+		}
+		let clean = StripIpPort(ipStr)
+		match ip_trie.IpAddr.Parse(clean) {
+			.Ok(addr) => self.trie.Contains(addr)
+			.Err(_) => false
+		}
+	}
+
+	/// Resolves the trustworthy client IP given `peerIp` and optional `X-Forwarded-For` header.
+	pub fun ResolveClientIp(self, peerIp: String, xForwardedFor: ?String) -> String {
+		let cleanPeer = StripIpPort(peerIp)
+		if !self.IsTrusted(cleanPeer) {
+			return cleanPeer
+		}
+		let xff = match xForwardedFor {
+			.Some(v) => v
+			.None => return cleanPeer
+		}
+		let parts = xff.Split(",")
+		var idx = parts.Len() - 1
+		var candidate = cleanPeer
+		for idx >= 0 {
+			let hop = StripIpPort(parts[idx].Trim())
+			if hop.Len() > 0 {
+				match ip_trie.IpAddr.Parse(hop) {
+					.Ok(addr) => {
+						candidate = addr.ToString()
+						if !self.trie.Contains(addr) {
+							return candidate
+						}
+					}
+					.Err(_) => {
+						// Stop at malformed hop instead of trusting further left values.
+						return candidate
+					}
+				}
+			}
+			idx -= 1
+		}
+		candidate
+	}
+}
+
+/// Strips optional `:port` or `[ipv6]:port` wrapper from a peer address string.
+fun StripIpPort(raw: String) -> String {
+	let s = raw.Trim()
+	let bs = s.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return ""
+	}
+	if bs[0] == b'[' {
+		var i: I64 = 1
+		for i < n {
+			if bs[i] == b']' {
+				return s.Slice(1, i)
+			}
+			i += 1
+		}
+		return s
+	}
+	// Count colons: 1 colon -> IPv4:port; >= 2 colons -> raw IPv6 without port.
+	var colons: I64 = 0
+	var lastColon: I64 = -1
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b':' {
+			colons += 1
+			lastColon = i
+		}
+		i += 1
+	}
+	if colons == 1 && lastColon > 0 {
+		return s.Slice(0, lastColon)
+	}
+	s
+}
+
+/// Case-insensitive HTTP header lookup helper.
+pub fun LookupHeaderCI(headers: Map[String, String], name: String) -> ?String {
+	if let .Some(v) = headers.Get(name) {
+		return .Some(v)
+	}
+	let target = name.ToAsciiLower()
+	for k in headers.Keys() {
+		if k.ToAsciiLower() == target {
+			return headers.Get(k)
+		}
+	}
+	.None
+}
+
+/// 1. RequestContext DIP trait (Spec 86 §2.2).
+///
+/// All receivers use `self` so `dyn RequestContext` dispatch is safe across goroutines.
+pub trait RequestContext {
+	pub fun TraceId(self) -> String
+	pub fun TenantId(self) -> String
+	pub fun ClientIp(self) -> String
+	pub fun Actor(self) -> ?Principal
+	pub fun RemainingBudget(self) -> time.Duration
+	pub fun IsCanceled(self) -> Bool
+	pub fun Header(self, name: String) -> ?String
+	pub fun ClientMeta(self) -> ClientMeta
+}
+
+struct RequestContextState {
+	traceId: String
+	tenantId: String
+	clientIp: String
+	actor: ?Principal
+	clientMeta: ClientMeta
+	headers: Map[String, String]
+	startedAt: time.Instant
+	budget: time.Duration
+	canceled: Bool
+}
+
+/// Thread-safe concrete `RequestContext` backed by RFC 9562 UUIDv7 trace IDs and monotonic deadlines.
+pub struct TramRequestContext {
+	state: ^RequestContextState
+	lock: TramLock
+}
+
+def TramRequestContext {
+	/// Creates a new request context with a freshly generated RFC 9562 UUIDv7 trace ID and timeout budget.
+	pub fun New(
+		peerIp: String,
+		headers: Map[String, String],
+		proxyResolver: TrustedProxyResolver,
+		budget: time.Duration,
+	) -> TramRequestContext {
+		let incomingTrace = LookupHeaderCI(headers, "X-Trace-Id") ?? ""
+		let traceId = if incomingTrace.Len() >= 8 && incomingTrace.Len() <= 64 {
+			SanitizeHeaderToken(incomingTrace, 64)
+		} else {
+			uuid.NewV7().ToString()
+		}
+		let xff = LookupHeaderCI(headers, "X-Forwarded-For")
+		let clientIp = proxyResolver.ResolveClientIp(peerIp, xff)
+		let meta = ClientMeta.FromHeaders(headers)
+		let st = box RequestContextState{
+			traceId: traceId
+			tenantId: ""
+			clientIp: clientIp
+			actor: .None
+			clientMeta: meta
+			headers: headers
+			startedAt: time.Instant.Now()
+			budget: budget
+			canceled: false
+		}
+		TramRequestContext{ state: st; lock: NewTramLock() }
+	}
+
+	/// Attaches an authenticated `Principal` and synchronizes `tenantId` from the principal.
+	pub fun SetActor(self, principal: Principal) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).actor = .Some(principal)
+		if principal.tenantId.Len() > 0 {
+			(*self.state).tenantId = principal.tenantId
+		}
+		UnlockTram(lock)
+	}
+
+	/// Sets the active tenant ID on this context.
+	pub fun SetTenantId(self, tenantId: String) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).tenantId = tenantId
+		UnlockTram(lock)
+	}
+
+	/// Cancels this request context (idempotent).
+	pub fun Cancel(self) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).canceled = true
+		UnlockTram(lock)
+	}
+}
+
+def TramRequestContext: RequestContext {
+	pub fun TraceId(self) -> String {
+		(*self.state).traceId
+	}
+
+	pub fun TenantId(self) -> String {
+		let lock = self.lock
+		LockTram(lock)
+		let t = (*self.state).tenantId
+		UnlockTram(lock)
+		t
+	}
+
+	pub fun ClientIp(self) -> String {
+		(*self.state).clientIp
+	}
+
+	pub fun Actor(self) -> ?Principal {
+		let lock = self.lock
+		LockTram(lock)
+		let a = (*self.state).actor
+		UnlockTram(lock)
+		a
+	}
+
+	pub fun RemainingBudget(self) -> time.Duration {
+		let elapsed = (*self.state).startedAt.Elapsed()
+		let rem = (*self.state).budget - elapsed
+		if rem.IsNegative() {
+			return time.Duration.Zero()
+		}
+		rem
+	}
+
+	pub fun IsCanceled(self) -> Bool {
+		let lock = self.lock
+		LockTram(lock)
+		let c = (*self.state).canceled
+		UnlockTram(lock)
+		if c {
+			return true
+		}
+		self.RemainingBudget().IsZero() && !(*self.state).budget.IsZero()
+	}
+
+	pub fun Header(self, name: String) -> ?String {
+		LookupHeaderCI((*self.state).headers, name)
+	}
+
+	pub fun ClientMeta(self) -> ClientMeta {
+		(*self.state).clientMeta
+	}
+}

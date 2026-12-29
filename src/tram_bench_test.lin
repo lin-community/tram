@@ -1,0 +1,146 @@
+//! Serial performance benchmarks for `tram` core runtime (Layer 4).
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.tmpl
+import std.testing
+import std.time
+
+@Bench
+fun BenchTramRfc9457Sanitize(b: ^testing.Bench) {
+	let err = TramError.Database("DB_ERR", "SQLSTATE 42601 syntax error at SELECT * FROM _tram_users on 10.0.1.9")
+	b.Iter { =>
+		let pd = err.ToProblemDetail("/api/v1/orders", "01JABCDEF0123456789ABCDEFG", true)
+		let js = pd.ToJson()
+		b.Keep(js.Len())
+	}
+}
+
+@Bench
+fun BenchTramStatelessAuthVerify(b: ^testing.Bench) {
+	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	let codec = match StatelessTokenCodec.New(profile, "k1", "tram-bench", 900, 604800) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let token = match codec.IssueAccess(
+		Principal{
+			subjectId: "u1"
+			tenantId: "t1"
+			roles: ["member"]
+			authMethods: ["pwd"]
+			sessionId: "s1"
+		},
+		time.Duration.FromSeconds(900),
+	) {
+		.Ok(tk) => tk
+		.Err(e) => panic e.ToString()
+	}
+	b.Iter { =>
+		match codec.VerifyAccess(token) {
+			.Ok(p) => b.Keep(p.subjectId.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	profile.Close()
+}
+
+@Bench
+fun BenchTramAuditChainAppend(b: ^testing.Bench) {
+	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	let chain = AuditChain.New(profile, "k1")
+	let ev = AuditEvent{
+		action: "order.create"
+		resource: "orders"
+		resourceId: "ord_1"
+		outcome: "allow"
+		actorId: "u1"
+		tenantId: "t1"
+		clientIp: "203.0.113.42"
+		traceId: "01JABCDEF0123456789ABCDEFG"
+		platform: "mp-weixin"
+		clientVersion: "2.1.0"
+		detail: "created"
+		timestampMs: 1700000000000
+	}
+	b.Iter { =>
+		match chain.Append(ev) {
+			.Ok(r) => b.Keep(r.seq)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	profile.Close()
+}
+
+@Bench
+fun BenchTramHtmlLayoutRender(b: ^testing.Bench) {
+	let engine = HtmlViewEngine.FromEmbedFs(TEST_VIEWS_FS, "testdata/views")
+	let ctx = tmpl.Context.New().WithStr("user", "Alice")
+	let slots = Map[String, SafeHtml].New()
+	slots.Set("ops_card", SafeHtml.Escaped("99.99% uptime"))
+	b.Iter { =>
+		match engine.RenderHtml("pages/home.html", ctx, slots) {
+			.Ok(sh) => b.Keep(sh.AsString().Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchTramIdempotencyReplay(b: ^testing.Bench) {
+	let idem = match IdempotencyStore.New(86400000, 1024) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let fp = IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":100}"#.Bytes())
+	let key = "idem_bench_0123456789"
+	_ = idem.BeginAt("t1", key, fp, 1000)
+	idem.CompleteAt("t1", key, 201, #"{"id":"ord_1"}"#, 1010)
+	b.Iter { =>
+		match idem.BeginAt("t1", key, fp, 2000) {
+			.Ok(.Replay(code, _)) => b.Keep(code)
+			_ => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchTramDispatchApi(b: ^testing.Bench) {
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	_ = app.RegisterRoute(
+		RouteMeta{
+			method: "GET"
+			path: "/api/v1/ping"
+			moduleName: "core"
+			handlerName: "core.Ping"
+			policyName: ""
+			isPublic: true
+		},
+		(_ctx, _body) => .Ok(TramResponse{
+			status: 200
+			contentType: "application/json"
+			headers: Map[String, String].New()
+			body: #"{"pong":true}"#
+		}),
+	)
+	app.MarkReady()
+	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let hdrs = Map[String, String].New()
+	let ctx = TramRequestContext.New("127.0.0.1:8080", hdrs, resolver, time.Duration.FromSeconds(5))
+	b.Iter { =>
+		let resp = app.Dispatch(ctx, "GET", "/api/v1/ping", "")
+		b.Keep(resp.status)
+	}
+}

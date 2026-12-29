@@ -1,0 +1,28 @@
+//! `tram`: AI-native, stateless-first full-stack web framework for Lin (`Spec 86`).
+//!
+//! Core runtime modules:
+//! - `error`: `TramError` + RFC 9457 `ProblemDetail` (`application/problem+json`) with prod leak stripping
+//! - `context`: `RequestContext`, `Principal`, `ClientMeta`, UUIDv7 `TraceId`, and `ip-trie` `TrustedProxyResolver`
+//! - `config`: 4-layer external config (`defaults -> tram.toml -> TRAM__* -> CLI`) + fail-fast `ValidateProd()`
+//! - `model`: unified `RecordMeta` (8 `BaseColumns`), `AppendOnlyMeta` (4 immutable columns), `DEFAULT_TENANT_ID`, `SYSTEM_ACTOR_ID`, and 4-dialect DDL helpers
+//! - `logging`: 4-channel structured logging (`access`/`app`/`sql`/`audit`) atop `grove.log` + automatic redaction firewall & PII masking
+//! - `crypto`: `CryptoProfile` (`StandardProfile`: AES-256-GCM + Ed25519 + BLAKE3/SHA-256) + `HsmSigner`/`HsmKeyWrap` slots
+//! - `auth`: `SessionTokenCodec`, dual-track Cookie+CSRF & Bearer+Refresh rotation, WS/SSE `TicketStore`, Argon2id & 5-fail lockout
+//! - `policy`: default-deny RBAC/ABAC, MLPS3 Three-Officer separation, `@TenantScoped` & `@SoftDelete` guards
+//! - `audit`: `AuditSink` DIP + concurrent tamper-evident `AuditChain`
+//! - `store`: `StateStore`, `CacheStore` (W-TinyLFU), `RateLimitStore` (`resilience.KeyedLimiter`), `IdempotencyStore`
+//! - `db_bridge`: `DbMigrationExecutor`, `RunEmbeddedMigrations`, N+1 `QueryBudgetGuard`, redacted slow-SQL logger
+//! - `outbox`: `JobQueue` DIP + `TransactionalOutbox` (`_tram_outbox` / `_tram_outbox_dlq`, exponential backoff, drain)
+//! - `upload`: `ObjectStorage` DIP, `LocalObjectStorage`, `S3StorageConfig` (RustFS/MinIO/S3/R2/OSS), `StorageRegistry`, `magic-mime` validation, forced UUIDv7 keys, signed download URLs
+//! - `view`: `SafeHtml`, `ViewEngine`, `grove.tmpl` extends/block/super/include/slot, Mobile-First HTML, `loom-ui` `/_admin`, SPA fallback
+//! - `http_app`: explicit `TramApp`, Sans-IO `DispatchRequest`/`DispatchJson`, `TRAM001` guardrail, cursor pagination, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, SSE, graceful shutdown
+//! - `sdk_gen`: zero-dependency TypeScript SDK generator (`fetch` / `uni` / `taro` adapters)
+//! - `traits_ext`: `McpToolAdapter`, `KnowledgeStore`, `AiProvider` DIP traits
+
+/// Semantic version of the `tram` framework library aligned with `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Returns the semantic version string of `tram`.
+pub fun Version() -> String {
+	VERSION
+}

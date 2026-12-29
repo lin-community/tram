@@ -1,0 +1,31 @@
+//! `loom-ui` typed SSR bridge active when `views-loom` feature (`dep_loom_ui`) is enabled.
+
+@file:When(BuildTarget.Feature("views-loom"))
+
+import dep_loom_ui as loom_ui
+
+def SafeHtml {
+	/// Constructs a trusted `SafeHtml` fragment directly from a zero-trust escaped `loom_ui.VNode`.
+	pub fun FromVNode(node: loom_ui.VNode) -> SafeHtml {
+		SafeHtml{ raw: loom_ui.Render(node) }
+	}
+}
+
+/// Renders a responsive mobile-first `/_admin` page wrapping `body` (`loom_ui.VNode`) inside the Lin Cyan admin shell.
+pub fun RenderLoomAdminPage(pageTitle: String, body: loom_ui.VNode) -> SafeHtml {
+	let bodySafe = SafeHtml.FromVNode(body)
+	RenderMobileShellHtml(pageTitle, bodySafe, true)
+}
+
+/// Builds a default `/_admin` dashboard card using `loom-ui` components.
+pub fun DefaultAdminMetricCard(title: String, value: String, delta: String) -> loom_ui.VNode {
+	loom_ui.MetricCard(loom_ui.MetricCardProps{
+		label: title
+		value: value
+		unit: ""
+		delta: delta
+		trend: .Up
+		statusLabel: "healthy"
+		statusTone: .Success
+	})
+}

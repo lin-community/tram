@@ -1,0 +1,3 @@
+{% extends "layouts/base.html" %}
+{% block title %}{{ super() }} - Dashboard{% endblock %}
+{% block content %}<h1>Hello {{ user }}</h1><section>{{ slot("ops_card") }}</section>{% endblock %}

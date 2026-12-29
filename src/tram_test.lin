@@ -1,0 +1,452 @@
+//! Core runtime, concurrency (`--race`), `@Embed` migrate/views, outbox, upload, HTTP app, and SDK gen tests for `tram`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.embed
+import db
+import grove.tmpl
+import magic_mime
+import migrate
+import std.testing
+import std.time
+
+@Embed("testdata/migrations/**/*.sql")
+const TEST_MIGRATIONS_FS: embed.Fs
+
+@Embed("testdata/views/**/*.html")
+const TEST_VIEWS_FS: embed.Fs
+
+fun MakeTestProfile(t: ^testing.Test) -> StandardProfile {
+	match StandardProfile.FromMasterSecret("k1", "tram-test-master-secret-entropy-0123456789") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("MakeTestProfile failed: " + e.ToString())
+			panic e.ToString()
+		}
+	}
+}
+
+fun MakeTestCtx(tenantId: String, roles: List[String], platform: String, version: String) -> TramRequestContext {
+	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32", "10.0.0.0/8"]) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let hdrs = Map[String, String].New()
+	hdrs.Set("X-Forwarded-For", "203.0.113.42, 10.1.2.3")
+	hdrs.Set("X-Platform", platform)
+	hdrs.Set("X-Client-Version", version)
+	let ctx = TramRequestContext.New("10.0.0.5:51234", hdrs, resolver, time.Duration.FromSeconds(10))
+	if tenantId.Len() > 0 || roles.Len() > 0 {
+		ctx.SetActor(Principal{
+			subjectId: "usr_01"
+			tenantId: tenantId
+			roles: roles
+			authMethods: ["pwd", "totp"]
+			sessionId: "sess_01"
+		})
+	}
+	ctx
+}
+
+// ============================================================================
+// Layer 3: Concurrent `--race` Stress Tests (placed first)
+// ============================================================================
+
+@Test
+fun TestConcurrentAuditChainAndDispatchRace(t: ^testing.Test) {
+	let profile = MakeTestProfile(t)
+	defer {
+		profile.Close()
+	}
+	let chain = AuditChain.New(profile, "k1")
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let regRes = app.RegisterRoute(RouteMeta{
+		method: "POST"
+		path: "/api/v1/orders"
+		moduleName: "orders"
+		handlerName: "orders.CreateOrder"
+		policyName: "orders.CanCreate"
+		summary: "Create order"
+		idempotent: true
+	}) { ctx, _body =>
+		let ev = AuditEvent.FromContext(ctx, "order.create", "orders", "ord_1", "allow", "created")
+		_ = try chain.Append(ev)
+		.Ok(TramResponse{
+			status: 201
+			contentType: "application/json"
+			headers: Map[String, String].New()
+			body: #"{"ok":true}"#
+		})
+	}
+	match regRes {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	app.MarkReady()
+
+	let workers: I64 = 4
+	let perWorker: I64 = 25
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < workers {
+		let tk = spawn {
+			var okCount: I64 = 0
+			var i: I64 = 0
+			for i < perWorker {
+				let ctx = MakeTestCtx("tenant_a", ["member"], "mp-weixin", "2.1.0")
+				let resp = app.Dispatch(ctx, "POST", "/api/v1/orders", "{}")
+				if resp.status == 201 {
+					okCount += 1
+				}
+				i += 1
+			}
+			okCount
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	var totalOk: I64 = 0
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		totalOk += tasks[ti].Join()
+		ti += 1
+	}
+	t.Equal(totalOk, workers * perWorker, "all concurrent dispatches succeeded")
+	t.Equal(app.InFlightCount(), 0, "zero leaked in-flight count")
+	t.Equal(chain.Len(), workers * perWorker, "all concurrent audit events appended")
+
+	match chain.VerifyRange(1, chain.Len()) {
+		.Ok(rep) => {
+			t.Equal(rep.valid, true, "concurrent audit chain cryptographically valid")
+			t.Equal(rep.checkedCount, workers * perWorker, "verified all records")
+		}
+		.Err(e) => t.Fail("VerifyRange failed: " + e.ToString())
+	}
+
+	// Verify graceful shutdown drain flips /readyz -> 503 and rejects new traffic.
+	let inflight = app.BeginShutdown()
+	t.Equal(inflight, 0, "no in-flight requests during shutdown")
+	let readyCtx = MakeTestCtx("tenant_a", [], "web", "1.0.0")
+	t.Equal(app.Dispatch(readyCtx, "GET", "/readyz", "").status, 503, "/readyz returns 503 while draining")
+	t.Equal(app.Dispatch(readyCtx, "POST", "/api/v1/orders", "{}").status, 503, "new mutations rejected during drain")
+	app.MarkStopped()
+	t.Equal(app.Lifecycle(), LifecycleState.Stopped, "lifecycle transitioned to Stopped")
+}
+
+// ============================================================================
+// Core Runtime & Infrastructure Tests
+// ============================================================================
+
+@Test
+fun TestTrustedProxyResolverAndContextMeta(t: ^testing.Test) {
+	let resolver = match TrustedProxyResolver.FromCidrs(["10.0.0.0/8", "127.0.0.1/32"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Untrusted peer spoofing X-Forwarded-For MUST be ignored!
+	let spoofed = resolver.ResolveClientIp("198.51.100.9:443", .Some("1.2.3.4, 10.0.0.2"))
+	t.Equal(spoofed, "198.51.100.9", "untrusted peer X-Forwarded-For ignored")
+
+	// Trusted proxy chain walks right-to-left stopping at first untrusted IP.
+	let real = resolver.ResolveClientIp("10.0.0.5:8080", .Some("9.9.9.9, 203.0.113.77, 10.1.2.3"))
+	t.Equal(real, "203.0.113.77", "trusted proxy chain peeled to rightmost untrusted client IP")
+
+	let ctx = MakeTestCtx("tenant_x", ["member"], "mp-alipay", "3.4.5")
+	t.Equal(ctx.TraceId().Len(), 36, "auto-generated RFC 9562 UUIDv7 traceId has 36 chars")
+	t.Equal(ctx.ClientIp(), "203.0.113.42", "context resolved real client IP")
+	t.Equal(ctx.ClientMeta().platform, ClientPlatform.MpAlipay, "X-Platform parsed")
+	t.Equal(ctx.ClientMeta().clientVersion, "3.4.5", "X-Client-Version parsed")
+	t.Equal(ctx.IsCanceled(), false, "fresh context not canceled")
+	ctx.Cancel()
+	t.Equal(ctx.IsCanceled(), true, "canceled context reports true")
+}
+
+@Test
+fun TestEmbeddedMigrationsAndDbBridge(t: ^testing.Test) {
+	// 1. Run real @Embed("testdata/migrations/**/*.sql") through L3 migrate + rolling-safety linter.
+	var mockExec = migrate.MockExecutor.New(.Postgres)
+	let cfg = migrate.RunnerConfig.Default("tram-test-node")
+	match RunEmbeddedMigrations(var mockExec, TEST_MIGRATIONS_FS, cfg, true) {
+		.Ok(rep) => {
+			t.Equal(rep.appliedCount, 2, "both @Embed SQL migrations applied cleanly")
+		}
+		.Err(e) => t.Fail("RunEmbeddedMigrations failed: " + e.ToString())
+	}
+
+	// 2. Pooled db.Database bridge + DbMigrationExecutor + N+1 guard + redacted slow-SQL logger.
+	let mockDb = db.MockDriver.New(.Postgres)
+	let poolCfg = PoolConfigFromTram(TramConfig.Default())
+	let pool = match db.ConnectionPool.New(=> mockDb.Acquire(), poolCfg) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let database = db.Database.FromPool(.Postgres, "mock", pool, db.DbLimits.Default())
+	var dbExec = DbMigrationExecutor.New(database, DriverToMigrateDialect(.Postgres), "_tram_migrations")
+	match dbExec.Exec("SELECT 1") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DbMigrationExecutor.Exec failed: " + e.ToString())
+	}
+	match dbExec.Begin() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DbMigrationExecutor.Begin failed: " + e.ToString())
+	}
+	match dbExec.Commit() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DbMigrationExecutor.Commit failed: " + e.ToString())
+	}
+	database.Close()
+	t.Equal(mockDb.ActiveConns(), 0, "pooled DB cleanly closed")
+
+	// N+1 guard & redacted slow-SQL logger.
+	let guard = QueryBudgetGuard.New("trace_n1", 3, 200, true)
+	_ = guard.RecordQuery("SELECT * FROM users WHERE email = 'secret@example.com'", 1, 250)
+	_ = guard.RecordQuery("SELECT 1", 0, 5)
+	_ = guard.RecordQuery("SELECT 2", 0, 5)
+	match guard.RecordQuery("SELECT 3", 0, 5) {
+		.Ok(_) => t.Fail("4th query exceeding maxQueries=3 must trigger TRAM004_N_PLUS_ONE")
+		.Err(e) => t.Equal(e.code, "TRAM004_N_PLUS_ONE", "N+1 budget exceeded code")
+	}
+	let slow = guard.SlowLogs()
+	t.Equal(slow.Len(), 1, "1 slow query logged")
+	t.Equal(slow[0].sqlTemplate.Contains("secret@example.com"), false, "SQL string literal redacted from slow log")
+	t.Equal(slow[0].sqlTemplate.Contains("'?'"), true, "placeholder retained in slow log")
+}
+
+@Test
+fun TestTransactionalOutboxBackoffDlqAndDrain(t: ^testing.Test) {
+	let mock = db.MockDriver.New(.Postgres)
+	let database = mock.Database()
+	let outbox = TransactionalOutbox.New(100, 1000)
+
+	let enqueuedIdBox = box ""
+	let txRes = database.WithTx { tx =>
+		match outbox.EnqueueInTx(tx, JobEnvelope{
+			topic: "orders.created"
+			tenantId: "t1"
+			payloadJson: #"{"order_id":"ord_1"}"#
+			maxAttempts: 2
+		}) {
+			.Ok(id) => {
+				*enqueuedIdBox = id
+				.Ok(.())
+			}
+			.Err(e) => .Err(db.DbError.Query(e.ToString()))
+		}
+	}
+	let enqueuedId = *enqueuedIdBox
+	match txRes {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WithTx EnqueueInTx failed: " + e.ToString())
+	}
+	t.Equal(enqueuedId.Len(), 36, "UUIDv7 job id returned")
+	t.Equal(outbox.PendingCount(), 1, "1 pending outbox job")
+
+	// Poll lease -> Nack attempt 1 -> exponential backoff -> poll again -> Nack attempt 2 -> DLQ!
+	let now0: I64 = 9999999999999
+	let batch1 = outbox.PollLeaseAt(10, 5000, now0)
+	t.Equal(batch1.Len(), 1, "1 job leased")
+	t.Equal(batch1[0].attempts, 1, "attempt 1")
+	match outbox.NackAt(enqueuedId, "smtp timeout", 0, now0) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Too early (before 100ms backoff): not re-leased yet.
+	t.Equal(outbox.PollLeaseAt(10, 5000, now0 + 50).Len(), 0, "backoff prevents immediate retry")
+
+	// After 100ms backoff: leased for attempt 2 -> Nack moves to _tram_outbox_dlq!
+	let batch2 = outbox.PollLeaseAt(10, 5000, now0 + 150)
+	t.Equal(batch2.Len(), 1, "job re-leased after backoff")
+	t.Equal(batch2[0].attempts, 2, "attempt 2")
+	match outbox.NackAt(enqueuedId, "permanent failure", 0, now0 + 150) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(outbox.PendingCount(), 0, "job removed from active queue")
+	let dlq = outbox.DeadLetters()
+	t.Equal(dlq.Len(), 1, "job moved to _tram_outbox_dlq")
+	t.Equal(dlq[0].reason, "permanent failure", "DLQ reason preserved")
+	t.Equal(outbox.BeginDrain(), 0, "graceful drain reports 0 in-flight leases")
+}
+
+@Test
+fun TestStreamingMagicMimeUploadValidation(t: ^testing.Test) {
+	// Valid PNG header
+	let png: List[U8] = [
+		0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8,
+		0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+	]
+	match ValidateStreamingUpload(
+		"tenant-1",
+		"avatar.png",
+		"image/png",
+		png.AsSlice(),
+		magic_mime.UploadPolicy.StrictImages(),
+		1048576,
+	) {
+		.Ok(up) => {
+			t.Equal(up.canonicalMime, "image/png", "PNG detected")
+			t.Equal(up.storageKey.StartsWith("tenant-1/"), true, "tenant prefix applied")
+			t.Equal(up.storageKey.EndsWith(".png"), true, "canonical .png ext")
+			t.Equal(up.sha256Hex.Len(), 64, "SHA-256 hex recorded")
+		}
+		.Err(e) => t.Fail("valid PNG rejected: " + e.ToString())
+	}
+
+	// Disguised ELF executable masquerading as .png MUST be blocked!
+	let elf: List[U8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8]
+	match ValidateStreamingUpload(
+		"tenant-1",
+		"evil.png",
+		"image/png",
+		elf.AsSlice(),
+		magic_mime.UploadPolicy.StrictImages(),
+		1048576,
+	) {
+		.Ok(_) => t.Fail("ELF disguised as PNG must be rejected")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "ELF blocked with 422")
+	}
+
+	// Polyglot GIF + <script> MUST be blocked!
+	let polyglot = "GIF89a<html><script>alert(1)</script></html>"
+	match ValidateStreamingUpload(
+		"tenant-1",
+		"poly.gif",
+		"image/gif",
+		polyglot.Bytes(),
+		magic_mime.UploadPolicy.StrictImages(),
+		1048576,
+	) {
+		.Ok(_) => t.Fail("polyglot GIF+script must be rejected")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "polyglot blocked")
+	}
+
+	// Path traversal filename MUST be blocked!
+	match ValidateStreamingUpload(
+		"tenant-1",
+		"../../etc/passwd.png",
+		"image/png",
+		png.AsSlice(),
+		magic_mime.UploadPolicy.StrictImages(),
+		1048576,
+	) {
+		.Ok(_) => t.Fail("path traversal filename must be rejected")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "traversal filename blocked")
+	}
+}
+
+@Test
+fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
+	let engine = HtmlViewEngine.FromEmbedFs(TEST_VIEWS_FS, "testdata/views")
+	let ctx = tmpl.Context.New().WithStr("user", "<script>alert(1)</script>")
+	let slots = Map[String, SafeHtml].New()
+	slots.Set("ops_card", SafeHtml.Escaped("Healthy & Fast"))
+
+	match engine.RenderHtml("pages/home.html", ctx, slots) {
+		.Ok(sh) => {
+			let html = sh.AsString()
+			t.Equal(html.Contains("<title>Tram - Dashboard</title>"), true, "extends + block + super() resolved")
+			t.Equal(html.Contains(#"<nav class="tram-nav">"#), true, "include partial resolved")
+			t.Equal(
+				html.Contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+				true,
+				"XSS auto-escaped in template variable",
+			)
+			t.Equal(html.Contains("<script>"), false, "no raw script tag leaked")
+			t.Equal(html.Contains("Healthy &amp; Fast"), true, "SafeHtml slot injected safely")
+		}
+		.Err(e) => t.Fail("RenderHtml failed: " + e.ToString())
+	}
+
+	// Cycle detection in extends!
+	let cycMap = Map[String, String].New()
+	cycMap.Set("a.html", #"{% extends "b.html" %}"#)
+	cycMap.Set("b.html", #"{% extends "a.html" %}"#)
+	let cycEngine = HtmlViewEngine.FromMap(cycMap)
+	match cycEngine.RenderHtml("a.html", tmpl.Context.New(), Map[String, SafeHtml].New()) {
+		.Ok(_) => t.Fail("template extends cycle must be rejected")
+		.Err(e) => t.Equal(e.code, "EXTENDS_CYCLE", "extends cycle detected")
+	}
+
+	// Path traversal in template path MUST be rejected!
+	match engine.RenderHtml("../secret.html", tmpl.Context.New(), Map[String, SafeHtml].New()) {
+		.Ok(_) => t.Fail("path traversal template must be rejected")
+		.Err(e) => t.Equal(e.code, "TPL_PATH_TRAVERSAL", "template traversal blocked")
+	}
+
+	// Default security headers & CSP nonce.
+	let nonce = match GenerateCspNonce() {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let secHdrs = DefaultSecurityHeaders(nonce, true)
+	t.Equal(secHdrs.Get("X-Frame-Options") ?? "", "DENY", "XFO DENY")
+	t.Equal(secHdrs.Get("X-Content-Type-Options") ?? "", "nosniff", "nosniff set")
+	t.Equal(
+		(secHdrs.Get("Content-Security-Policy") ?? "").Contains("'nonce-" + nonce + "'"),
+		true,
+		"CSP nonce embedded",
+	)
+
+	// Cursor pagination, SSE, OpenAPI, Introspect, ClientMeta endpoints.
+	let cur = EncodeCursor("2026-12-29T00:00:00Z", "01JABCDEF")
+	match DecodeCursor(cur) {
+		.Ok(pair) => {
+			t.Equal(pair.0, "2026-12-29T00:00:00Z", "cursor sortKey round-trip")
+			t.Equal(pair.1, "01JABCDEF", "cursor id round-trip")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match FormatSseFrame("order.updated", "42", #"{"status":"paid"}"#, 3000) {
+		.Ok(frame) => {
+			t.Equal(frame.Contains("event: order.updated"), true, "SSE event line formatted")
+			t.Equal(frame.Contains(#"data: {"status":"paid"}"#), true, "SSE data line formatted")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Zero-dependency TypeScript SDK generator (types.ts + client.ts + fetch/uni/taro adapters).
+	let tsTypes = GenerateTsTypes([
+		TsDtoSpec{
+			name: "OrderResp"
+			fields: [
+				TsFieldSpec{ name: "id"; tsType: "string" },
+				TsFieldSpec{ name: "total_cents"; tsType: "number" },
+			]
+		},
+	])
+	t.Equal(tsTypes.Contains("export interface OrderResp"), true, "types.ts emits DTO")
+	t.Equal(tsTypes.Contains("export interface CursorPage<T>"), true, "types.ts emits CursorPage")
+	let tsClient = GenerateTsClient([
+		TsEndpointSpec{
+			methodName: "createOrder"
+			httpMethod: "POST"
+			path: "/api/v1/orders"
+			requestType: "OrderResp"
+			responseType: "OrderResp"
+			idempotent: true
+		},
+	])
+	t.Equal(tsClient.Contains("TramProblemError"), true, "client.ts emits RFC 9457 error class")
+	t.Equal(tsClient.Contains("refreshAccessToken"), true, "client.ts emits auto-401 refresh")
+	t.Equal(GenerateAdapter(.Fetch).Contains("fetchAdapter"), true, "fetchAdapter generated")
+	t.Equal(GenerateAdapter(.Uni).Contains("uni.request"), true, "uniAdapter generated")
+	t.Equal(GenerateAdapter(.Taro).Contains("Taro.request"), true, "taroAdapter generated")
+}

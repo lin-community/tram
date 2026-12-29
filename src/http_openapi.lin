@@ -1,0 +1,44 @@
+//! OpenAPI 3.1.0 serializer powered by `lin-community/openapi` when `openapi` feature is active.
+
+@file:When(BuildTarget.Feature("openapi"))
+
+import dep_openapi as openapi
+import std.strings
+
+/// Builds a validated OpenAPI 3.1.0 JSON specification from registered `TramApp` routes.
+pub fun BuildOpenApiJson(appName: String, version: String, routes: List[RouteMeta]) -> String ! TramError {
+	var doc = openapi.OpenApiDoc.New(appName, version)
+	if let .Err(e) = doc.AddBearerAuth("bearerAuth") {
+		return .Err(TramError.Internal("OPENAPI_BUILD_FAILED", e.ToString()))
+	}
+	var i: I64 = 0
+	for i < routes.Len() {
+		let r = routes[i]
+		let responses = Map[String, openapi.Response].New()
+		responses.Set("200", openapi.Response.Ok("Success"))
+		responses.Set("400", openapi.Response.Ok("RFC 9457 ProblemDetail"))
+		if !r.isPublic {
+			responses.Set("401", openapi.Response.Ok("Unauthorized"))
+			responses.Set("403", openapi.Response.Ok("Forbidden"))
+		}
+		let tags: List[String] = if r.moduleName.Len() > 0 {
+			[r.moduleName]
+		} else {
+			["core"]
+		}
+		let op = openapi.Operation{
+			operationId: r.handlerName
+			summary: r.summary
+			tags: tags
+			responses: responses
+		}
+		if let .Err(e) = doc.AddOperation(r.method.ToAsciiLower(), r.path, op) {
+			return .Err(TramError.Internal("OPENAPI_OP_FAILED", e.ToString()))
+		}
+		i += 1
+	}
+	match doc.ToJson() {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(TramError.Internal("OPENAPI_SERIALIZE_FAILED", e.ToString()))
+	}
+}

@@ -1,0 +1,297 @@
+//! Unified table base columns (`RecordMeta`, `AppendOnlyMeta`, `OptionalColumnFlags`) and 4-dialect DDL helpers (Spec 86 §5.1).
+
+import migrate
+import std.strings
+import uuid
+
+/// Default single-tenant UUIDv7 allowing zero-migration expansion to multi-tenancy.
+pub const DEFAULT_TENANT_ID: String = "00000000-0000-7000-8000-000000000001"
+
+/// Canonical system actor UUIDv7 used by background jobs and automated migrations (never NULL for MLPS3).
+pub const SYSTEM_ACTOR_ID: String = "00000000-0000-7000-8000-000000000000"
+
+/// Standard 8 base columns embedded in every mutable business entity (`Spec 86 §5.1`).
+///
+/// - `id`: RFC 9562 UUIDv7 primary key
+/// - `tenantId`: RFC 9562 UUIDv7 (`DEFAULT_TENANT_ID` for single-tenant deployments)
+/// - `createdAt` / `updatedAt`: UTC Unix milliseconds
+/// - `createdBy` / `updatedBy`: RFC 9562 UUIDv7 (`SYSTEM_ACTOR_ID` for background jobs, never NULL)
+/// - `deletedAt`: UTC Unix milliseconds (`0` = active; avoids SQL `UNIQUE(..., deleted_at)` NULL duplicate pitfall!)
+/// - `version`: optimistic lock counter starting at `1` (`UPDATE ... WHERE version = ?` -> 0 rows => `409 Conflict`)
+pub struct RecordMeta {
+	pub id: String
+	pub tenantId: String
+	pub createdAt: I64
+	pub updatedAt: I64
+	pub createdBy: String
+	pub updatedBy: String
+	pub deletedAt: I64
+	pub version: I64
+}
+
+def RecordMeta {
+	/// Constructs a new active `RecordMeta` with fresh `uuid.NewV7()`, `deletedAt = 0`, and `version = 1`.
+	///
+	/// Empty `tenantId` defaults to `DEFAULT_TENANT_ID`; empty `actorId` defaults to `SYSTEM_ACTOR_ID`.
+	pub fun New(tenantId: String, actorId: String, nowMs: I64) -> RecordMeta {
+		let tid = if tenantId.Trim().Len() > 0 {
+			tenantId.Trim()
+		} else {
+			DEFAULT_TENANT_ID
+		}
+		let aid = if actorId.Trim().Len() > 0 {
+			actorId.Trim()
+		} else {
+			SYSTEM_ACTOR_ID
+		}
+		RecordMeta{
+			id: uuid.NewV7().ToString()
+			tenantId: tid
+			createdAt: nowMs
+			updatedAt: nowMs
+			createdBy: aid
+			updatedBy: aid
+			deletedAt: 0
+			version: 1
+		}
+	}
+
+	/// Updates `updatedAt`, `updatedBy`, and increments optimistic lock `version` by 1.
+	pub fun Touch(var self, actorId: String, nowMs: I64) {
+		let aid = if actorId.Trim().Len() > 0 {
+			actorId.Trim()
+		} else {
+			SYSTEM_ACTOR_ID
+		}
+		self.updatedAt = nowMs
+		self.updatedBy = aid
+		self.version += 1
+	}
+
+	/// Soft-deletes this record (`deletedAt = nowMs`), updates `updatedAt`/`updatedBy`, and bumps `version`.
+	pub fun MarkDeleted(var self, actorId: String, nowMs: I64) {
+		let aid = if actorId.Trim().Len() > 0 {
+			actorId.Trim()
+		} else {
+			SYSTEM_ACTOR_ID
+		}
+		let ts = if nowMs > 0 { nowMs } else { 1 }
+		self.deletedAt = ts
+		self.updatedAt = ts
+		self.updatedBy = aid
+		self.version += 1
+	}
+
+	/// Returns `true` if this record has been soft-deleted (`deletedAt > 0`).
+	pub fun IsDeleted(self) -> Bool {
+		self.deletedAt > 0
+	}
+}
+
+/// Top-level constructor alias matching Spec 86 §5.1.
+pub fun NewRecordMeta(tenantId: String, actorId: String, nowMs: I64) -> RecordMeta {
+	RecordMeta.New(tenantId, actorId, nowMs)
+}
+
+/// Immutable 4 base columns for `@AppendOnly` tables (`_tram_audit_logs`, `_tram_outbox`, financial ledgers).
+///
+/// Intentionally omits `updatedAt`, `deletedAt`, and `version`.
+pub struct AppendOnlyMeta {
+	pub id: String
+	pub tenantId: String
+	pub createdAt: I64
+	pub createdBy: String
+}
+
+def AppendOnlyMeta {
+	/// Constructs a new `AppendOnlyMeta` with fresh `uuid.NewV7()`.
+	pub fun New(tenantId: String, actorId: String, nowMs: I64) -> AppendOnlyMeta {
+		let tid = if tenantId.Trim().Len() > 0 {
+			tenantId.Trim()
+		} else {
+			DEFAULT_TENANT_ID
+		}
+		let aid = if actorId.Trim().Len() > 0 {
+			actorId.Trim()
+		} else {
+			SYSTEM_ACTOR_ID
+		}
+		AppendOnlyMeta{
+			id: uuid.NewV7().ToString()
+			tenantId: tid
+			createdAt: nowMs
+			createdBy: aid
+		}
+	}
+}
+
+/// Top-level constructor alias for `AppendOnlyMeta`.
+pub fun NewAppendOnlyMeta(tenantId: String, actorId: String, nowMs: I64) -> AppendOnlyMeta {
+	AppendOnlyMeta.New(tenantId, actorId, nowMs)
+}
+
+/// Opt-in standard column flags (`@WithRemark`, `@WithStatus`, `@WithSort`, `@WithExt`).
+pub struct OptionalColumnFlags {
+	pub withRemark: Bool = false
+	pub withStatus: Bool = false
+	pub withSort: Bool = false
+	pub withExt: Bool = false
+}
+
+/// Validates a SQL table or column identifier strictly against `[a-z_][a-z0-9_]{0,63}` (anti-SQLi).
+pub fun ValidateModelIdentifier(ident: String) -> Unit ! TramError {
+	let bs = ident.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > 64 {
+		return .Err(TramError.InvalidConfig("INVALID_SQL_IDENT", "tram: SQL identifier must be 1..64 bytes"))
+	}
+	let first = bs[0]
+	let firstOk = (first >= b'a' && first <= b'z') || first == b'_'
+	if !firstOk {
+		return .Err(TramError.InvalidConfig(
+			"INVALID_SQL_IDENT",
+			"tram: SQL identifier must start with lowercase ASCII letter or '_'",
+		))
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			return .Err(TramError.InvalidConfig("INVALID_SQL_IDENT", "tram: SQL identifier contains forbidden character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Emits the 8 standard `BaseColumns` SQL column definitions for `dialect` (`Postgres`/`MySql`/`LinDb`/`Sqlite`).
+pub fun BaseColumnsSql(dialect: migrate.SqlDialect) -> String {
+	match dialect {
+		.Postgres => """
+				id UUID PRIMARY KEY,
+				tenant_id UUID NOT NULL,
+				created_at BIGINT NOT NULL,
+				updated_at BIGINT NOT NULL,
+				created_by UUID NOT NULL,
+				updated_by UUID NOT NULL,
+				deleted_at BIGINT NOT NULL DEFAULT 0,
+				version BIGINT NOT NULL DEFAULT 1
+			"""
+		.MySql => """
+				id CHAR(36) PRIMARY KEY,
+				tenant_id CHAR(36) NOT NULL,
+				created_at BIGINT NOT NULL,
+				updated_at BIGINT NOT NULL,
+				created_by CHAR(36) NOT NULL,
+				updated_by CHAR(36) NOT NULL,
+				deleted_at BIGINT NOT NULL DEFAULT 0,
+				version BIGINT NOT NULL DEFAULT 1
+			"""
+		.LinDb => """
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				created_at BIGINT NOT NULL,
+				updated_at BIGINT NOT NULL,
+				created_by TEXT NOT NULL,
+				updated_by TEXT NOT NULL,
+				deleted_at BIGINT NOT NULL DEFAULT 0,
+				version BIGINT NOT NULL DEFAULT 1
+			"""
+		.Sqlite => """
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				created_by TEXT NOT NULL,
+				updated_by TEXT NOT NULL,
+				deleted_at INTEGER NOT NULL DEFAULT 0,
+				version INTEGER NOT NULL DEFAULT 1
+			"""
+	}
+}
+
+/// Emits the 4 immutable `@AppendOnly` base column SQL definitions for `dialect`.
+pub fun AppendOnlyColumnsSql(dialect: migrate.SqlDialect) -> String {
+	match dialect {
+		.Postgres => """
+				id UUID PRIMARY KEY,
+				tenant_id UUID NOT NULL,
+				created_at BIGINT NOT NULL,
+				created_by UUID NOT NULL
+			"""
+		.MySql => """
+				id CHAR(36) PRIMARY KEY,
+				tenant_id CHAR(36) NOT NULL,
+				created_at BIGINT NOT NULL,
+				created_by CHAR(36) NOT NULL
+			"""
+		.LinDb => """
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				created_at BIGINT NOT NULL,
+				created_by TEXT NOT NULL
+			"""
+		.Sqlite => """
+				id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				created_by TEXT NOT NULL
+			"""
+	}
+}
+
+/// Emits optional opt-in column SQL fragments (`@WithRemark`, `@WithStatus`, `@WithSort`, `@WithExt`).
+pub fun OptionalColumnsSql(dialect: migrate.SqlDialect, flags: OptionalColumnFlags) -> String {
+	let parts: List[String] = []
+	if flags.withRemark {
+		parts.Push("remark VARCHAR(500) NOT NULL DEFAULT ''")
+	}
+	if flags.withStatus {
+		parts.Push("status SMALLINT NOT NULL DEFAULT 1")
+	}
+	if flags.withSort {
+		parts.Push("sort_order INTEGER NOT NULL DEFAULT 0")
+	}
+	if flags.withExt {
+		let jsonType = match dialect {
+			.Postgres => "JSONB NOT NULL DEFAULT '{}'::jsonb"
+			.MySql => "JSON NOT NULL"
+			.LinDb => "TEXT NOT NULL DEFAULT '{}'"
+			.Sqlite => "TEXT NOT NULL DEFAULT '{}'"
+		}
+		parts.Push("ext_json " + jsonType)
+	}
+	if parts.Len() == 0 {
+		return ""
+	}
+	let sb = StringBuilder.WithCapacity(128)
+	var i: I64 = 0
+	for i < parts.Len() {
+		if i > 0 {
+			sb.Append(",\n")
+		}
+		sb.Append("\t")
+		sb.Append(parts[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Emits the default tenant+active index DDL (`idx_<table>_tenant_active (tenant_id, deleted_at, id DESC)`).
+pub fun BaseIndexesSql(dialect: migrate.SqlDialect, tableName: String) -> String ! TramError {
+	try ValidateModelIdentifier(tableName)
+	let idxName = "idx_" + tableName + "_tenant_active"
+	match dialect {
+		.Postgres => .Ok("CREATE INDEX CONCURRENTLY IF NOT EXISTS " + idxName + " ON " + tableName + " (tenant_id, deleted_at, id DESC);")
+		_ => .Ok("CREATE INDEX IF NOT EXISTS " + idxName + " ON " + tableName + " (tenant_id, deleted_at, id DESC);")
+	}
+}
+
+/// Emits a soft-delete-safe unique index template (`uk_<table>_tenant_<col> (tenant_id, <col>, deleted_at)`).
+pub fun UniqueActiveIndexSql(tableName: String, col: String) -> String ! TramError {
+	try ValidateModelIdentifier(tableName)
+	try ValidateModelIdentifier(col)
+	let ukName = "uk_" + tableName + "_tenant_" + col
+	.Ok("CREATE UNIQUE INDEX " + ukName + " ON " + tableName + " (tenant_id, " + col + ", deleted_at);")
+}

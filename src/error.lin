@@ -1,0 +1,395 @@
+//! Structured `TramError` and RFC 9457 `ProblemDetail` (`application/problem+json`) with prod sanitization.
+
+import std.strings
+
+/// Canonical RFC 9457 media type for `tram` API errors.
+pub const PROBLEM_JSON_CONTENT_TYPE: String = "application/problem+json; charset=utf-8"
+
+/// High-level classification of framework and domain errors.
+pub enum TramErrorKind {
+	BadRequest
+	Unauthorized
+	Forbidden
+	NotFound
+	Conflict
+	Unprocessable
+	TooManyRequests
+	PayloadTooLarge
+	Internal
+	ServiceUnavailable
+	InvalidConfig
+	Crypto
+	Database
+	Migration
+	PolicyDenied
+	AuditTampered
+}
+
+def TramErrorKind: Eq, ToString {
+	pub fun Eq(self, other: TramErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.BadRequest => "BadRequest"
+			.Unauthorized => "Unauthorized"
+			.Forbidden => "Forbidden"
+			.NotFound => "NotFound"
+			.Conflict => "Conflict"
+			.Unprocessable => "Unprocessable"
+			.TooManyRequests => "TooManyRequests"
+			.PayloadTooLarge => "PayloadTooLarge"
+			.Internal => "Internal"
+			.ServiceUnavailable => "ServiceUnavailable"
+			.InvalidConfig => "InvalidConfig"
+			.Crypto => "Crypto"
+			.Database => "Database"
+			.Migration => "Migration"
+			.PolicyDenied => "PolicyDenied"
+			.AuditTampered => "AuditTampered"
+		}
+	}
+}
+
+def TramErrorKind {
+	/// Maps this error kind to its standard HTTP status code.
+	pub fun HttpStatus(self) -> I64 {
+		match self {
+			.BadRequest => 400
+			.Unauthorized => 401
+			.Forbidden => 403
+			.PolicyDenied => 403
+			.NotFound => 404
+			.Conflict => 409
+			.PayloadTooLarge => 413
+			.Unprocessable => 422
+			.TooManyRequests => 429
+			.ServiceUnavailable => 503
+			.InvalidConfig => 500
+			.Crypto => 500
+			.Database => 500
+			.Migration => 500
+			.AuditTampered => 500
+			.Internal => 500
+		}
+	}
+
+	/// Returns the RFC 9457 problem `type` URI for this error kind.
+	pub fun ProblemType(self) -> String {
+		match self {
+			.BadRequest => "https://tram.lin-lang.dev/problems/bad-request"
+			.Unauthorized => "https://tram.lin-lang.dev/problems/unauthorized"
+			.Forbidden => "https://tram.lin-lang.dev/problems/forbidden"
+			.PolicyDenied => "https://tram.lin-lang.dev/problems/policy-denied"
+			.NotFound => "https://tram.lin-lang.dev/problems/not-found"
+			.Conflict => "https://tram.lin-lang.dev/problems/conflict"
+			.PayloadTooLarge => "https://tram.lin-lang.dev/problems/payload-too-large"
+			.Unprocessable => "https://tram.lin-lang.dev/problems/validation-failed"
+			.TooManyRequests => "https://tram.lin-lang.dev/problems/rate-limited"
+			.ServiceUnavailable => "https://tram.lin-lang.dev/problems/service-unavailable"
+			.InvalidConfig => "https://tram.lin-lang.dev/problems/invalid-config"
+			.Crypto => "https://tram.lin-lang.dev/problems/crypto-error"
+			.Database => "https://tram.lin-lang.dev/problems/database-error"
+			.Migration => "https://tram.lin-lang.dev/problems/migration-error"
+			.AuditTampered => "https://tram.lin-lang.dev/problems/audit-tampered"
+			.Internal => "https://tram.lin-lang.dev/problems/internal-error"
+		}
+	}
+
+	/// Returns a safe, human-readable RFC 9457 `title`.
+	pub fun Title(self) -> String {
+		match self {
+			.BadRequest => "Bad Request"
+			.Unauthorized => "Unauthorized"
+			.Forbidden => "Forbidden"
+			.PolicyDenied => "Policy Denied"
+			.NotFound => "Not Found"
+			.Conflict => "Conflict"
+			.PayloadTooLarge => "Payload Too Large"
+			.Unprocessable => "Validation Failed"
+			.TooManyRequests => "Too Many Requests"
+			.ServiceUnavailable => "Service Unavailable"
+			.InvalidConfig => "Invalid Configuration"
+			.Crypto => "Cryptographic Error"
+			.Database => "Database Error"
+			.Migration => "Migration Error"
+			.AuditTampered => "Audit Integrity Failure"
+			.Internal => "Internal Server Error"
+		}
+	}
+}
+
+/// Field-level validation error embedded inside RFC 9457 `ProblemDetail.errors`.
+pub struct FieldError {
+	pub field: String
+	pub code: String
+	pub message: String
+}
+
+def FieldError {
+	pub fun New(field: String, code: String, message: String) -> FieldError {
+		FieldError{ field: field; code: code; message: message }
+	}
+}
+
+/// Structured error propagated across all `tram` APIs (`-> T ! TramError`).
+pub struct TramError {
+	pub kind: TramErrorKind
+	pub code: String
+	pub message: String
+	pub detail: String = ""
+	pub fieldErrors: List[FieldError] = []
+	pub retryAfterSec: I64 = 0
+}
+
+def TramError {
+	pub fun New(kind: TramErrorKind, code: String, message: String) -> TramError {
+		TramError{ kind: kind; code: code; message: message }
+	}
+
+	pub fun BadRequest(code: String, message: String) -> TramError {
+		TramError{ kind: .BadRequest; code: code; message: message }
+	}
+
+	pub fun Unauthorized(code: String, message: String) -> TramError {
+		TramError{ kind: .Unauthorized; code: code; message: message }
+	}
+
+	pub fun Forbidden(code: String, message: String) -> TramError {
+		TramError{ kind: .Forbidden; code: code; message: message }
+	}
+
+	pub fun PolicyDenied(code: String, message: String) -> TramError {
+		TramError{ kind: .PolicyDenied; code: code; message: message }
+	}
+
+	pub fun NotFound(code: String, message: String) -> TramError {
+		TramError{ kind: .NotFound; code: code; message: message }
+	}
+
+	pub fun Conflict(code: String, message: String) -> TramError {
+		TramError{ kind: .Conflict; code: code; message: message }
+	}
+
+	pub fun Unprocessable(code: String, message: String, fields: List[FieldError]) -> TramError {
+		TramError{
+			kind: .Unprocessable
+			code: code
+			message: message
+			fieldErrors: fields
+		}
+	}
+
+	pub fun TooManyRequests(message: String, retryAfterSec: I64) -> TramError {
+		TramError{
+			kind: .TooManyRequests
+			code: "RATE_LIMITED"
+			message: message
+			retryAfterSec: if retryAfterSec > 0 { retryAfterSec } else { 1 }
+		}
+	}
+
+	pub fun PayloadTooLarge(message: String) -> TramError {
+		TramError{ kind: .PayloadTooLarge; code: "PAYLOAD_TOO_LARGE"; message: message }
+	}
+
+	pub fun InvalidConfig(code: String, message: String) -> TramError {
+		TramError{ kind: .InvalidConfig; code: code; message: message }
+	}
+
+	pub fun Crypto(code: String, message: String) -> TramError {
+		TramError{ kind: .Crypto; code: code; message: message }
+	}
+
+	pub fun Database(code: String, message: String) -> TramError {
+		TramError{ kind: .Database; code: code; message: message }
+	}
+
+	pub fun Migration(code: String, message: String) -> TramError {
+		TramError{ kind: .Migration; code: code; message: message }
+	}
+
+	pub fun AuditTampered(message: String) -> TramError {
+		TramError{ kind: .AuditTampered; code: "AUDIT_TAMPERED"; message: message }
+	}
+
+	pub fun ServiceUnavailable(message: String) -> TramError {
+		TramError{
+			kind: .ServiceUnavailable
+			code: "SERVICE_UNAVAILABLE"
+			message: message
+		}
+	}
+
+	pub fun Internal(code: String, message: String) -> TramError {
+		TramError{ kind: .Internal; code: code; message: message }
+	}
+
+	/// Converts this `TramError` into an RFC 9457 `ProblemDetail`.
+	///
+	/// When `prodMode` is `true`, all internal `5xx` diagnostics and any accidental SQL,
+	/// stack trace, secret, or internal IP leaks in `4xx` messages are strictly stripped.
+	pub fun ToProblemDetail(self, instance: String, traceId: String, prodMode: Bool) -> ProblemDetail {
+		let status = self.kind.HttpStatus()
+		let rawDetail = if self.detail.Len() > 0 {
+			self.detail
+		} else {
+			self.message
+		}
+		let safeDetail = if prodMode {
+			SanitizeProdDetail(status, rawDetail)
+		} else {
+			rawDetail
+		}
+		ProblemDetail{
+			typeUri: self.kind.ProblemType()
+			title: self.kind.Title()
+			status: status
+			detail: safeDetail
+			instance: instance
+			traceId: traceId
+			code: self.code
+			errors: self.fieldErrors
+		}
+	}
+}
+
+def TramError: ToString {
+	pub fun ToString(self) -> String {
+		if self.code.Len() > 0 {
+			return "tram " + self.kind.ToString() + " [" + self.code + "]: " + self.message
+		}
+		"tram " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// RFC 9457 `application/problem+json` response body.
+pub struct ProblemDetail {
+	pub typeUri: String
+	pub title: String
+	pub status: I64
+	pub detail: String
+	pub instance: String
+	pub traceId: String
+	pub code: String
+	pub errors: List[FieldError] = []
+}
+
+def ProblemDetail {
+	/// Serializes this `ProblemDetail` to deterministic RFC 9457 JSON.
+	pub fun ToJson(self) -> String {
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append(#"{"type":"#)
+		AppendJsonQuoted(sb, self.typeUri)
+		sb.Append(#","title":"#)
+		AppendJsonQuoted(sb, self.title)
+		sb.Append(#","status":"#)
+		sb.AppendI64(self.status)
+		sb.Append(#","detail":"#)
+		AppendJsonQuoted(sb, self.detail)
+		sb.Append(#","instance":"#)
+		AppendJsonQuoted(sb, self.instance)
+		sb.Append(#","trace_id":"#)
+		AppendJsonQuoted(sb, self.traceId)
+		sb.Append(#","code":"#)
+		AppendJsonQuoted(sb, self.code)
+		sb.Append(#","errors":["#)
+		var i: I64 = 0
+		for i < self.errors.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let fe = self.errors[i]
+			sb.Append(#"{"field":"#)
+			AppendJsonQuoted(sb, fe.field)
+			sb.Append(#","code":"#)
+			AppendJsonQuoted(sb, fe.code)
+			sb.Append(#","message":"#)
+			AppendJsonQuoted(sb, fe.message)
+			sb.AppendByte(b'}')
+			i += 1
+		}
+		sb.Append("]}")
+		sb.Build()
+	}
+}
+
+/// Returns `true` if `text` contains patterns that must never be exposed in production error bodies.
+pub fun ContainsSensitiveLeak(text: String) -> Bool {
+	let lower = text.ToAsciiLower()
+	if lower.Contains("select ") || lower.Contains("insert into") ||
+			lower.Contains("update ") || lower.Contains("delete from") {
+		return true
+	}
+	if lower.Contains("syntax error at or near") || lower.Contains("sqlstate") || lower.Contains("_tram_") {
+		return true
+	}
+	if lower.Contains("password=") || lower.Contains("secret=") || lower.Contains("bearer ") ||
+			lower.Contains("postgres://") || lower.Contains("mysql://") {
+		return true
+	}
+	if lower.Contains("stack trace") || lower.Contains("panic:") || lower.Contains(".lin:") {
+		return true
+	}
+	if ContainsIpv4Literal(lower) {
+		return true
+	}
+	false
+}
+
+/// Detects dotted IPv4 quads (e.g. `10.0.1.5`, `127.0.0.1`) in error messages.
+fun ContainsIpv4Literal(s: String) -> Bool {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		if bs[i] >= b'0' && bs[i] <= b'9' {
+			var j = i
+			var dots: I64 = 0
+			var digitsInOctet: I64 = 0
+			var valid = true
+			for j < n {
+				let c = bs[j]
+				if c >= b'0' && c <= b'9' {
+					digitsInOctet += 1
+					if digitsInOctet > 3 {
+						valid = false
+						break
+					}
+				} else if c == b'.' {
+					if digitsInOctet == 0 {
+						valid = false
+						break
+					}
+					dots += 1
+					digitsInOctet = 0
+					if dots > 3 {
+						valid = false
+						break
+					}
+				} else {
+					break
+				}
+				j += 1
+			}
+			if valid && dots == 3 && digitsInOctet > 0 {
+				return true
+			}
+			i = j
+		}
+		i += 1
+	}
+	false
+}
+
+/// Strips sensitive internal details in production mode.
+pub fun SanitizeProdDetail(status: I64, rawDetail: String) -> String {
+	if status >= 500 {
+		return "An internal error occurred. Reference the trace_id when contacting support."
+	}
+	if ContainsSensitiveLeak(rawDetail) {
+		return "The request could not be processed."
+	}
+	rawDetail
+}

@@ -1,0 +1,444 @@
+//! Production 4-channel structured logging (`access`/`app`/`sql`/`audit`) atop `grove.log` with automatic redaction firewall (Spec 86 §6.1).
+
+import grove.log
+import std.io
+import std.strings
+
+/// Default maximum log line length in bytes (`16 KiB`) preventing log flooding / OOM.
+pub const DEFAULT_MAX_LOG_RECORD_BYTES: I64 = 16384
+
+/// Physically isolated logging channels (`Spec 86 §6.1`).
+pub enum LogChannel {
+	Access
+	App
+	Sql
+	Audit
+}
+
+def LogChannel: Eq, ToString {
+	pub fun Eq(self, other: LogChannel) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Access => "access"
+			.App => "app"
+			.Sql => "sql"
+			.Audit => "audit"
+		}
+	}
+}
+
+/// Structured HTTP access log entry (1 record per request on the `access` channel).
+pub struct AccessLogEntry {
+	pub traceId: String
+	pub tenantId: String
+	pub subjectId: String
+	pub platform: String
+	pub clientVer: String
+	pub clientIp: String
+	pub method: String
+	pub path: String
+	pub status: I64
+	pub latencyMs: I64
+	pub bytesOut: I64
+	pub errorCode: String = ""
+}
+
+/// Structured slow-SQL / N+1 alert entry on the `sql` channel (SQL template ONLY, ZERO bind params!).
+pub struct SlowSqlLogEntry {
+	pub traceId: String
+	pub tenantId: String
+	pub sqlTemplate: String
+	pub paramCount: I64
+	pub durationMs: I64
+	pub isNPlusOne: Bool = false
+}
+
+/// Logging configuration loaded from external `tram.toml` (supports hot-reloadable per-module levels).
+pub struct LogConfig {
+	pub level: String = "info"
+	pub moduleLevels: Map[String, String] = [:]
+	pub maxRecordBytes: I64 = DEFAULT_MAX_LOG_RECORD_BYTES
+	pub jsonMode: Bool = true
+}
+
+def LogConfig {
+	pub fun Default() -> LogConfig {
+		LogConfig{}
+	}
+}
+
+/// Returns `true` if `key` matches any built-in MLPS3 sensitive credential or secret field name (case-insensitive).
+pub fun IsSensitiveLogKey(key: String) -> Bool {
+	let k = key.Trim().ToAsciiLower()
+	if k == "password" || k == "passwd" || k == "secret" || k == "token" {
+		return true
+	}
+	if k == "access_token" || k == "refresh_token" || k == "authorization" {
+		return true
+	}
+	if k == "cookie" || k == "set-cookie" || k == "api_key" || k == "private_key" {
+		return true
+	}
+	if k == "kek" || k == "dek" || k == "totp_code" || k == "id_card" || k == "bank_card" {
+		return true
+	}
+	if k.Contains("password") || k.Contains("secret") || k.Contains("private_key") || k.Contains("token") {
+		return true
+	}
+	false
+}
+
+/// Automatic redaction firewall: masks sensitive keys to `"[REDACTED]"` and neutralizes CRLF/control bytes.
+pub fun RedactField(key: String, value: String) -> String {
+	if IsSensitiveLogKey(key) {
+		return "[REDACTED]"
+	}
+	SanitizeLogValue(value)
+}
+
+/// Neutralizes CR (`\r`), LF (`\n`), and ASCII control bytes to prevent forged multi-line log injection.
+pub fun SanitizeLogValue(val: String) -> String {
+	let bs = val.Bytes()
+	let n = bs.Len()
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 || b == 0x7Fu8 {
+			sb.AppendByte(b' ')
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Masks a phone number while keeping minimal prefix/suffix for operator troubleshooting (e.g. `138****1234`).
+pub fun MaskPhone(phone: String) -> String {
+	let clean = SanitizeLogValue(phone.Trim())
+	let n = clean.Len()
+	if n <= 4 {
+		return "****"
+	}
+	if n <= 7 {
+		return clean.Slice(0, 2) + "****"
+	}
+	clean.Slice(0, 3) + "****" + clean.Slice(n - 4, n)
+}
+
+/// Masks an email address preserving first local char and domain (e.g. `a***@example.com`).
+pub fun MaskEmail(email: String) -> String {
+	let clean = SanitizeLogValue(email.Trim())
+	let at = FindByteIndex(clean, b'@')
+	if at <= 0 || at >= clean.Len() - 1 {
+		return "***"
+	}
+	let local = clean.Slice(0, at)
+	let domain = clean.Slice(at, clean.Len())
+	let keep = if local.Len() > 1 {
+		local.Slice(0, 1)
+	} else {
+		"*"
+	}
+	keep + "***" + domain
+}
+
+/// Masks a national ID card keeping prefix 3 and suffix 4 digits (e.g. `110***********1234`).
+pub fun MaskIdCard(idCard: String) -> String {
+	let clean = SanitizeLogValue(idCard.Trim())
+	let n = clean.Len()
+	if n <= 7 {
+		return "********"
+	}
+	clean.Slice(0, 3) + "***********" + clean.Slice(n - 4, n)
+}
+
+/// Truncates a log line cleanly to `maxBytes` (preserving valid JSON suffix if needed).
+fun CapLogRecord(line: String, maxBytes: I64) -> String {
+	let cap = if maxBytes > 64 {
+		maxBytes
+	} else {
+		DEFAULT_MAX_LOG_RECORD_BYTES
+	}
+	if line.Bytes().Len() <= cap {
+		return line
+	}
+	let cut = cap - 24
+	if cut <= 0 {
+		return #"{"truncated":true}"#
+	}
+	line.Slice(0, cut) + "...\"}"
+}
+
+struct MemoryLogSinkState {
+	lines: List[String]
+}
+
+/// In-memory `io.Writer` capturing structured NDJSON log lines for deterministic unit tests.
+pub struct MemoryLogWriter {
+	state: ^MemoryLogSinkState
+	lock: TramLock
+}
+
+def MemoryLogWriter {
+	pub fun New() -> MemoryLogWriter {
+		MemoryLogWriter{ state: box MemoryLogSinkState{ lines: [] }; lock: NewTramLock() }
+	}
+
+	pub fun Lines(self) -> List[String] {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		let src = (*self.state).lines
+		let out = List[String].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+}
+
+def MemoryLogWriter: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		let text = String.FromBytes(data).Trim()
+		if text.Len() > 0 {
+			let lock = self.lock
+			LockTram(lock)
+			(*self.state).lines.Push(text)
+			UnlockTram(lock)
+		}
+		.Ok(data.Len())
+	}
+}
+
+struct TramLoggerState {
+	inner: log.Logger
+	config: LogConfig
+	captured: List[String]
+	captureLines: Bool
+}
+
+/// Production 4-channel structured logger built atop `grove.log.Logger` with automatic redaction firewall,
+/// CRLF injection neutralization, `16 KiB` line cap, and hot-reloadable per-module log levels.
+pub struct TramLogger {
+	state: ^TramLoggerState
+	lock: TramLock
+}
+
+def TramLogger {
+	/// Creates a `TramLogger` writing to `writer` via `grove.log.Logger` (JSON NDJSON in prod, Pretty in dev).
+	pub fun NewWithWriter(cfg: LogConfig, writer: dyn io.Writer) -> TramLogger ! TramError {
+		let lvl = match log.Level.Parse(cfg.level) {
+			.Ok(l) => l
+			.Err(e) => return .Err(TramError.InvalidConfig("INVALID_LOG_LEVEL", e.ToString()))
+		}
+		var opts = if cfg.jsonMode {
+			log.LogOptions.Json()
+		} else {
+			log.LogOptions.Default()
+		}
+		opts.level = lvl
+		let inner = match log.Logger.NewWithWriter(opts, writer) {
+			.Ok(l) => l
+			.Err(e) => return .Err(TramError.Internal("LOG_INIT_FAILED", e.ToString()))
+		}
+		let st = box TramLoggerState{
+			inner: inner
+			config: cfg
+			captured: []
+			captureLines: false
+		}
+		.Ok(TramLogger{ state: st; lock: NewTramLock() })
+	}
+
+	/// Creates a `TramLogger` capturing emitted NDJSON records internally (for offline verification and tests).
+	pub fun NewCaptured(cfg: LogConfig) -> TramLogger ! TramError {
+		let sink = MemoryLogWriter.New()
+		let logger = try TramLogger.NewWithWriter(cfg, sink)
+		(*logger.state).captureLines = true
+		.Ok(logger)
+	}
+
+	/// Updates a module's log level dynamically (hot-reload from external `tram.toml`).
+	pub fun SetModuleLevel(self, moduleName: String, level: String) -> Unit ! TramError {
+		if let .Err(e) = log.Level.Parse(level) {
+			return .Err(TramError.InvalidConfig("INVALID_LOG_LEVEL", e.ToString()))
+		}
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).config.moduleLevels.Set(moduleName, level.Trim().ToAsciiLower())
+		UnlockTram(lock)
+		.Ok(.())
+	}
+
+	/// Emits a structured single-line NDJSON record on the `access` channel.
+	pub fun LogAccess(self, entry: AccessLogEntry) -> String {
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append(#"{"channel":"access","trace_id":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.traceId))
+		sb.Append(#","tenant_id":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.tenantId))
+		sb.Append(#","subject_id":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.subjectId))
+		sb.Append(#","platform":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.platform))
+		sb.Append(#","client_ver":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.clientVer))
+		sb.Append(#","client_ip":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.clientIp))
+		sb.Append(#","method":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.method))
+		sb.Append(#","path":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.path))
+		sb.Append(#","status":"#)
+		sb.AppendI64(entry.status)
+		sb.Append(#","latency_ms":"#)
+		sb.AppendI64(entry.latencyMs)
+		sb.Append(#","bytes_out":"#)
+		sb.AppendI64(entry.bytesOut)
+		sb.Append(#","error_code":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.errorCode))
+		sb.AppendByte(b'}')
+		let line = CapLogRecord(sb.Build(), (*self.state).config.maxRecordBytes)
+		self.EmitLine(.Info, .Access, line, [
+			log.Str("channel", "access"),
+			log.Str("trace_id", SanitizeLogValue(entry.traceId)),
+			log.Str("method", SanitizeLogValue(entry.method)),
+			log.Str("path", SanitizeLogValue(entry.path)),
+			log.Int("status", entry.status),
+			log.Int("latency_ms", entry.latencyMs),
+		])
+		line
+	}
+
+	/// Emits a structured application log record on the `app` channel with automatic secret redaction
+	/// and `RequestContext` (`trace_id`, `tenant_id`, `subject_id`, `platform`) injection.
+	pub fun LogApp(
+		self,
+		ctx: ?dyn RequestContext,
+		moduleName: String,
+		level: log.Level,
+		msg: String,
+		fields: Map[String, String],
+	) -> String {
+		let safeMsg = SanitizeLogValue(msg)
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append(#"{"channel":"app","level":"#)
+		AppendJsonQuoted(sb, level.Name())
+		sb.Append(#","module":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(moduleName))
+		sb.Append(#","msg":"#)
+		AppendJsonQuoted(sb, safeMsg)
+
+		let groveFields: List[log.Field] = [
+			log.Str("channel", "app"),
+			log.Str("module", SanitizeLogValue(moduleName)),
+		]
+		if let .Some(c) = ctx {
+			let tid = SanitizeLogValue(c.TraceId())
+			let tenant = SanitizeLogValue(c.TenantId())
+			let subj = match c.Actor() {
+				.Some(p) => SanitizeLogValue(p.subjectId)
+				.None => "anonymous"
+			}
+			let plat = SanitizeLogValue(c.ClientMeta().platform.ToString())
+			sb.Append(#","trace_id":"#)
+			AppendJsonQuoted(sb, tid)
+			sb.Append(#","tenant_id":"#)
+			AppendJsonQuoted(sb, tenant)
+			sb.Append(#","subject_id":"#)
+			AppendJsonQuoted(sb, subj)
+			sb.Append(#","platform":"#)
+			AppendJsonQuoted(sb, plat)
+			groveFields.Push(log.Str("trace_id", tid))
+			groveFields.Push(log.Str("tenant_id", tenant))
+			groveFields.Push(log.Str("subject_id", subj))
+			groveFields.Push(log.Str("platform", plat))
+		}
+		for k in fields.Keys() {
+			if let .Some(v) = fields.Get(k) {
+				let safeK = SanitizeLogValue(k)
+				let safeV = RedactField(safeK, v)
+				sb.AppendByte(b',')
+				AppendJsonQuoted(sb, safeK)
+				sb.AppendByte(b':')
+				AppendJsonQuoted(sb, safeV)
+				groveFields.Push(log.Str(safeK, safeV))
+			}
+		}
+		sb.AppendByte(b'}')
+		let line = CapLogRecord(sb.Build(), (*self.state).config.maxRecordBytes)
+		self.EmitLine(level, .App, line, groveFields)
+		line
+	}
+
+	/// Emits a slow-SQL / N+1 alert on the `sql` channel (redacted SQL template ONLY; ZERO bind params!).
+	pub fun LogSlowSql(self, entry: SlowSqlLogEntry) -> String {
+		let redactedSql = SanitizeLogValue(RedactSqlLiterals(entry.sqlTemplate))
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append(#"{"channel":"sql","trace_id":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.traceId))
+		sb.Append(#","tenant_id":"#)
+		AppendJsonQuoted(sb, SanitizeLogValue(entry.tenantId))
+		sb.Append(#","sql_template":"#)
+		AppendJsonQuoted(sb, redactedSql)
+		sb.Append(#","param_count":"#)
+		sb.AppendI64(entry.paramCount)
+		sb.Append(#","duration_ms":"#)
+		sb.AppendI64(entry.durationMs)
+		sb.Append(#","n_plus_one":"#)
+		sb.Append(if entry.isNPlusOne { "true" } else { "false" })
+		sb.AppendByte(b'}')
+		let line = CapLogRecord(sb.Build(), (*self.state).config.maxRecordBytes)
+		self.EmitLine(.Warn, .Sql, line, [
+			log.Str("channel", "sql"),
+			log.Str("trace_id", SanitizeLogValue(entry.traceId)),
+			log.Str("sql_template", redactedSql),
+			log.Int("param_count", entry.paramCount),
+			log.Int("duration_ms", entry.durationMs),
+		])
+		line
+	}
+
+	/// Returns all captured NDJSON records when created via `NewCaptured`.
+	pub fun CapturedRecords(self) -> List[String] {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		let src = (*self.state).captured
+		let out = List[String].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	fun EmitLine(self, level: log.Level, _channel: LogChannel, ndjsonLine: String, fields: List[log.Field]) {
+		let lock = self.lock
+		LockTram(lock)
+		let inner = (*self.state).inner
+		if (*self.state).captureLines {
+			(*self.state).captured.Push(ndjsonLine)
+		}
+		UnlockTram(lock)
+		inner.LogFields(level, ndjsonLine, fields)
+	}
+}

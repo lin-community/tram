@@ -1,0 +1,88 @@
+//! Extension DIP traits for M2 `pro` slots (`McpToolAdapter`, `KnowledgeStore`, `AiProvider`).
+
+import std.json
+
+/// 9. MCP tool governance adapter DIP trait (Spec 86 §2.2 & §7).
+///
+/// Every MCP invocation MUST pass through `SessionTokenCodec`, `RateLimitStore`,
+/// `PolicyEngine`, tenant-scoped service logic, and `AuditSink`.
+pub trait McpToolAdapter {
+	pub fun ToolName(self) -> String
+	pub fun InputSchemaJson(self) -> String
+	pub fun RequiredScope(self) -> String
+	pub fun Execute(self, ctx: dyn RequestContext, args: json.Value) -> json.Value ! TramError
+}
+
+/// Chunk stored inside a tenant-isolated `KnowledgeStore`.
+pub struct KbChunk {
+	pub chunkId: String
+	pub tenantId: String
+	pub aclGroup: String
+	pub text: String
+	pub vector: List[F32]
+	pub metadataJson: String = "{}"
+}
+
+/// Hybrid vector + keyword search query against `KnowledgeStore`.
+pub struct KbQuery {
+	pub queryText: String
+	pub queryVector: List[F32]
+	pub topK: I64 = 10
+	pub aclGroup: String = ""
+}
+
+/// Ranked search result returned by `KnowledgeStore.SearchHybrid`.
+pub struct KbHit {
+	pub docId: String
+	pub chunkId: String
+	pub score: F64
+	pub text: String
+}
+
+/// 10a. Tenant-isolated Knowledge Base store DIP trait (Spec 86 §2.2 & §7).
+pub trait KnowledgeStore {
+	pub fun UpsertChunks(self, ctx: dyn RequestContext, docId: String, chunks: List[KbChunk]) -> I64 ! TramError
+	pub fun SearchHybrid(self, ctx: dyn RequestContext, query: KbQuery) -> List[KbHit] ! TramError
+	pub fun DeleteDocument(self, ctx: dyn RequestContext, docId: String) -> Unit ! TramError
+}
+
+/// Single chat message in an `AiChatReq`.
+pub struct AiChatMessage {
+	pub role: String
+	pub content: String
+}
+
+/// Chat completion request passed to `AiProvider`.
+pub struct AiChatReq {
+	pub model: String
+	pub messages: List[AiChatMessage]
+	pub maxTokens: I64 = 1024
+	pub temperature: F64 = 0.2
+}
+
+/// Token consumption accounting returned by `AiProvider`.
+pub struct AiUsage {
+	pub promptTokens: I64
+	pub completionTokens: I64
+	pub totalTokens: I64
+}
+
+/// Non-streaming chat completion response returned by `AiProvider.Complete`.
+pub struct AiChatResp {
+	pub content: String
+	pub model: String
+	pub usage: AiUsage
+}
+
+/// 10b. Unified AI inference provider DIP trait (cloud TLS `llm` or offline `llama`/`onnxruntime`).
+pub trait AiProvider {
+	pub fun ProviderName(self) -> String
+	pub fun Embed(self, ctx: dyn RequestContext, texts: List[String]) -> List[List[F32]] ! TramError
+	pub fun Complete(self, ctx: dyn RequestContext, req: AiChatReq) -> AiChatResp ! TramError
+	pub fun StreamComplete(
+		self,
+		ctx: dyn RequestContext,
+		req: AiChatReq,
+		onDelta: (String) -> Bool,
+	) -> AiUsage ! TramError
+}

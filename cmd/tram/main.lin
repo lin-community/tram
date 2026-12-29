@@ -1,0 +1,39 @@
+//! `tram` CLI entry point.
+
+import std.os
+import tram
+
+fun PrintUsage() {
+	Println("tram " + tram.VERSION + " — AI-native, stateless-first full-stack web framework for Lin")
+	Println("")
+	Println("Usage:")
+	Println("  tram <command> [options]")
+	Println("")
+	Println("Commands:")
+	Println("  version                Print tram framework version")
+	Println("  help                   Show this usage guide")
+	Println("  new <app>              Scaffold a vertical-slice tram application (--ui html|api|spa)")
+	Println("  g module <name>        Generate a vertical slice with schema, policy, service, handlers, and 8 security tests")
+	Println("  db <up|down|status>    Run @Embed rolling migrations and check-rolling safety linter")
+	Println("  introspect --json      Emit deterministic architecture graph for AI agents")
+	Println("  check --strict         Run TRAM001-TRAM006 static architectural and security guardrails")
+	Println("  compliance check       Run MLPS3 / GM-TLCP / PQC automated compliance verification")
+	Println("  sdk gen --lang ts      Generate zero-dependency TypeScript client SDK (--adapter fetch|uni|taro)")
+	Println("  add k8s                Generate opt-in minimal Kubernetes Deployment/Service/HPA/PDB manifests")
+}
+
+fun Main() {
+	let args = os.Args()
+	if args.Len() >= 2 {
+		let cmd = args[1]
+		if cmd == "version" || cmd == "--version" || cmd == "-V" {
+			Println("tram " + tram.VERSION)
+			return
+		}
+		if cmd == "help" || cmd == "--help" || cmd == "-h" {
+			PrintUsage()
+			return
+		}
+	}
+	PrintUsage()
+}
