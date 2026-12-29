@@ -874,9 +874,11 @@ $ tram compliance check --profile mlps3 --format sarif .`
 
   const params = new URLSearchParams(location.search);
   const qLang = params.get("lang");
-  let lang = "en";
+  const browserZh = typeof navigator !== "undefined" && /^zh\b/i.test(navigator.language || (navigator.languages && navigator.languages[0]) || "");
+  let lang = browserZh ? "zh" : "en";
   try {
-    if (localStorage.getItem("tram-doc-lang") === "zh") lang = "zh";
+    const savedLang = localStorage.getItem("tram-doc-lang");
+    if (savedLang === "zh" || savedLang === "en") lang = savedLang;
   } catch {}
   if (qLang === "zh" || qLang === "en") lang = qLang;
 
