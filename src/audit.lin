@@ -120,26 +120,69 @@ fun CanonicalAuditPayload(seq: I64, prevHashHex: String, ev: AuditEvent) -> Stri
 	sb.Build()
 }
 
+/// Sealed Merkle-root signature covering a contiguous batch `[startSeq..=endSeq]` in batched signing mode.
+pub struct AuditBatchSeal {
+	pub startSeq: I64
+	pub endSeq: I64
+	pub merkleRootHex: String
+	pub signatureHex: String
+	pub keyId: String
+}
+
 struct AuditChainState {
 	profile: dyn CryptoProfile
 	keyId: String
 	records: List[AuditRecord]
 	lastHashHex: String
 	flushedCount: I64
+	batchSize: I64
+	sealedUpToSeq: I64
+	batchSeals: List[AuditBatchSeal]
+}
+
+/// Computes a binary Merkle root hex digest over non-empty leaf hash hex strings via `profile.Hash`.
+pub fun ComputeMerkleRootHex(profile: dyn CryptoProfile, leafHashes: List[String]) -> String {
+	if leafHashes.Len() == 0 {
+		return GENESIS_HASH_HEX
+	}
+	var level = List[String].WithCapacity(leafHashes.Len())
+	var i: I64 = 0
+	for i < leafHashes.Len() {
+		level.Push(leafHashes[i])
+		i += 1
+	}
+	for level.Len() > 1 {
+		let next = List[String].WithCapacity((level.Len() + 1) / 2)
+		var j: I64 = 0
+		for j < level.Len() {
+			let left = level[j]
+			let right = if j + 1 < level.Len() {
+				level[j + 1]
+			} else {
+				left
+			}
+			let combined = "node|" + left + "|" + right
+			let d = profile.Hash(combined.Bytes())
+			next.Push(HexEncode(d.AsSlice()))
+			j += 2
+		}
+		level = next
+	}
+	level[0]
 }
 
 /// Concurrent, `--race`-clean tamper-evident `AuditChain` implementing `AuditSink`.
 ///
-/// Every record hashes `(seq, prevHash, canonical_event)` via `CryptoProfile.Hash`
-/// and signs the resulting node hash via `CryptoProfile.Sign`. Any 1-byte modification
-/// to any event field, hash link, or signature is immediately detected by `VerifyRange`.
+/// Supports both immediate per-entry signing (`AuditChain.New`) and Spec 86 §8 high-throughput
+/// batched Merkle-root signing (`AuditChain.NewBatched`, default batch size `64`).
+/// Any 1-byte modification to any event field, hash link, Merkle root, or signature is detected by `VerifyRange`.
 pub struct AuditChain {
 	state: ^AuditChainState
 	lock: TramLock
 }
 
 def AuditChain {
-	/// Creates a new `AuditChain` signing entries with `profile` and `keyId`.
+	/// Creates a new `AuditChain` signing every entry immediately with `profile` and `keyId`.
 	pub fun New(profile: dyn CryptoProfile, keyId: String) -> AuditChain {
 		let st = box AuditChainState{
 			profile: profile
@@ -147,8 +190,36 @@ def AuditChain {
 			records: []
 			lastHashHex: GENESIS_HASH_HEX
 			flushedCount: 0
+			batchSize: 1
+			sealedUpToSeq: 0
+			batchSeals: []
 		}
 		AuditChain{ state: st; lock: NewTramLock() }
+	}
+
+	/// Creates a high-throughput `AuditChain` using Spec 86 §8 batched Merkle-root signing (`batchSize` default `64`).
+	pub fun NewBatched(profile: dyn CryptoProfile, keyId: String, batchSize: I64) -> AuditChain {
+		let effBatch = if batchSize > 1 { batchSize } else { 64 }
+		let st = box AuditChainState{
+			profile: profile
+			keyId: keyId
+			records: []
+			lastHashHex: GENESIS_HASH_HEX
+			flushedCount: 0
+			batchSize: effBatch
+			sealedUpToSeq: 0
+			batchSeals: []
+		}
+		AuditChain{ state: st; lock: NewTramLock() }
+	}
+
+	/// Returns the number of sealed Merkle batches (used in batched signing mode).
+	pub fun BatchSealCount(self) -> I64 {
+		let lock = self.lock
+		LockTram(lock)
+		let n = (*self.state).batchSeals.Len()
+		UnlockTram(lock)
+		n
 	}
 
 	/// Returns the number of committed audit records.
@@ -248,8 +319,11 @@ def AuditChain: AuditSink {
 		let payload = CanonicalAuditPayload(seq, prev, normalizedEv)
 		let digest = (*st).profile.Hash(payload.Bytes())
 		let hashHex = HexEncode(digest.AsSlice())
-		let sig = try (*st).profile.Sign((*st).keyId, digest.AsSlice())
-		let sigHex = HexEncode(sig.AsSlice())
+		var sigHex = ""
+		if (*st).batchSize <= 1 {
+			let sig = try (*st).profile.Sign((*st).keyId, digest.AsSlice())
+			sigHex = HexEncode(sig.AsSlice())
+		}
 
 		(*st).records.Push(AuditRecord{
 			seq: seq
@@ -260,6 +334,10 @@ def AuditChain: AuditSink {
 			event: normalizedEv
 		})
 		(*st).lastHashHex = hashHex
+
+		if (*st).batchSize > 1 && seq - (*st).sealedUpToSeq >= (*st).batchSize {
+			try SealPendingBatchLocked(st)
+		}
 		.Ok(AuditReceipt{ seq: seq; hashHex: hashHex; signatureHex: sigHex })
 	}
 
@@ -282,7 +360,7 @@ def AuditChain: AuditSink {
 				reason: "empty range"
 			})
 		}
-		// Copy slice of records under lock, then verify hashes & signatures outside lock.
+		// Copy slice of records and batch seals under lock, then verify hashes & signatures outside lock.
 		let snapshot = List[AuditRecord].WithCapacity(end - start + 1)
 		let expectedPrevStart = if start == 1 {
 			GENESIS_HASH_HEX
@@ -294,6 +372,19 @@ def AuditChain: AuditSink {
 			snapshot.Push((*self.state).records[idx])
 			idx += 1
 		}
+		let allHashes = List[String].WithCapacity(total)
+		var hIdx: I64 = 0
+		for hIdx < total {
+			allHashes.Push((*self.state).records[hIdx].hashHex)
+			hIdx += 1
+		}
+		let seals = List[AuditBatchSeal].WithCapacity((*self.state).batchSeals.Len())
+		var sIdx: I64 = 0
+		for sIdx < (*self.state).batchSeals.Len() {
+			seals.Push((*self.state).batchSeals[sIdx])
+			sIdx += 1
+		}
+		let batchMode = (*self.state).batchSize > 1
 		let profile = (*self.state).profile
 		UnlockTram(lock)
 
@@ -329,28 +420,86 @@ def AuditChain: AuditSink {
 					reason: "payload digest mismatch (tampered record)"
 				})
 			}
-			let sigBytes = match HexDecode(rec.signatureHex) {
-				.Some(bs) => bs
-				.None => {
+			if !batchMode {
+				let sigBytes = match HexDecode(rec.signatureHex) {
+					.Some(bs) => bs
+					.None => {
+						return .Ok(AuditVerifyReport{
+							valid: false
+							checkedCount: i + 1
+							firstTamperedSeq: rec.seq
+							reason: "malformed signature hex"
+						})
+					}
+				}
+				let sigOk = try profile.Verify(rec.keyId, digest.AsSlice(), sigBytes.AsSlice())
+				if !sigOk {
 					return .Ok(AuditVerifyReport{
 						valid: false
 						checkedCount: i + 1
 						firstTamperedSeq: rec.seq
-						reason: "malformed signature hex"
+						reason: "cryptographic signature invalid"
 					})
 				}
 			}
-			let sigOk = try profile.Verify(rec.keyId, digest.AsSlice(), sigBytes.AsSlice())
-			if !sigOk {
-				return .Ok(AuditVerifyReport{
-					valid: false
-					checkedCount: i + 1
-					firstTamperedSeq: rec.seq
-					reason: "cryptographic signature invalid"
-				})
-			}
 			expectedPrev = rec.hashHex
 			i += 1
+		}
+
+		if batchMode {
+			var b: I64 = 0
+			for b < seals.Len() {
+				let seal = seals[b]
+				if seal.endSeq >= start && seal.startSeq <= end {
+					let leaves = List[String].WithCapacity(seal.endSeq - seal.startSeq + 1)
+					var k = seal.startSeq - 1
+					for k < seal.endSeq && k < allHashes.Len() {
+						leaves.Push(allHashes[k])
+						k += 1
+					}
+					let recomputedRoot = ComputeMerkleRootHex(profile, leaves)
+					if !ConstantTimeStrEq(recomputedRoot, seal.merkleRootHex) {
+						return .Ok(AuditVerifyReport{
+							valid: false
+							checkedCount: snapshot.Len()
+							firstTamperedSeq: seal.startSeq
+							reason: "batch merkle root mismatch"
+						})
+					}
+					let sigBytes = match HexDecode(seal.signatureHex) {
+						.Some(bs) => bs
+						.None => {
+							return .Ok(AuditVerifyReport{
+								valid: false
+								checkedCount: snapshot.Len()
+								firstTamperedSeq: seal.startSeq
+								reason: "malformed batch signature hex"
+							})
+						}
+					}
+					let rootBytes = match HexDecode(seal.merkleRootHex) {
+						.Some(bs) => bs
+						.None => {
+							return .Ok(AuditVerifyReport{
+								valid: false
+								checkedCount: snapshot.Len()
+								firstTamperedSeq: seal.startSeq
+								reason: "malformed merkle root hex"
+							})
+						}
+					}
+					let ok = try profile.Verify(seal.keyId, rootBytes.AsSlice(), sigBytes.AsSlice())
+					if !ok {
+						return .Ok(AuditVerifyReport{
+							valid: false
+							checkedCount: snapshot.Len()
+							firstTamperedSeq: seal.startSeq
+							reason: "batch merkle signature invalid"
+						})
+					}
+				}
+				b += 1
+			}
 		}
 
 		.Ok(AuditVerifyReport{
@@ -364,8 +513,42 @@ def AuditChain: AuditSink {
 	pub fun Flush(self) -> Unit ! TramError {
 		let lock = self.lock
 		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		if (*self.state).batchSize > 1 && (*self.state).records.Len() > (*self.state).sealedUpToSeq {
+			try SealPendingBatchLocked(self.state)
+		}
 		(*self.state).flushedCount = (*self.state).records.Len()
-		UnlockTram(lock)
 		.Ok(.())
 	}
+}
+
+fun SealPendingBatchLocked(st: ^AuditChainState) -> Unit ! TramError {
+	let startSeq = (*st).sealedUpToSeq + 1
+	let endSeq = (*st).records.Len()
+	if startSeq > endSeq {
+		return .Ok(.())
+	}
+	let leaves = List[String].WithCapacity(endSeq - startSeq + 1)
+	var i = startSeq - 1
+	for i < endSeq {
+		leaves.Push((*st).records[i].hashHex)
+		i += 1
+	}
+	let rootHex = ComputeMerkleRootHex((*st).profile, leaves)
+	let rootBytes = match HexDecode(rootHex) {
+		.Some(bs) => bs
+		.None => return .Err(TramError.Crypto("INVALID_MERKLE_ROOT", "tram: invalid merkle root hex"))
+	}
+	let sig = try (*st).profile.Sign((*st).keyId, rootBytes.AsSlice())
+	(*st).batchSeals.Push(AuditBatchSeal{
+		startSeq: startSeq
+		endSeq: endSeq
+		merkleRootHex: rootHex
+		signatureHex: HexEncode(sig.AsSlice())
+		keyId: (*st).keyId
+	})
+	(*st).sealedUpToSeq = endSeq
+	.Ok(.())
 }

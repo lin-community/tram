@@ -40,6 +40,41 @@ fun BenchTramStatelessAuthVerify(b: ^testing.Bench) {
 		.Err(e) => panic e.ToString()
 	}
 	b.Iter { =>
+		codec.ClearVerifyCache()
+		match codec.VerifyAccess(token) {
+			.Ok(p) => b.Keep(p.subjectId.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	profile.Close()
+}
+
+@Bench
+fun BenchTramStatelessAuthVerifyCached(b: ^testing.Bench) {
+	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	let codec = match StatelessTokenCodec.New(profile, "k1", "tram-bench", 900, 604800) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let token = match codec.IssueAccess(
+		Principal{
+			subjectId: "u1"
+			tenantId: "t1"
+			roles: ["member"]
+			authMethods: ["pwd"]
+			sessionId: "s1"
+		},
+		time.Duration.FromSeconds(900),
+	) {
+		.Ok(tk) => tk
+		.Err(e) => panic e.ToString()
+	}
+	// Warm short-TTL verified-token cache once before measuring steady-state hits.
+	_ = codec.VerifyAccess(token)
+	b.Iter { =>
 		match codec.VerifyAccess(token) {
 			.Ok(p) => b.Keep(p.subjectId.Len())
 			.Err(_) => b.Keep(-1)
@@ -75,6 +110,37 @@ fun BenchTramAuditChainAppend(b: ^testing.Bench) {
 			.Err(_) => b.Keep(-1)
 		}
 	}
+	profile.Close()
+}
+
+@Bench
+fun BenchTramAuditChainBatchAppend(b: ^testing.Bench) {
+	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	let chain = AuditChain.NewBatched(profile, "k1", 64)
+	let ev = AuditEvent{
+		action: "order.create"
+		resource: "orders"
+		resourceId: "ord_1"
+		outcome: "allow"
+		actorId: "u1"
+		tenantId: "t1"
+		clientIp: "203.0.113.42"
+		traceId: "0194b1a0-0000-7000-8000-000000000001"
+		platform: "mp-weixin"
+		clientVersion: "2.1.0"
+		detail: "created"
+		timestampMs: 1700000000000
+	}
+	b.Iter { =>
+		match chain.Append(ev) {
+			.Ok(r) => b.Keep(r.seq)
+			.Err(_) => b.Keep(-1)
+		}
+	}
+	_ = chain.Flush()
 	profile.Close()
 }
 

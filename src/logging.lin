@@ -163,17 +163,25 @@ pub fun MaskIdCard(idCard: String) -> String {
 	clean.Slice(0, 3) + "***********" + clean.Slice(n - 4, n)
 }
 
-/// Truncates a log line cleanly to `maxBytes` (preserving valid JSON suffix if needed).
-fun CapLogRecord(line: String, maxBytes: I64) -> String {
+/// Truncates a log line cleanly on a valid UTF-8 codepoint boundary to `<= maxBytes`.
+pub fun CapLogRecord(line: String, maxBytes: I64) -> String {
 	let cap = if maxBytes > 64 {
 		maxBytes
 	} else {
 		DEFAULT_MAX_LOG_RECORD_BYTES
 	}
-	if line.Bytes().Len() <= cap {
+	let bs = line.Bytes()
+	if bs.Len() <= cap {
 		return line
 	}
-	let cut = cap - 24
+	var cut = cap - 24
+	if cut <= 0 {
+		return #"{"truncated":true}"#
+	}
+	// Walk backward past any UTF-8 continuation bytes (10xxxxxx) so we NEVER slice mid-codepoint (e.g. CJK/emoji).
+	for cut > 0 && ((bs[cut] as I64) & 0xC0) == 0x80 {
+		cut -= 1
+	}
 	if cut <= 0 {
 		return #"{"truncated":true}"#
 	}

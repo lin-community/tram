@@ -132,6 +132,12 @@ struct RefreshRecord {
 	revoked: Bool
 }
 
+struct CachedPrincipal {
+	principal: Principal
+	cacheExpMs: I64
+	tokenExpMs: I64
+}
+
 struct CodecState {
 	profile: dyn CryptoProfile
 	keyId: String
@@ -143,6 +149,10 @@ struct CodecState {
 	refreshTokens: Map[String, RefreshRecord]
 	/// Revoked family IDs (replay detection revokes entire token family!).
 	revokedFamilies: Map[String, Bool]
+	/// Bounded short-TTL (`<= 5s`) verified-token cache keyed by `SHA-256(token)`.
+	verifiedCache: Map[String, CachedPrincipal]
+	maxCacheEntries: I64
+	cacheTtlMs: I64
 }
 
 /// Stateless EdDSA/CryptoProfile-backed `SessionTokenCodec` with hashed refresh rotation and replay family revocation.
@@ -320,6 +330,9 @@ def StatelessTokenCodec {
 			clockMsFn: clockMsFn
 			refreshTokens: Map[String, RefreshRecord].New()
 			revokedFamilies: Map[String, Bool].New()
+			verifiedCache: Map[String, CachedPrincipal].New()
+			maxCacheEntries: 4096
+			cacheTtlMs: 5000
 		}
 		.Ok(StatelessTokenCodec{ state: st; lock: NewTramLock() })
 	}
@@ -329,6 +342,14 @@ def StatelessTokenCodec {
 			.Some(fn) => fn()
 			.None => SystemWallMs()
 		}
+	}
+
+	/// Clears the short-TTL verified-token cache (useful for key rotation or uncached benchmarking).
+	pub fun ClearVerifyCache(self) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).verifiedCache.Clear()
+		UnlockTram(lock)
 	}
 
 	/// Issues a fresh Access + Refresh token pair and registers the hashed refresh token in a new family.
@@ -414,6 +435,20 @@ def StatelessTokenCodec: SessionTokenCodec {
 		if token.Bytes().Len() == 0 || token.Bytes().Len() > 8192 {
 			return .Err(TramError.Unauthorized("INVALID_TOKEN", "tram: invalid access token size"))
 		}
+		let nowMs = self.NowMs()
+		let tokenHash = hash.Sha256Hex(token.Bytes())
+		let lock = self.lock
+		LockTram(lock)
+		if let .Some(cached) = (*self.state).verifiedCache.Get(tokenHash) {
+			if nowMs < cached.cacheExpMs && nowMs < cached.tokenExpMs &&
+					!(*self.state).revokedFamilies.Has(cached.principal.sessionId) {
+				UnlockTram(lock)
+				return .Ok(cached.principal)
+			}
+			_ = (*self.state).verifiedCache.Delete(tokenHash)
+		}
+		UnlockTram(lock)
+
 		let parts = token.Split(".")
 		if parts.Len() != 3 {
 			return .Err(TramError.Unauthorized("INVALID_TOKEN", "tram: malformed access token"))
@@ -460,7 +495,6 @@ def StatelessTokenCodec: SessionTokenCodec {
 			.Some(.Int(n)) => n
 			_ => return .Err(TramError.Unauthorized("INVALID_TOKEN", "tram: missing token exp"))
 		}
-		let nowMs = self.NowMs()
 		if nowMs >= expMs {
 			return .Err(TramError.Unauthorized("TOKEN_EXPIRED", "tram: access token has expired"))
 		}
@@ -478,13 +512,32 @@ def StatelessTokenCodec: SessionTokenCodec {
 		}
 		let roles = ExtractJsonStrList(payJson, "roles")
 		let amr = ExtractJsonStrList(payJson, "amr")
-		.Ok(Principal{
+		let principal = Principal{
 			subjectId: sub
 			tenantId: tid
 			roles: roles
 			authMethods: amr
 			sessionId: sid
-		})
+		}
+
+		LockTram(lock)
+		if (*self.state).revokedFamilies.Has(sid) {
+			UnlockTram(lock)
+			return .Err(TramError.Unauthorized("SESSION_REVOKED", "tram: session family has been revoked"))
+		}
+		if (*self.state).verifiedCache.Len() >= (*self.state).maxCacheEntries {
+			PruneExpiredVerifiedCacheLocked(self.state, nowMs)
+		}
+		if (*self.state).verifiedCache.Len() < (*self.state).maxCacheEntries {
+			let shortExp = nowMs.SaturatingAdd((*self.state).cacheTtlMs)
+			let cacheExp = if expMs < shortExp { expMs } else { shortExp }
+			(*self.state).verifiedCache.Set(
+				tokenHash,
+				CachedPrincipal{ principal: principal; cacheExpMs: cacheExp; tokenExpMs: expMs },
+			)
+		}
+		UnlockTram(lock)
+		.Ok(principal)
 	}
 
 	pub fun RotateRefresh(self, refreshHash: String, nowMs: I64) -> RefreshPair ! TramError {
@@ -500,6 +553,7 @@ def StatelessTokenCodec: SessionTokenCodec {
 		// Replay detection: reusing a consumed refresh token immediately revokes the entire family!
 		if rec.consumed || rec.revoked || (*self.state).revokedFamilies.Has(rec.familyId) {
 			(*self.state).revokedFamilies.Set(rec.familyId, true)
+			(*self.state).verifiedCache.Clear()
 			UnlockTram(lock)
 			return .Err(TramError.Unauthorized(
 				"REFRESH_REPLAY_REVOKED",
@@ -566,8 +620,28 @@ def StatelessTokenCodec: SessionTokenCodec {
 		let lock = self.lock
 		LockTram(lock)
 		(*self.state).revokedFamilies.Set(familyId, true)
+		(*self.state).verifiedCache.Clear()
 		UnlockTram(lock)
 		.Ok(.())
+	}
+}
+
+fun PruneExpiredVerifiedCacheLocked(st: ^CodecState, nowMs: I64) {
+	let drop: List[String] = []
+	for k in (*st).verifiedCache.Keys() {
+		if let .Some(e) = (*st).verifiedCache.Get(k) {
+			if nowMs >= e.cacheExpMs || nowMs >= e.tokenExpMs {
+				drop.Push(k)
+			}
+		}
+	}
+	var i: I64 = 0
+	for i < drop.Len() {
+		_ = (*st).verifiedCache.Delete(drop[i])
+		i += 1
+	}
+	if (*st).verifiedCache.Len() >= (*st).maxCacheEntries {
+		(*st).verifiedCache.Clear()
 	}
 }
 

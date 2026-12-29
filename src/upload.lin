@@ -623,15 +623,16 @@ def StorageRegistry {
 			.Some(r) => r
 			.None => return .Err(TramError.NotFound("BUCKET_NOT_REGISTERED", "tram: bucket rule not configured: " + bucket))
 		}
-		let validated = try ValidateStreamingUpload(tenantId, filename, declaredMime, payload, rule.policy, rule.maxBytes)
-		if rule.allowedMimes.Len() > 0 && !ListContainsStr(rule.allowedMimes, validated.canonicalMime) {
+		let validated = try ValidateUploadContent(filename, declaredMime, payload, rule.policy, rule.maxBytes)
+		let canonicalMime = validated.0.MimeType()
+		if rule.allowedMimes.Len() > 0 && !ListContainsStr(rule.allowedMimes, canonicalMime) {
 			return .Err(TramError.Unprocessable(
 				"MIME_NOT_ALLOWED_IN_BUCKET",
-				"tram: MIME type '" + validated.canonicalMime + "' is not allowed in bucket '" + bucket + "'",
+				"tram: MIME type '" + canonicalMime + "' is not allowed in bucket '" + bucket + "'",
 				[FieldError.New("file", "mime_denied", "MIME type disallowed by bucket policy")],
 			))
 		}
-		let key = try BuildStorageKey(bucket, tenantId, bizDomain, year, month, day, validated.detectedType)
+		let key = try BuildStorageKey(bucket, tenantId, bizDomain, year, month, day, validated.0)
 		let backend = try self.Backend(backendName)
 		let effTenant = if tenantId.Trim().Len() > 0 {
 			tenantId.Trim()
@@ -644,9 +645,9 @@ def StorageRegistry {
 				key: key
 				tenantId: effTenant
 				bizDomain: bizDomain
-				contentType: validated.canonicalMime
-				sizeBytes: validated.sizeBytes
-				sha256Hex: validated.sha256Hex
+				contentType: canonicalMime
+				sizeBytes: payload.Len()
+				sha256Hex: validated.1
 				visibility: rule.visibility
 				originalFilename: filename
 				createdAtMs: time.SystemTime.Now().UnixMillis()
@@ -656,18 +657,14 @@ def StorageRegistry {
 	}
 }
 
-/// Validates a streaming/buffered file upload using L1 `@NoGC` `magic-mime` on the first `<= 512 B`:
-/// - Enforces hard size limit (`maxBytes`)
-/// - Rejects path-traversal filenames, executables (PE/ELF/Mach-O/Shebang), active markup (HTML/SVG), and polyglots
-/// - Generates a forced RFC 9562 UUIDv7 storage key (`<tenantPrefix>/<uuidv7>.<ext>`) with zero user path components
-pub fun ValidateStreamingUpload(
-	tenantId: String,
+/// Validates upload size, `magic-mime` first `512 B` header, and SHA-256 digest without generating any storage key.
+fun ValidateUploadContent(
 	filename: String,
 	declaredMime: String,
 	payload: Slice[U8],
 	policy: magic_mime.UploadPolicy,
 	maxBytes: I64,
-) -> ValidatedUpload ! TramError {
+) -> struct(magic_mime.FileType, String) ! TramError {
 	let limit = if maxBytes > 0 {
 		maxBytes
 	} else {
@@ -696,6 +693,24 @@ pub fun ValidateStreamingUpload(
 			))
 		}
 	}
+	.Ok(.(detected, hash.Sha256Hex(payload)))
+}
+
+/// Validates a streaming/buffered file upload using L1 `@NoGC` `magic-mime` on the first `<= 512 B`:
+/// - Enforces hard size limit (`maxBytes`)
+/// - Rejects path-traversal filenames, executables (PE/ELF/Mach-O/Shebang), active markup (HTML/SVG), and polyglots
+/// - Generates a forced RFC 9562 UUIDv7 storage key (`<tenantPrefix>/<uuidv7>.<ext>`) with zero user path components
+pub fun ValidateStreamingUpload(
+	tenantId: String,
+	filename: String,
+	declaredMime: String,
+	payload: Slice[U8],
+	policy: magic_mime.UploadPolicy,
+	maxBytes: I64,
+) -> ValidatedUpload ! TramError {
+	let checked = try ValidateUploadContent(filename, declaredMime, payload, policy, maxBytes)
+	let detected = checked.0
+	let digestHex = checked.1
 
 	let safeTenant = SanitizePathSegment(tenantId)
 	let ext = CanonicalUploadExt(detected)
@@ -705,7 +720,6 @@ pub fun ValidateStreamingUpload(
 		DEFAULT_TENANT_ID + "/"
 	}
 	let storageKey = keyPrefix + uuid.NewV7().ToString() + ext
-	let digestHex = hash.Sha256Hex(payload)
 
 	.Ok(ValidatedUpload{
 		storageKey: storageKey

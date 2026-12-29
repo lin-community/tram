@@ -280,6 +280,118 @@ def TransactionalOutbox {
 		}
 		.Err(TramError.NotFound("JOB_NOT_FOUND", "tram: outbox job not found: " + jobId))
 	}
+
+	/// Creates a transaction-local outbox staging buffer whose jobs become visible ONLY on `CommitStaged()`.
+	///
+	/// If the surrounding SQL transaction rolls back or panics, call `DiscardStaged()` (handled automatically
+	/// by `RunInTx`) so rolled-back transactions NEVER leak phantom jobs into the in-memory mirror.
+	pub fun BeginTxStage(self) -> OutboxTxStage {
+		OutboxTxStage{ outbox: self; staged: box []; finalized: box false }
+	}
+
+	/// Runs `fn` inside `database.WithTx` with an `OutboxTxStage`; publishes staged outbox jobs
+	/// ONLY after `WithTx` commits cleanly, and discards staged jobs on error or panic.
+	pub fun RunInTx(self, database: db.Database, fn: (db.Tx, OutboxTxStage) -> Unit ! TramError) -> Unit ! TramError {
+		let stage = self.BeginTxStage()
+		let errBox: ^?TramError = box .None
+		let dbRes = database.WithTx { tx =>
+			match fn(tx, stage) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => {
+					*errBox = .Some(e)
+					.Err(db.DbError.Query(e.ToString()))
+				}
+			}
+		}
+		match dbRes {
+			.Ok(_) => {
+				stage.CommitStaged()
+				.Ok(.())
+			}
+			.Err(dbErr) => {
+				stage.DiscardStaged()
+				if let .Some(origErr) = *errBox {
+					return .Err(origErr)
+				}
+				.Err(TramError.Database("OUTBOX_TX_FAILED", dbErr.ToString()))
+			}
+		}
+	}
+}
+
+/// Transaction-local outbox staging handle ensuring rolled-back SQL transactions never publish phantom jobs.
+pub struct OutboxTxStage {
+	outbox: TransactionalOutbox
+	staged: ^List[OutboxRecord]
+	finalized: ^Bool
+}
+
+def OutboxTxStage {
+	/// Executes the parameterized `INSERT INTO _tram_outbox` inside `tx` and stages the mirror record until commit.
+	pub fun StageInTx(self, tx: db.Tx, job: JobEnvelope) -> String ! TramError {
+		if *self.finalized {
+			return .Err(TramError.Conflict("OUTBOX_STAGE_FINALIZED", "tram: outbox tx stage already finalized"))
+		}
+		if job.topic.Trim().Len() == 0 {
+			return .Err(TramError.BadRequest("EMPTY_TOPIC", "tram: outbox job topic must not be empty"))
+		}
+		let id = uuid.NewV7().ToString()
+		let nowMs = self.outbox.NowMs()
+		let availMs = nowMs.SaturatingAdd(if job.delayMs > 0 { job.delayMs } else { 0 })
+		let maxAtt = if job.maxAttempts > 0 {
+			job.maxAttempts
+		} else {
+			5
+		}
+		let sql = "INSERT INTO _tram_outbox (id, topic, tenant_id, payload_json, attempts, max_attempts, available_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+		let params: List[db.DbValue] = [
+			.Text(id), .Text(job.topic), .Text(job.tenantId), .Text(job.payloadJson), .Int(0),
+			.Int(maxAtt), .Int(availMs),
+		]
+		if let .Err(e) = tx.Exec(sql, params) {
+			return .Err(TramError.Database("OUTBOX_TX_INSERT_FAILED", "tram: outbox tx enqueue failed: " + e.ToString()))
+		}
+		(*self.staged).Push(OutboxRecord{
+			id: id
+			topic: job.topic
+			tenantId: job.tenantId
+			payloadJson: job.payloadJson
+			attempts: 0
+			maxAttempts: maxAtt
+			availableAtMs: availMs
+			leasedUntilMs: 0
+			acked: false
+			lastError: ""
+		})
+		.Ok(id)
+	}
+
+	/// Publishes all staged outbox jobs into the active queue after the SQL transaction commits (idempotent).
+	pub fun CommitStaged(self) {
+		if *self.finalized {
+			return
+		}
+		*self.finalized = true
+		let items = *self.staged
+		if items.Len() == 0 {
+			return
+		}
+		let lock = self.outbox.lock
+		LockTram(lock)
+		var i: I64 = 0
+		for i < items.Len() {
+			(*self.outbox.state).jobs.Push(items[i])
+			i += 1
+		}
+		UnlockTram(lock)
+		(*self.staged).Clear()
+	}
+
+	/// Discards all staged outbox jobs after SQL rollback or error (idempotent).
+	pub fun DiscardStaged(self) {
+		*self.finalized = true
+		(*self.staged).Clear()
+	}
 }
 
 def TransactionalOutbox: JobQueue {

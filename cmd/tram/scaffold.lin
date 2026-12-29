@@ -1,0 +1,443 @@
+//! `tram new <app>` vertical-slice project scaffolder (`Spec 86 §3.1`, zero `path =`, zero `node_modules`, 15-line `FROM scratch` Dockerfile).
+
+import migrate
+import std.fs
+import std.strings
+import tram
+
+/// Executes `tram new <app> [--preset starter|pro|gov-pqc] [--ui html|api|spa] [--db lindb|postgres|mysql|sqlite]`.
+fun CmdNew(args: List[String]) -> I64 {
+	let appName = FirstPositional(args, 2, "")
+	if !IsSafeCliName(appName, true) {
+		Println("tram new: invalid app name '" + appName + "' (must match ^[a-z][a-z0-9_-]{0,47}$)")
+		return 2
+	}
+	let preset = GetFlagValue(args, "--preset", "starter").Trim().ToAsciiLower()
+	let uiMode = GetFlagValue(args, "--ui", "html").Trim().ToAsciiLower()
+	let dbDriver = GetFlagValue(args, "--db", "lindb").Trim().ToAsciiLower()
+
+	if preset != "starter" && preset != "pro" && preset != "gov-pqc" {
+		Println("tram new: unsupported --preset '" + preset + "' (use starter|pro|gov-pqc)")
+		return 2
+	}
+	if uiMode != "html" && uiMode != "api" && uiMode != "spa" {
+		Println("tram new: unsupported --ui '" + uiMode + "' (use html|api|spa)")
+		return 2
+	}
+	let migDialect = match dbDriver {
+		"lindb" => migrate.SqlDialect.LinDb
+		"postgres" => migrate.SqlDialect.Postgres
+		"mysql" => migrate.SqlDialect.MySql
+		"sqlite" => migrate.SqlDialect.Sqlite
+		_ => {
+			Println("tram new: unsupported --db '" + dbDriver + "' (use lindb|postgres|mysql|sqlite)")
+			return 2
+		}
+	}
+
+	if fs.Exists(appName) {
+		Println("tram new: target directory '" + appName + "' already exists")
+		return 2
+	}
+	if let .Err(e) = ScaffoldProject(appName, preset, uiMode, dbDriver, migDialect) {
+		Println("tram new: " + e)
+		return 1
+	}
+	Println("Created tram app '" + appName + "' (preset=" + preset + ", ui=" + uiMode + ", db=" + dbDriver + ")")
+	Println("Next steps:")
+	Println("  cd " + appName)
+	Println("  tram g module orders --fields title:str,amount_cents:i64")
+	Println("  tram check --strict .")
+	0
+}
+
+fun ScaffoldProject(
+	appDir: String,
+	preset: String,
+	uiMode: String,
+	dbDriver: String,
+	dialect: migrate.SqlDialect,
+) -> Unit ! String {
+	// 1. Clean lin.toml (ZERO path =, ZERO hand-written pure!)
+	let pkgName = appDir
+	var linToml = "[package]\n" + "name = \"" + pkgName + "\"\n" + #"version = "0.1.0"\#n"# +
+		#"lin = ">=0.22.0"\#n"# + #"entry = "app"\#n"# + #"license = "Apache-2.0"\#n\#n"# +
+		"[dependencies]\n" +
+		#"tram = { pkg = "lin-community/tram", version = ">=0.1.0", features = [""# + preset +
+		"\"] }\n" + #"db = { pkg = "lin-community/db", version = ">=0.2.0" }\#n"# +
+		#"sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.2" }\#n"# +
+		#"migrate = { pkg = "lin-community/migrate", version = ">=0.1.0" }\#n"# +
+		#"magic_mime = { pkg = "lin-community/magic-mime", version = ">=0.1.0" }\#n"# +
+		#"uuid = { pkg = "lin-community/uuid", version = ">=0.1.4" }\#n"# +
+		#"grove = { pkg = "lin-community/grove", version = ">=0.7.0", features = ["web", "config", "datetime", "schema"] }\#n"#
+	if uiMode == "html" {
+		linToml = linToml + #"loom_ui = { pkg = "lin-community/loom-ui", version = ">=0.1.0" }\#n"#
+	}
+	try WriteFileChecked(appDir, "lin.toml", linToml)
+
+	// 2. External config template (NEVER @Embed tram.toml!)
+	let cryptoProfile = if preset == "gov-pqc" {
+		"pqc-hybrid"
+	} else {
+		"standard"
+	}
+	let exampleToml = "# External runtime configuration template for " + appDir + "\n" + "# Copy to /etc/" +
+		appDir + "/tram.toml or inject overrides via TRAM__* env vars.\n" +
+		"# NEVER @Embed tram.toml into the binary (TRAM006).\n\n" + "[app]\n" + "name = \"" +
+		appDir + "\"\n" + #"env = "dev"\#n\#n"# + "[server]\n" + #"host = "127.0.0.1"\#n"# +
+		"port = 8080\n" + "shutdown_timeout_sec = 30\n\n" + "[ui]\n" + "mode = \"" + uiMode +
+		"\"\n\n" + "[crypto]\n" + "profile = \"" + cryptoProfile + "\"\n\n" + "[database]\n" +
+		"driver = \"" + dbDriver + "\"\n" + "url = \"" + dbDriver + "://127.0.0.1:5432/" + appDir +
+		"\"\n" + "max_open = 16\n" + "max_idle = 8\n" + "max_queries_per_request = 30\n" +
+		"slow_query_ms = 200\n\n" + "[auth]\n" +
+		"# Set TRAM__AUTH__JWT_SECRET (>=32 high-entropy bytes) in production.\n" +
+		"access_ttl_sec = 900\n" + "refresh_ttl_sec = 604800\n" + "cookie_secure = true\n\n" +
+		"[audit]\n" + "retention_days = 180\n\n" + "[security]\n" +
+		#"trusted_proxies = "127.0.0.1/32,::1/128"\#n"# + #"allowed_origins = ""\#n"#
+	try WriteFileChecked(appDir, "tram.example.toml", exampleToml)
+
+	// 3. Minimal 15-line multi-stage FROM scratch Dockerfile + .dockerignore (ZERO K8s junk by default!)
+	let dockerfile = """
+		FROM ghcr.io/linlang-dev/lin:0.22-alpine AS builder
+		WORKDIR /src
+		COPY lin.toml ./
+		COPY app ./app
+		COPY db ./db
+		RUN lin build --target x86_64-linux --no-libc --opt speed --strip -o /out/app app/main.lin
+
+		FROM scratch
+		COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+		COPY --from=builder /out/app /app
+		USER 65532:65532
+		EXPOSE 8080
+		ENV TRAM__SERVER__HOST=0.0.0.0
+		ENV TRAM__SERVER__PORT=8080
+		ENTRYPOINT ["/app"]
+		"""
+	try WriteFileChecked(appDir, "Dockerfile", dockerfile)
+	try WriteFileChecked(appDir, ".dockerignore", ".git/\n.lin/\ntram.toml\n*.log\n")
+	try WriteFileChecked(appDir, ".gitignore", ".lin/\ntram.toml\n*.out\n")
+
+	// 4. AGENTS.md AI-native collaboration contract
+	let agentsMd = "# AGENTS.md — " + appDir + " (`tram` Vertical-Slice Contract)\n\n" + "- **Preset**: `" +
+		preset + "` | **UI Mode**: `" + uiMode + "` | **DB**: `" + dbDriver + "`\n" +
+		"- **Primary Keys**: RFC 9562 UUIDv7 (`uuid.NewV7()`) + 8 `tram.RecordMeta` base columns (`deleted_at = 0`, `version = 1`).\n" +
+		"- **Layering (`TRAM007`)**: `handler.lin` -> `policy.lin` + `service.lin` -> `repo.lin` -> `db`. Never import `db` or `repo` inside `handler.lin`.\n" +
+		"- **Guards**: Run `tram check --strict .` and `tram db check-rolling .` before every commit.\n" + """
+		- **External Config (`TRAM006`)**: Never `@Embed` `tram.toml` or commit secrets; use `TRAM__*` env vars.
+
+
+		""" + "## Modules\n" + "- `users`: `app/modules/users/` (`GET /api/v1/users`, `POST /api/v1/users`)\n"
+	try WriteFileChecked(appDir, "AGENTS.md", agentsMd)
+
+	// 5. @Embed rolling migrations (0001_init.{up,down}.sql) + idempotent CSPRNG seeds.lin
+	let migEmbed = """
+		import core.embed
+
+		@Embed("migrations/**/*.sql")
+		pub const MIGRATIONS_FS: embed.Fs
+
+		"""
+	try WriteFileChecked(appDir, "db/migrations_embed.lin", migEmbed)
+
+	let baseCols = tram.BaseColumnsSql(dialect)
+	let usersIdx = match tram.BaseIndexesSql(dialect, "users") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.ToString())
+	}
+	let usersUk = match tram.UniqueActiveIndexSql("users", "email") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.ToString())
+	}
+	let initUp = "CREATE TABLE IF NOT EXISTS users (\n" + baseCols + """
+		,
+			email TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			password_hash TEXT NOT NULL DEFAULT ''
+		);
+
+		""" + usersIdx + "\n" + usersUk + "\n"
+	let initDown = "DROP TABLE IF EXISTS users;\n"
+	try WriteFileChecked(appDir, "db/migrations/0001_init.up.sql", initUp)
+	try WriteFileChecked(appDir, "db/migrations/0001_init.down.sql", initDown)
+
+	let seedsLin = """
+		//! Idempotent bootstrap seed with CSPRNG one-time admin bootstrap token (zero hardcoded passwords).
+
+		import std.rand
+		import tram
+
+		/// Generates a one-time CSPRNG bootstrap token for first-login administrator setup (MLPS3 compliant).
+		pub fun IssueBootstrapToken() -> String ! tram.TramError {
+			let rnd = match rand.Bytes(24) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(tram.TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+			}
+			let token = tram.Base64UrlEncode(rnd.AsSlice())
+			tram.ZeroizeBytes(rnd)
+			.Ok(token)
+		}
+		"""
+	try WriteFileChecked(appDir, "db/seeds.lin", seedsLin)
+
+	// 6. UI mode files (html | api | spa) — ZERO node_modules!
+	if uiMode == "html" {
+		let viewsEmbed = """
+			import core.embed
+
+			@Embed("views/**/*.html")
+			pub const VIEWS_FS: embed.Fs
+
+			"""
+		try WriteFileChecked(appDir, "app/views_embed.lin", viewsEmbed)
+		try WriteFileChecked(
+			appDir,
+			"app/views/layouts/base.html",
+			#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>{% block title %}"# +
+				appDir +
+				#"{% endblock %}</title></head><body>{% include "partials/nav.html" %}<main>{% block content %}Welcome{% endblock %}</main></body></html>\#n"#,
+		)
+		try WriteFileChecked(
+			appDir,
+			"app/views/partials/nav.html",
+			#"<nav class="tram-nav"><strong>"# + appDir + #"</strong> | <a href="/_admin">Admin</a></nav>\#n"#,
+		)
+		try WriteFileChecked(appDir, "app/views/pages/home.html", """
+			{% extends "layouts/base.html" %}
+			{% block title %}{{ super() }} - Home{% endblock %}
+			{% block content %}<h1>{{ heading }}</h1><section>{{ slot("ops_card") }}</section>{% endblock %}
+
+			""")
+	} else if uiMode == "spa" {
+		let spaEmbed = """
+			import core.embed
+
+			@Embed("../web/dist/**/*", optional: true)
+			pub const SPA_DIST_FS: embed.Fs
+
+			"""
+		try WriteFileChecked(appDir, "app/spa_embed.lin", spaEmbed)
+		try WriteFileChecked(
+			appDir,
+			"web/dist/index.html",
+			#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>"# + appDir +
+				#"</title></head><body><div id="app">"# + appDir + " SPA</div></body></html>\n",
+		)
+	}
+
+	// 7. Starter vertical slice `app/modules/users/`
+	let userFields = try ParseFieldsSpec("email:str,display_name:str")
+	try EmitVerticalSliceFiles(appDir, "users", userFields, true, true, false, false)
+
+	// 8. Live compilable `app/main.lin` HTTP server wiring TramApp, auth, idempotency, uploads, views, and /_admin!
+	let mainSrc = BuildStarterMainLin(appDir, uiMode)
+	try WriteFileChecked(appDir, "app/main.lin", mainSrc)
+	.Ok(.())
+}
+
+fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
+	let isHtml = uiMode == "html"
+	let viewImports = if isHtml { "import grove.tmpl\n" } else { "" }
+	let homeHandler = if isHtml {
+		"""
+			_ = app.RegisterRoute(
+				tram.RouteMeta{
+					method: "GET"
+					path: "/"
+					moduleName: "web"
+					handlerName: "web.Home"
+					policyName: ""
+					summary: "Mobile-First home page"
+					isPublic: true
+					publicReason: "public landing page"
+				},
+				(_ctx, _body) => {
+					let nonce = try tram.GenerateCspNonce()
+					let hdrs = tram.DefaultSecurityHeaders(nonce, false)
+					let tctx = tmpl.Context.New().WithStr("heading", "Welcome to ${appName}")
+					let slots = Map[String, tram.SafeHtml].New()
+					slots.Set("ops_card", tram.RenderAdminMetricCardSafe("Status", "ONLINE", "+100%"))
+					let rendered = try viewEngine.RenderHtml("pages/home.html", tctx, slots)
+					.Ok(tram.TramResponse{ status: 200; contentType: "text/html; charset=utf-8"; headers: hdrs; body: rendered.AsString() })
+				},
+			)
+			_ = app.RegisterRoute(
+				tram.RouteMeta{
+					method: "GET"
+					path: "/_admin"
+					moduleName: "admin"
+					handlerName: "admin.Dashboard"
+					policyName: ""
+					summary: "loom-ui Admin Dashboard"
+					isPublic: true
+					publicReason: "starter demo admin dashboard"
+				},
+				(_ctx, _body) => {
+					let nonce = try tram.GenerateCspNonce()
+					let hdrs = tram.DefaultSecurityHeaders(nonce, false)
+					let page = tram.RenderLoomAdminDashboard(
+						"Tram Admin",
+						[tram.AdminMetric{ title: "Requests"; value: "live"; delta: "+1" }],
+						"Powered by tram + loom-ui",
+					)
+					.Ok(tram.TramResponse{ status: 200; contentType: "text/html; charset=utf-8"; headers: hdrs; body: page.AsString() })
+				},
+			)
+		"""
+	} else {
+		""
+	}
+	let viewInit = if isHtml {
+		"\tlet viewEngine = tram.HtmlViewEngine.FromEmbedFs(VIEWS_FS, \"views\")\n"
+	} else {
+		""
+	}
+
+	"//! Live HTTP server entry for `" + appName + "` generated by `tram new`.\n\n" +
+		viewImports + "import magic_mime\n" + "import std.http\n" + "import std.json\n" +
+		"import std.net\n" + "import std.os\n" + "import std.strings\n" + "import std.time\n" +
+		"import tram\n" + "import uuid\n\n" + "struct DemoOrder {\n" + "\tmeta: tram.RecordMeta\n" +
+		"\ttitle: String\n" + "\tamountCents: I64\n" + "}\n\n" + "struct DemoStore {\n" +
+		"\torders: List[DemoOrder]\n" + "\tlock: Channel[Bool]\n" + "}\n\n" + "fun Main() {\n" +
+		"\tlet envMap = Map[String, String].New()\n" +
+		"\tif let .Some(p) = os.LookupEnv(\"TRAM__SERVER__PORT\") {\n" +
+		"\t\tenvMap.Set(\"TRAM__SERVER__PORT\", p)\n" + "\t}\n" +
+		"\tif let .Some(h) = os.LookupEnv(\"TRAM__SERVER__HOST\") {\n" +
+		"\t\tenvMap.Set(\"TRAM__SERVER__HOST\", h)\n" + "\t}\n" +
+		"\tlet cfg = match tram.TramConfig.Load(.None, envMap, Map[String, String].New()) {\n" +
+		"\t\t.Ok(c) => c\n" + "\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
+		"\tlet secret = if cfg.jwtSecret.Len() >= 16 { cfg.jwtSecret } else { \"dev-only-bootstrap-secret-replace-in-prod-998877\" }\n" +
+		"\tlet profile = match tram.StandardProfile.FromMasterSecret(\"k1\", secret) {\n" +
+		"\t\t.Ok(p) => p\n" + "\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
+		"\tlet codec = match tram.StatelessTokenCodec.New(profile, \"k1\", \"" + appName +
+		"\", cfg.accessTtlSec, cfg.refreshTtlSec) {\n" + "\t\t.Ok(c) => c\n" +
+		"\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
+		"\tlet policy = tram.PolicyEngine.New(true)\n" +
+		"\tpolicy.Grant(\"member\", \"orders\", \"create\", false)\n" +
+		"\tpolicy.Grant(\"member\", \"orders\", \"read\", false)\n" +
+		"\tlet audit = tram.AuditChain.NewBatched(profile, \"k1\", 64)\n" +
+		"\tlet idem = match tram.IdempotencyStore.New(86400000, 4096) {\n" + "\t\t.Ok(s) => s\n" +
+		"\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
+		"\tlet localStore = tram.LocalObjectStorage.New(\"http://\" + cfg.host + \":\" + cfg.port.ToString(), profile, \"k1\", .Some(audit))\n" +
+		"\tlet storage = tram.StorageRegistry.New(\"local\", localStore)\n" +
+		"\t_ = storage.RegisterBucket(tram.BucketRule{ bucket: \"uploads\"; visibility: .Private; maxBytes: 4194304; allowedMimes: [\"image/png\", \"image/jpeg\"]; encrypt: false; policy: magic_mime.UploadPolicy.StrictImages() })\n" +
+		viewInit + "\tlet storeCh = Channel[Bool].New(1)\n" + "\t_ = storeCh.TrySend(true)\n" +
+		"\tlet store = box DemoStore{ orders: []; lock: storeCh }\n" +
+		"\tlet app = match tram.TramApp.New(cfg) {\n" + "\t\t.Ok(a) => a\n" +
+		"\t\t.Err(e) => panic e.ToString()\n" + "\t}\n\n" + homeHandler +
+		"\t_ = app.RegisterRoute(\n" +
+		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/auth/dev-token\"; moduleName: \"auth\"; handlerName: \"auth.DevToken\"; policyName: \"\"; summary: \"Issue dev Bearer token\"; isPublic: true; publicReason: \"dev auth bootstrap endpoint\" },\n" +
+		"\t\t(_ctx, body) => {\n" + "\t\t\tvar tid = tram.DEFAULT_TENANT_ID\n" +
+		"\t\t\tvar sub = \"usr_demo\"\n" + "\t\t\tif body.Trim().Len() > 0 {\n" +
+		"\t\t\t\tif let .Ok(v) = json.Parse(body) {\n" +
+		"\t\t\t\t\tif let .Some(.Str(t)) = v.Get(\"tenant_id\") { if t.Len() > 0 { tid = t } }\n" +
+		"\t\t\t\t\tif let .Some(.Str(s)) = v.Get(\"subject_id\") { if s.Len() > 0 { sub = s } }\n" +
+		"\t\t\t\t}\n" + "\t\t\t}\n" +
+		"\t\t\tlet pair = try codec.IssuePair(tram.Principal{ subjectId: sub; tenantId: tid; roles: [\"member\"]; authMethods: [\"pwd\"]; sessionId: uuid.NewV7().ToString() })\n" +
+		"\t\t\tlet resp = \"{\\\"access_token\\\":\\\"\" + pair.accessToken + \"\\\",\\\"refresh_token\\\":\\\"\" + pair.refreshToken + \"\\\",\\\"tenant_id\\\":\\\"\" + tid + \"\\\"}\"\n" +
+		"\t\t\t.Ok(tram.TramResponse{ status: 200; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: resp })\n" +
+		"\t\t},\n" + "\t)\n\n" + "\t_ = app.RegisterRoute(\n" +
+		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/orders\"; moduleName: \"orders\"; handlerName: \"orders.Create\"; policyName: \"orders.CanCreate\"; summary: \"Create tenant-scoped order\"; idempotent: true },\n" +
+		"\t\t(ctx, body) => {\n" + "\t\t\ttry policy.Authorize(ctx, \"orders\", \"create\")\n" +
+		"\t\t\tlet tid = try tram.RequireTenantId(ctx)\n" +
+		"\t\t\tlet nowMs = time.SystemTime.Now().UnixMillis()\n" +
+		"\t\t\tlet idemKey = ctx.Header(\"Idempotency-Key\") ?? \"\"\n" +
+		"\t\t\tif idemKey.Len() > 0 {\n" +
+		"\t\t\t\tlet fp = tram.IdempotencyStore.Fingerprint(tid, \"POST\", \"/api/v1/orders\", body.Bytes())\n" +
+		"\t\t\t\tmatch try idem.BeginAt(tid, idemKey, fp, nowMs) {\n" +
+		"\t\t\t\t\t.Replay(code, cached) => return .Ok(tram.TramResponse{ status: code; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: cached })\n" +
+		"\t\t\t\t\t.Proceed => {}\n" + "\t\t\t\t}\n" + "\t\t\t}\n" +
+		"\t\t\tvar title = \"order\"\n" + "\t\t\tvar amount: I64 = 0\n" +
+		"\t\t\tif let .Ok(v) = json.Parse(body) {\n" +
+		"\t\t\t\tif let .Some(.Str(s)) = v.Get(\"title\") { title = s }\n" +
+		"\t\t\t\tif let .Some(.Int(n)) = v.Get(\"amount_cents\") { amount = n }\n" + "\t\t\t}\n" +
+		"\t\t\tlet actorId = match ctx.Actor() { .Some(p) => p.subjectId; .None => tram.SYSTEM_ACTOR_ID }\n" +
+		"\t\t\tlet meta = tram.NewRecordMeta(tid, actorId, nowMs)\n" +
+		"\t\t\t_ = <-(*store).lock\n" +
+		"\t\t\t(*store).orders.Push(DemoOrder{ meta: meta; title: title; amountCents: amount })\n" +
+		"\t\t\t_ = (*store).lock.TrySend(true)\n" +
+		"\t\t\t_ = try audit.Append(tram.AuditEvent.FromContext(ctx, \"orders.create\", \"orders\", meta.id, \"allow\", \"created\"))\n" +
+		"\t\t\tlet outBody = \"{\\\"id\\\":\\\"\" + meta.id + \"\\\",\\\"tenant_id\\\":\\\"\" + meta.tenantId + \"\\\",\\\"title\\\":\\\"\" + title + \"\\\",\\\"amount_cents\\\":\" + amount.ToString() + \",\\\"version\\\":1}\"\n" +
+		"\t\t\tif idemKey.Len() > 0 {\n" +
+		"\t\t\t\tidem.CompleteAt(tid, idemKey, 201, outBody, nowMs)\n" + "\t\t\t}\n" +
+		"\t\t\t.Ok(tram.TramResponse{ status: 201; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: outBody })\n" +
+		"\t\t},\n" + "\t)\n\n" + "\t_ = app.RegisterRoute(\n" +
+		"\t\ttram.RouteMeta{ method: \"GET\"; path: \"/api/v1/orders\"; moduleName: \"orders\"; handlerName: \"orders.List\"; policyName: \"orders.CanRead\"; summary: \"Cursor-paginated tenant orders\" },\n" +
+		"\t\t(ctx, _body) => {\n" + "\t\t\ttry policy.Authorize(ctx, \"orders\", \"read\")\n" +
+		"\t\t\tlet tid = try tram.RequireTenantId(ctx)\n" +
+		"\t\t\tlet sb = StringBuilder.WithCapacity(256)\n" +
+		"\t\t\tsb.Append(\"{\\\"items\\\":[\")\n" + "\t\t\t_ = <-(*store).lock\n" +
+		"\t\t\tvar count: I64 = 0\n" + "\t\t\tvar lastId = \"\"\n" + "\t\t\tvar i: I64 = 0\n" +
+		"\t\t\tfor i < (*store).orders.Len() {\n" + "\t\t\t\tlet o = (*store).orders[i]\n" +
+		"\t\t\t\tif o.meta.tenantId == tid && !o.meta.IsDeleted() {\n" +
+		"\t\t\t\t\tif count > 0 { sb.AppendByte(b',') }\n" +
+		"\t\t\t\t\tsb.Append(\"{\\\"id\\\":\\\"\" + o.meta.id + \"\\\",\\\"title\\\":\\\"\" + o.title + \"\\\",\\\"amount_cents\\\":\" + o.amountCents.ToString() + \"}\")\n" +
+		"\t\t\t\t\tlastId = o.meta.id\n" + "\t\t\t\t\tcount += 1\n" + "\t\t\t\t}\n" +
+		"\t\t\t\ti += 1\n" + "\t\t\t}\n" + "\t\t\t_ = (*store).lock.TrySend(true)\n" +
+		"\t\t\tlet cursor = if lastId.Len() > 0 { tram.EncodeCursor(\"created\", lastId) } else { \"\" }\n" +
+		"\t\t\tsb.Append(\"],\\\"next_cursor\\\":\\\"\" + cursor + \"\\\",\\\"has_more\\\":false,\\\"limit\\\":20}\")\n" +
+		"\t\t\t.Ok(tram.TramResponse{ status: 200; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: sb.Build() })\n" +
+		"\t\t},\n" + "\t)\n\n" + "\t_ = app.RegisterRoute(\n" +
+		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/uploads\"; moduleName: \"uploads\"; handlerName: \"uploads.Create\"; policyName: \"uploads.CanCreate\"; summary: \"Magic-mime validated upload\" },\n" +
+		"\t\t(ctx, body) => {\n" + "\t\t\tlet tid = try tram.RequireTenantId(ctx)\n" +
+		"\t\t\tlet fname = ctx.Header(\"X-Filename\") ?? \"upload.png\"\n" +
+		"\t\t\tlet mime = ctx.Header(\"Content-Type\") ?? \"image/png\"\n" +
+		"\t\t\tlet meta = try storage.UploadToBucket(\"local\", \"uploads\", tid, \"general\", fname, mime, body.Bytes(), 2026, 12, 29)\n" +
+		"\t\t\tlet out = \"{\\\"key\\\":\\\"\" + meta.key + \"\\\",\\\"mime\\\":\\\"\" + meta.contentType + \"\\\",\\\"sha256\\\":\\\"\" + meta.sha256Hex + \"\\\"}\"\n" +
+		"\t\t\t.Ok(tram.TramResponse{ status: 201; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: out })\n" +
+		"\t\t},\n" + "\t)\n\n" + "\tapp.MarkReady()\n" +
+		"\tlet resolver = match tram.TrustedProxyResolver.FromCidrs(cfg.trustedProxies) {\n" +
+		"\t\t.Ok(r) => r\n" + "\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
+		"\tlet bindAddr = match net.SocketAddr.FromHostPort(cfg.host, cfg.port as U16) {\n" +
+		"\t\t.Some(a) => a\n" + "\t\t.None => panic \"invalid bind host/port\"\n" + "\t}\n" +
+		"\tlet server = match http.Server.Bind(bindAddr, http.ServerConfig{}) {\n" +
+		"\t\t.Ok(s) => s\n" + "\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
+		"\tPrintln(\"tram app " + appName +
+		#" listening on http://" + cfg.host + ":" + cfg.port.ToString())\#n"# +
+		"\t_ = server.Serve((req) => {\n" + "\t\tlet hdrs = req.headers\n" +
+		"\t\tlet ctx = tram.TramRequestContext.New(\"127.0.0.1\", hdrs, resolver, time.Duration.FromSeconds(30))\n" +
+		"\t\tif let .Ok(ar) = tram.AuthenticateDualTrack(codec, req.method, hdrs, \"tram_session\", \"tram_csrf\") {\n" +
+		"\t\t\tctx.SetActor(ar.principal)\n" + "\t\t}\n" +
+		"\t\t// Handle GET /api/v1/orders/<id> for tenant IDOR check before exact route dispatch.\n" +
+		"\t\tvar resp = tram.TramResponse{ status: 404; contentType: tram.PROBLEM_JSON_CONTENT_TYPE; headers: Map[String, String].New(); body: \"\" }\n" +
+		"\t\tif req.method == \"GET\" && req.path.StartsWith(\"/api/v1/orders/\") {\n" +
+		"\t\t\tlet targetId = req.path.Slice(15, req.path.Len())\n" +
+		"\t\t\tmatch policy.Authorize(ctx, \"orders\", \"read\") {\n" + "\t\t\t\t.Err(e) => {\n" +
+		"\t\t\t\t\tlet pd = e.ToProblemDetail(req.path, ctx.TraceId(), false)\n" +
+		"\t\t\t\t\tresp = tram.TramResponse{ status: pd.status; contentType: tram.PROBLEM_JSON_CONTENT_TYPE; headers: tram.DefaultSecurityHeaders(\"\", false); body: pd.ToJson() }\n" +
+		"\t\t\t\t}\n" + "\t\t\t\t.Ok(_) => {\n" + "\t\t\t\t\tvar foundOpt: ?DemoOrder = .None\n" +
+		"\t\t\t\t\t_ = <-(*store).lock\n" + "\t\t\t\t\tvar idx: I64 = 0\n" +
+		"\t\t\t\t\tfor idx < (*store).orders.Len() {\n" +
+		"\t\t\t\t\t\tif (*store).orders[idx].meta.id == targetId {\n" +
+		"\t\t\t\t\t\t\tfoundOpt = .Some((*store).orders[idx])\n" + "\t\t\t\t\t\t\tbreak\n" +
+		"\t\t\t\t\t\t}\n" + "\t\t\t\t\t\tidx += 1\n" + "\t\t\t\t\t}\n" +
+		"\t\t\t\t\t_ = (*store).lock.TrySend(true)\n" + "\t\t\t\t\tmatch foundOpt {\n" +
+		"\t\t\t\t\t\t.Some(o) => {\n" +
+		"\t\t\t\t\t\t\tmatch tram.AssertRecordTenant(ctx, o.meta.tenantId) {\n" +
+		"\t\t\t\t\t\t\t\t.Ok(_) => {\n" +
+		"\t\t\t\t\t\t\t\t\tresp = tram.TramResponse{ status: 200; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: \"{\\\"id\\\":\\\"\" + o.meta.id + \"\\\",\\\"title\\\":\\\"\" + o.title + \"\\\"}\" }\n" +
+		"\t\t\t\t\t\t\t\t}\n" + "\t\t\t\t\t\t\t\t.Err(e) => {\n" +
+		"\t\t\t\t\t\t\t\t\tlet pd = e.ToProblemDetail(req.path, ctx.TraceId(), false)\n" +
+		"\t\t\t\t\t\t\t\t\tresp = tram.TramResponse{ status: pd.status; contentType: tram.PROBLEM_JSON_CONTENT_TYPE; headers: tram.DefaultSecurityHeaders(\"\", false); body: pd.ToJson() }\n" +
+		"\t\t\t\t\t\t\t\t}\n" + "\t\t\t\t\t\t\t}\n" + "\t\t\t\t\t\t}\n" +
+		"\t\t\t\t\t\t.None => {\n" +
+		"\t\t\t\t\t\t\tlet pd = tram.TramError.NotFound(\"ORDER_NOT_FOUND\", \"order not found\").ToProblemDetail(req.path, ctx.TraceId(), false)\n" +
+		"\t\t\t\t\t\t\tresp = tram.TramResponse{ status: 404; contentType: tram.PROBLEM_JSON_CONTENT_TYPE; headers: tram.DefaultSecurityHeaders(\"\", false); body: pd.ToJson() }\n" +
+		"\t\t\t\t\t\t}\n" + "\t\t\t\t\t}\n" + "\t\t\t\t}\n" + "\t\t\t}\n" + "\t\t} else {\n" +
+		"\t\t\tresp = app.Dispatch(ctx, req.method, req.path, req.body)\n" + "\t\t}\n" +
+		"\t\tvar out = http.Response.New(resp.status, HttpStatusLabel(resp.status), resp.body)\n" +
+		"\t\t_ = out.SetHeader(\"Content-Type\", resp.contentType)\n" +
+		"\t\tfor k in resp.headers.Keys() {\n" + "\t\t\tif let .Some(v) = resp.headers.Get(k) {\n" +
+		"\t\t\t\t_ = out.SetHeader(k, v)\n" + "\t\t\t}\n" + "\t\t}\n" + "\t\tout\n" + "\t})\n" +
+		"\t_ = audit.Flush()\n" + "\tprofile.Close()\n" + "}\n\n" +
+		"fun HttpStatusLabel(code: I64) -> String {\n" + "\tif code == 200 { return \"OK\" }\n" +
+		"\tif code == 201 { return \"Created\" }\n" +
+		"\tif code == 400 { return \"Bad Request\" }\n" +
+		"\tif code == 401 { return \"Unauthorized\" }\n" +
+		"\tif code == 403 { return \"Forbidden\" }\n" +
+		"\tif code == 404 { return \"Not Found\" }\n" +
+		"\tif code == 409 { return \"Conflict\" }\n" +
+		"\tif code == 422 { return \"Unprocessable Entity\" }\n" +
+		"\tif code == 503 { return \"Service Unavailable\" }\n" + "\t\"Internal Server Error\"\n" +
+		"}\n"
+}

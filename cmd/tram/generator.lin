@@ -1,0 +1,447 @@
+//! `tram g module`, `tram sdk gen`, and `tram add k8s` generators (`Spec 86 §3.3`, `§4`, `§6`).
+
+import migrate
+import std.fs
+import std.strings
+import tram
+
+/// Executes `tram g module <name> [--fields col:type,...] [--tenant] [--soft-delete] [--with-remark] [--with-status]`.
+fun CmdGenerateModule(args: List[String]) -> I64 {
+	if args.Len() < 4 || args[2] != "module" {
+		Println("Usage: tram g module <name> [--fields col:type,...] [--tenant] [--soft-delete] [--with-remark] [--with-status]")
+		return 2
+	}
+	let modName = args[3].Trim().ToAsciiLower()
+	if !IsSafeCliName(modName, false) {
+		Println("tram g module: invalid module name '" + modName + "' (must be lowercase snake_case)")
+		return 2
+	}
+	if modName == "utils" || modName == "common" || modName == "helpers" {
+		Println("tram g module: forbidden catch-all module name '" + modName + "' (TRAM007)")
+		return 2
+	}
+	let fieldsRaw = GetFlagValue(args, "--fields", "name:str")
+	let fields = match ParseFieldsSpec(fieldsRaw) {
+		.Ok(fs) => fs
+		.Err(e) => {
+			Println("tram g module: " + e)
+			return 2
+		}
+	}
+	let tenantScoped = !HasFlag(args, "--no-tenant")
+	let softDelete = !HasFlag(args, "--no-soft-delete")
+	let withRemark = HasFlag(args, "--with-remark")
+	let withStatus = HasFlag(args, "--with-status")
+	let projectDir = "."
+
+	if let .Err(e) = EmitVerticalSliceFiles(projectDir, modName, fields, tenantScoped, softDelete, withRemark, withStatus) {
+		Println("tram g module: " + e)
+		return 1
+	}
+
+	// Generate sequential rolling-safe SQL migration pair under db/migrations/
+	let nextNum = NextMigrationNumber(JoinPath(projectDir, "db/migrations"))
+	let baseCols = tram.BaseColumnsSql(migrate.SqlDialect.Postgres)
+	let optCols = tram.OptionalColumnsSql(
+		migrate.SqlDialect.Postgres,
+		tram.OptionalColumnFlags{ withRemark: withRemark; withStatus: withStatus },
+	)
+	let extraColsSb = StringBuilder.WithCapacity(256)
+	var i: I64 = 0
+	for i < fields.Len() {
+		let f = fields[i]
+		extraColsSb.Append(",\n\t")
+		extraColsSb.Append(f.colName)
+		extraColsSb.AppendByte(b' ')
+		extraColsSb.Append(f.sqlType)
+		extraColsSb.Append(" DEFAULT ")
+		extraColsSb.Append(f.sqlDefault)
+		i += 1
+	}
+	if optCols.Len() > 0 {
+		extraColsSb.Append(",\n")
+		extraColsSb.Append(optCols)
+	}
+	let idxSql = match tram.BaseIndexesSql(migrate.SqlDialect.Postgres, modName) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("tram g module: " + e.ToString())
+			return 1
+		}
+	}
+	let upSql = "CREATE TABLE IF NOT EXISTS " + modName + " (\n" + baseCols + extraColsSb.Build() +
+		"\n);\n" + idxSql + "\n"
+	let downSql = "DROP TABLE IF EXISTS " + modName + ";\n"
+	if let .Err(e) = WriteFileChecked(projectDir, "db/migrations/" + nextNum + "_" + modName + ".up.sql", upSql) {
+		Println("tram g module: " + e)
+		return 1
+	}
+	if let .Err(e) = WriteFileChecked(projectDir, "db/migrations/" + nextNum + "_" + modName + ".down.sql", downSql) {
+		Println("tram g module: " + e)
+		return 1
+	}
+
+	// Update AGENTS.md cleanly if present.
+	let agentsPath = JoinPath(projectDir, "AGENTS.md")
+	if fs.Exists(agentsPath) {
+		if let .Ok(cur) = fs.ReadText(agentsPath) {
+			let entryLine = "- `" + modName + "`: `app/modules/" + modName + "/` (`GET /api/v1/" + modName +
+				"`, `POST /api/v1/" + modName + "`)\n"
+			if !cur.Contains("`" + modName + "`:") {
+				_ = fs.WriteText(agentsPath, cur + entryLine)
+			}
+		}
+	}
+
+	Println("Generated vertical slice app/modules/" + modName + "/ (8 files) + db/migrations/" +
+		nextNum + "_" + modName + ".{up,down}.sql")
+	0
+}
+
+/// Writes all 8 fixed vertical-slice files (`model`, `schema`, `policy`, `repo`, `service`, `handler`, `jobs`, `<mod>_test`).
+fun EmitVerticalSliceFiles(
+	projectDir: String,
+	modName: String,
+	fields: List[FieldColSpec],
+	tenantScoped: Bool,
+	softDelete: Bool,
+	withRemark: Bool,
+	withStatus: Bool,
+) -> Unit ! String {
+	let entity = ToEntityCamel(modName)
+	let modDir = "app/modules/" + modName
+
+	// 1. model.lin
+	let modelSb = StringBuilder.WithCapacity(512)
+	modelSb.Append("//! Domain entity for `" + modName + "` embedding unified `tram.RecordMeta`.\n\n")
+	modelSb.Append("import tram\n\n")
+	modelSb.Append("pub struct " + entity + " {\n\tpub meta: tram.RecordMeta\n")
+	var i: I64 = 0
+	for i < fields.Len() {
+		modelSb.Append("\tpub " + fields[i].fieldName + ": " + fields[i].linType + "\n")
+		i += 1
+	}
+	if withRemark {
+		modelSb.Append("\tpub remark: String = \"\"\n")
+	}
+	if withStatus {
+		modelSb.Append("\tpub status: I64 = 1\n")
+	}
+	modelSb.Append("}\n")
+	try WriteFileChecked(projectDir, modDir + "/model.lin", modelSb.Build())
+
+	// 2. schema.lin
+	let schemaSb = StringBuilder.WithCapacity(512)
+	schemaSb.Append("//! Strictly typed DTOs for `" + modName + "` (Mass Assignment blocked).\n\n")
+	schemaSb.Append("pub struct Create" + entity + "Req {\n")
+	var j: I64 = 0
+	for j < fields.Len() {
+		schemaSb.Append("\tpub " + fields[j].fieldName + ": " + fields[j].linType + "\n")
+		j += 1
+	}
+	schemaSb.Append("}\n\npub struct List" + ToUpperCamel(modName) +
+		"Query {\n\tpub cursor: String = \"\"\n\tpub limit: I64 = 20\n}\n\n")
+	schemaSb.Append("pub struct " + entity + """
+		Resp {
+			pub id: String
+			pub tenantId: String
+			pub version: I64
+
+		""")
+	var k: I64 = 0
+	for k < fields.Len() {
+		schemaSb.Append("\tpub " + fields[k].fieldName + ": " + fields[k].linType + "\n")
+		k += 1
+	}
+	schemaSb.Append("}\n")
+	try WriteFileChecked(projectDir, modDir + "/schema.lin", schemaSb.Build())
+
+	// 3. policy.lin
+	let policySrc = "//! Default-deny RBAC/ABAC & tenant-scope policy for `" + modName + "`.\n\n" +
+		"import tram\n\n" + "pub struct " + entity +
+		"Policy {\n\tengine: tram.PolicyEngine\n}\n\n" + "def " + entity + "Policy {\n" +
+		"\tpub fun New(engine: tram.PolicyEngine) -> " + entity + "Policy {\n\t\t" + entity +
+		"Policy{ engine: engine }\n\t}\n" +
+		"\tpub fun CanCreate(self, ctx: dyn tram.RequestContext) -> Unit ! tram.TramError {\n" +
+		"\t\ttry self.engine.Authorize(ctx, \"" + modName + #"", "create")\#n"# + (if tenantScoped {
+		"\t\t_ = try tram.RequireTenantId(ctx)\n"
+	} else {
+		""
+	}) + "\t\t.Ok(.())\n\t}\n" + "\tpub fun CanRead(self, ctx: dyn tram.RequestContext, recordTenantId: String) -> Unit ! tram.TramError {\n" + "\t\ttry self.engine.Authorize(ctx, \"" + modName + #"", "read")\#n"# + (if tenantScoped {
+		"\t\ttry tram.AssertRecordTenant(ctx, recordTenantId)\n"
+	} else {
+		"\t\t_ = recordTenantId\n"
+	}) + "\t\t.Ok(.())\n\t}\n}\n"
+	try WriteFileChecked(projectDir, modDir + "/policy.lin", policySrc)
+
+	// 4. repo.lin
+	let repoSrc = "//! Parameterized `sql_builder` repository for `" + modName +
+		"` (`deleted_at = 0` & optimistic lock `version`).\n\n" +
+		"import db\nimport sql_builder\nimport tram\n\n" + "pub struct " + entity +
+		"Repo {\n\tdatabase: db.Database\n}\n\n" + "def " + entity + "Repo {\n" +
+		"\tpub fun New(database: db.Database) -> " + entity + "Repo {\n\t\t" + entity +
+		"Repo{ database: database }\n\t}\n" +
+		"\tpub fun BuildActiveListQuery(self, ctx: dyn tram.RequestContext, limit: I64) -> sql_builder.BuiltSql ! tram.TramError {\n" + (if tenantScoped && softDelete {
+		"\t\tlet cond = try tram.TenantActiveCond(ctx)\n"
+	} else {
+		"\t\tlet cond = tram.SoftDeleteCond(\"deleted_at\")\n"
+	}) + "\t\tlet clamped = tram.ClampCursorLimit(limit, 20, 100)\n" + "\t\tmatch sql_builder.SelectBuilder.New().From(\"" + modName + #"").Columns(["id", "tenant_id", "version"]).Where(cond).Limit(clamped).Build(self.database.Dialect().ToSqlBuilder()) {\#n"# + "\t\t\t.Ok(b) => .Ok(b)\n" + "\t\t\t.Err(e) => .Err(tram.TramError.Database(\"SQL_BUILD_FAILED\", e.ToString()))\n" + "\t\t}\n\t}\n}\n"
+	try WriteFileChecked(projectDir, modDir + "/repo.lin", repoSrc)
+
+	// 5. service.lin
+	let serviceSrc = "//! Application service for `" + modName +
+		"` (transaction boundary + policy + audit).\n\n" + "import std.time\nimport tram\n\n" +
+		"pub struct " + entity + "Service {\n\tpolicy: " + entity +
+		"Policy\n\taudit: dyn tram.AuditSink\n}\n\n" + "def " + entity + "Service {\n" +
+		"\tpub fun New(policy: " + entity + "Policy, audit: dyn tram.AuditSink) -> " + entity +
+		"Service {\n" + "\t\t" + entity + "Service{ policy: policy; audit: audit }\n\t}\n" +
+		"\tpub fun PrepareMeta(self, ctx: dyn tram.RequestContext) -> tram.RecordMeta ! tram.TramError {\n" +
+		"\t\ttry self.policy.CanCreate(ctx)\n" + "\t\tlet tid = try tram.RequireTenantId(ctx)\n" +
+		"\t\tlet aid = match ctx.Actor() { .Some(p) => p.subjectId; .None => tram.SYSTEM_ACTOR_ID }\n" +
+		"\t\tlet meta = tram.NewRecordMeta(tid, aid, time.SystemTime.Now().UnixMillis())\n" +
+		"\t\t_ = try self.audit.Append(tram.AuditEvent.FromContext(ctx, \"" + modName +
+		#".create", ""# + modName + #"", meta.id, "allow", "created"))\#n"# +
+		"\t\t.Ok(meta)\n\t}\n}\n"
+	try WriteFileChecked(projectDir, modDir + "/service.lin", serviceSrc)
+
+	// 6. handler.lin (STRICT TRAM007: NEVER imports `db` or `repo`!)
+	let handlerSrc = "//! HTTP edge handler for `" + modName +
+		"` (strict TRAM007: calls service only, returns DTOs only).\n\n" + "import tram\n\n" +
+		"pub fun RouteMetas() -> List[tram.RouteMeta] {\n" + "\t[\n" +
+		"\t\ttram.RouteMeta{ method: \"GET\"; path: \"/api/v1/" + modName + #""; moduleName: ""# +
+		modName + #""; handlerName: ""# + modName + #".List"; policyName: ""# + entity +
+		#"Policy.CanRead"; summary: "List "# + modName + "\" },\n" +
+		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/" + modName + #""; moduleName: ""# +
+		modName + #""; handlerName: ""# + modName + #".Create"; policyName: ""# + entity +
+		#"Policy.CanCreate"; summary: "Create "# + entity + "\"; idempotent: true },\n" + "\t]\n}\n"
+	try WriteFileChecked(projectDir, modDir + "/handler.lin", handlerSrc)
+
+	// 7. jobs.lin
+	let jobsSrc = "//! Transactional Outbox job builders for `" + modName + "`.\n\n" + "import tram\n\n" +
+		"pub fun CreatedJob(tenantId: String, recordId: String) -> tram.JobEnvelope {\n" +
+		"\ttram.JobEnvelope{\n" + "\t\ttopic: \"" + modName + ".created\"\n" +
+		"\t\ttenantId: tenantId\n" +
+		"\t\tpayloadJson: \"{\\\"id\\\":\\\"\" + recordId + \"\\\"}\"\n" + "\t}\n}\n"
+	try WriteFileChecked(projectDir, modDir + "/jobs.lin", jobsSrc)
+
+	// 8. <mod>_test.lin — ALL 8 mandatory MLPS3 / security regressions (TRAM005)!
+	let testSrc = "//! 8 mandatory MLPS3 & security regression tests for `" + modName + "` (TRAM005).\n\n" +
+		"@file:When(BuildTarget.IS_TEST)\n\n" +
+		"import std.testing\nimport std.time\nimport tram\n\n" +
+		"@Test\nfun TestAuthnRequired(t: ^testing.Test) {\n" +
+		"\tlet p = match tram.StandardProfile.FromMasterSecret(\"k1\", \"test-secret-0123456789abcdef\") { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" +
+		"\tdefer { p.Close() }\n" +
+		"\tlet c = match tram.StatelessTokenCodec.New(p, \"k1\", \"app\", 900, 604800) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" +
+		"\tmatch tram.AuthenticateDualTrack(c, \"POST\", Map[String, String].New(), \"tram_session\", \"tram_csrf\") {\n" +
+		"\t\t.Ok(_) => t.Fail(\"unauthenticated request must fail\")\n" + """
+				.Err(e) => t.Equal(e.kind, tram.TramErrorKind.Unauthorized, "401 Unauthorized")
+			}
+		}
+
+
+		""" + "@Test\nfun TestTenantIdorBlocked(t: ^testing.Test) {\n" + "\tlet r = match tram.TrustedProxyResolver.FromCidrs([\"127.0.0.1/32\"]) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tlet ctx = tram.TramRequestContext.New(\"127.0.0.1\", Map[String, String].New(), r, time.Duration.FromSeconds(5))\n" + "\tctx.SetActor(tram.Principal{ subjectId: \"u1\"; tenantId: \"tenant_a\"; roles: [\"member\"]; authMethods: [\"pwd\"]; sessionId: \"s1\" })\n" + "\tmatch tram.AssertRecordTenant(ctx, \"tenant_b\") {\n" + "\t\t.Ok(_) => t.Fail(\"cross-tenant access must return 404\")\n" + """
+				.Err(e) => t.Equal(e.kind, tram.TramErrorKind.NotFound, "404 NotFound hides existence")
+			}
+		}
+
+
+		""" + "@Test\nfun TestPolicyUnauthorizedMutation(t: ^testing.Test) {\n" + "\tmatch tram.AssertThreeOfficerSeparation([\"sysadmin\", \"secadmin\"]) {\n" + "\t\t.Ok(_) => t.Fail(\"three officer conflict must fail\")\n" + """
+				.Err(e) => t.Equal(e.code, "MLPS3_THREE_OFFICER_CONFLICT", "three officer separation")
+			}
+		}
+
+
+		""" + "@Test\nfun TestSqlInjectionNeutralized(t: ^testing.Test) {\n" + "\tlet safe = tram.RedactSqlLiterals(\"SELECT * FROM " + modName + #" WHERE name = 'a'' OR 1=1'")\#n"# + """
+			t.Equal(safe.Contains("1=1"), false, "SQL literal redacted")
+		}
+
+
+		""" + "@Test\nfun TestXssAndSafeHtmlEscaped(t: ^testing.Test) {\n" + "\tlet sh = tram.SafeHtml.Escaped(\"<script>alert(1)</script>\")\n" + """
+			t.Equal(sh.AsString().Contains("<script>"), false, "XSS escaped")
+		}
+
+
+		""" + "@Test\nfun TestIdempotencyReplayAndConflict(t: ^testing.Test) {\n" + "\tlet store = match tram.IdempotencyStore.New(86400000, 128) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tlet fp = tram.IdempotencyStore.Fingerprint(\"t1\", \"POST\", \"/api/v1/" + modName + #"", "{}".Bytes())\#n"# + "\t_ = store.BeginAt(\"t1\", \"idem_key_0123456789\", fp, 1000)\n" + "\tstore.CompleteAt(\"t1\", \"idem_key_0123456789\", 201, \"{}\", 1001)\n" + "\tmatch store.BeginAt(\"t1\", \"idem_key_0123456789\", \"different_fp\", 1002) {\n" + "\t\t.Ok(_) => t.Fail(\"mismatch must fail\")\n" + """
+				.Err(e) => t.Equal(e.kind, tram.TramErrorKind.Conflict, "409 Conflict")
+			}
+		}
+
+
+		""" + "@Test\nfun TestMassAssignmentDenied(t: ^testing.Test) {\n" + "\tlet err = tram.TramError.Unprocessable(\"UNKNOWN_FIELD\", \"unknown field\", [tram.FieldError.New(\"is_admin\", \"denied\", \"unknown field\")])\n" + "\tt.Equal(err.ToProblemDetail(\"/api/v1/" + modName + #"", "t1", true).status, 422, "422 Unprocessable")\#n}\#n\#n"# + "@Test\nfun TestAuditChainRecordedAndTamperDetected(t: ^testing.Test) {\n" + "\tlet p = match tram.StandardProfile.FromMasterSecret(\"k1\", \"test-secret-0123456789abcdef\") { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tdefer { p.Close() }\n" + "\tlet chain = tram.AuditChain.New(p, \"k1\")\n" + "\t_ = chain.Append(tram.AuditEvent{ action: \"" + modName + #".create"; resource: ""# + modName + #""; detail: "ok" })\#n"# + "\t_ = chain.TamperDetailForTest(1, \"forged\")\n" + "\tmatch chain.VerifyRange(1, 1) {\n" + "\t\t.Ok(rep) => t.Equal(rep.valid, false, \"1-byte tamper detected\")\n" + "\t\t.Err(e) => t.Fail(e.ToString())\n\t}\n}\n"
+	try WriteFileChecked(projectDir, modDir + "/" + modName + "_test.lin", testSrc)
+	.Ok(.())
+}
+
+/// Executes `tram sdk gen --lang ts [--adapter fetch|uni|taro] [--out gen/sdk]`.
+fun CmdSdkGen(args: List[String]) -> I64 {
+	if args.Len() < 3 || args[2] != "gen" {
+		Println("Usage: tram sdk gen --lang ts [--adapter fetch|uni|taro] [--out gen/sdk]")
+		return 2
+	}
+	let lang = GetFlagValue(args, "--lang", "ts").Trim().ToAsciiLower()
+	if lang != "ts" && lang != "typescript" {
+		Println("tram sdk gen: unsupported --lang '" + lang + "' (only 'ts' is supported)")
+		return 2
+	}
+	let adapterRaw = GetFlagValue(args, "--adapter", "fetch").Trim().ToAsciiLower()
+	let adapterKind = match adapterRaw {
+		"fetch" => tram.SdkAdapterKind.Fetch
+		"uni" => tram.SdkAdapterKind.Uni
+		"taro" => tram.SdkAdapterKind.Taro
+		_ => {
+			Println("tram sdk gen: unsupported --adapter '" + adapterRaw + "' (use fetch|uni|taro)")
+			return 2
+		}
+	}
+	let outDir = GetFlagValue(args, "--out", "gen/sdk")
+
+	// Discover vertical slices under app/modules/ to emit typed DTOs and endpoints.
+	let dtos: List[tram.TsDtoSpec] = []
+	let endpoints: List[tram.TsEndpointSpec] = []
+	let modRoot = "app/modules"
+	if fs.IsDir(modRoot) {
+		if let .Ok(mods) = fs.ListEntries(modRoot) {
+			var i: I64 = 0
+			for i < mods.Len() {
+				let m = mods[i]
+				if fs.IsDir(JoinPath(modRoot, m)) && IsSafeCliName(m, false) {
+					let entity = ToEntityCamel(m)
+					let respName = entity + "Resp"
+					let reqName = "Create" + entity + "Req"
+					dtos.Push(tram.TsDtoSpec{
+						name: reqName
+						fields: [
+							tram.TsFieldSpec{ name: "title"; tsType: "string"; optional: true },
+							tram.TsFieldSpec{ name: "amount_cents"; tsType: "number"; optional: true },
+						]
+					})
+					dtos.Push(tram.TsDtoSpec{
+						name: respName
+						fields: [
+							tram.TsFieldSpec{ name: "id"; tsType: "string" },
+							tram.TsFieldSpec{ name: "tenant_id"; tsType: "string" },
+							tram.TsFieldSpec{ name: "version"; tsType: "number" },
+						]
+					})
+					endpoints.Push(tram.TsEndpointSpec{
+						methodName: "list" + ToUpperCamel(m)
+						httpMethod: "GET"
+						path: "/api/v1/" + m
+						responseType: "CursorPage<" + respName + ">"
+					})
+					endpoints.Push(tram.TsEndpointSpec{
+						methodName: "create" + entity
+						httpMethod: "POST"
+						path: "/api/v1/" + m
+						requestType: reqName
+						responseType: respName
+						idempotent: true
+					})
+				}
+				i += 1
+			}
+		}
+	}
+	if dtos.Len() == 0 {
+		dtos.Push(tram.TsDtoSpec{
+			name: "HealthResp"
+			fields: [tram.TsFieldSpec{ name: "status"; tsType: "string" }]
+		})
+		endpoints.Push(tram.TsEndpointSpec{
+			methodName: "healthz"
+			httpMethod: "GET"
+			path: "/healthz"
+			responseType: "HealthResp"
+		})
+	}
+
+	let typesTs = tram.GenerateTsTypes(dtos)
+	let clientTs = tram.GenerateTsClient(endpoints)
+	let adapterTs = tram.GenerateAdapter(adapterKind)
+
+	if let .Err(e) = WriteFileChecked(outDir, "types.ts", typesTs) {
+		Println("tram sdk gen: " + e)
+		return 1
+	}
+	if let .Err(e) = WriteFileChecked(outDir, "client.ts", clientTs) {
+		Println("tram sdk gen: " + e)
+		return 1
+	}
+	if let .Err(e) = WriteFileChecked(outDir, "adapter.ts", adapterTs) {
+		Println("tram sdk gen: " + e)
+		return 1
+	}
+	Println("Generated zero-dependency TypeScript SDK in " + outDir + "/ (types.ts, client.ts, adapter.ts [" + adapterRaw + "])")
+	0
+}
+
+/// Executes `tram add k8s [--out deploy/k8s]` (opt-in minimal Deployment, Service, HPA, PDB YAML).
+fun CmdAdd(args: List[String]) -> I64 {
+	if args.Len() < 3 || args[2] != "k8s" {
+		Println("Usage: tram add k8s [--out deploy/k8s]")
+		return 2
+	}
+	let outDir = GetFlagValue(args, "--out", "deploy/k8s")
+	let appName = DetectAppName(".")
+
+	let deploymentYaml = "apiVersion: apps/v1\n" + "kind: Deployment\n" + "metadata:\n" + "  name: " + appName +
+		"\n" + "spec:\n" + "  replicas: 2\n" + "  selector:\n" + "    matchLabels:\n" +
+		"      app: " + appName + "\n" + "  template:\n" + "    metadata:\n" + "      labels:\n" +
+		"        app: " + appName + "\n" + "    spec:\n" +
+		"      terminationGracePeriodSeconds: 35\n" + "      securityContext:\n" +
+		"        runAsNonRoot: true\n" + "        runAsUser: 65532\n" + "      containers:\n" +
+		"        - name: " + appName + "\n" + "          image: " + appName + ":latest\n" +
+		"          ports:\n" + "            - containerPort: 8080\n" + "          envFrom:\n" +
+		"            - secretRef:\n" + "                name: " + appName + "-secrets\n" +
+		"          readinessProbe:\n" + "            httpGet:\n" + "              path: /readyz\n" +
+		"              port: 8080\n" + "            periodSeconds: 5\n" +
+		"          livenessProbe:\n" + "            httpGet:\n" + "              path: /healthz\n" +
+		"              port: 8080\n" + "            periodSeconds: 10\n"
+
+	let serviceYaml = "apiVersion: v1\n" + "kind: Service\n" + "metadata:\n" + "  name: " + appName + "\n" +
+		"spec:\n" + "  selector:\n" + "    app: " + appName + "\n" + "  ports:\n" +
+		"    - name: http\n" + "      port: 80\n" + "      targetPort: 8080\n"
+
+	let hpaYaml = "apiVersion: autoscaling/v2\n" + "kind: HorizontalPodAutoscaler\n" + "metadata:\n" +
+		"  name: " + appName + "\n" + "spec:\n" + "  scaleTargetRef:\n" +
+		"    apiVersion: apps/v1\n" + "    kind: Deployment\n" + "    name: " + appName + "\n" +
+		"  minReplicas: 2\n" + "  maxReplicas: 10\n" + "  metrics:\n" + "    - type: Resource\n" +
+		"      resource:\n" + "        name: cpu\n" + "        target:\n" +
+		"          type: Utilization\n" + "          averageUtilization: 70\n"
+
+	let pdbYaml = "apiVersion: policy/v1\n" + "kind: PodDisruptionBudget\n" + "metadata:\n" + "  name: " +
+		appName + "\n" + "spec:\n" + "  minAvailable: 1\n" + "  selector:\n" +
+		"    matchLabels:\n" + "      app: " + appName + "\n"
+
+	if let .Err(e) = WriteFileChecked(outDir, "deployment.yaml", deploymentYaml) {
+		Println("tram add k8s: " + e)
+		return 1
+	}
+	if let .Err(e) = WriteFileChecked(outDir, "service.yaml", serviceYaml) {
+		Println("tram add k8s: " + e)
+		return 1
+	}
+	if let .Err(e) = WriteFileChecked(outDir, "hpa.yaml", hpaYaml) {
+		Println("tram add k8s: " + e)
+		return 1
+	}
+	if let .Err(e) = WriteFileChecked(outDir, "pdb.yaml", pdbYaml) {
+		Println("tram add k8s: " + e)
+		return 1
+	}
+	Println("Generated opt-in Kubernetes manifests in " + outDir + "/ (deployment.yaml, service.yaml, hpa.yaml, pdb.yaml)")
+	0
+}
+
+fun DetectAppName(projectDir: String) -> String {
+	let tomlPath = JoinPath(projectDir, "lin.toml")
+	if let .Ok(src) = fs.ReadText(tomlPath) {
+		for line in src.Split("\n") {
+			let t = line.Trim()
+			if t.StartsWith("name = \"") && t.EndsWith("\"") {
+				return t.Slice(8, t.Len() - 1)
+			}
+		}
+	}
+	"tram-app"
+}

@@ -1,4 +1,4 @@
-//! `tram` CLI entry point.
+//! `tram` production CLI entry point (`version`, `new`, `g module`, `db`, `sdk gen`, `add k8s`, `introspect`, `check --strict`, `compliance check`).
 
 import std.os
 import tram
@@ -10,30 +10,56 @@ fun PrintUsage() {
 	Println("  tram <command> [options]")
 	Println("")
 	Println("Commands:")
-	Println("  version                Print tram framework version")
-	Println("  help                   Show this usage guide")
-	Println("  new <app>              Scaffold a vertical-slice tram application (--ui html|api|spa)")
-	Println("  g module <name>        Generate a vertical slice with schema, policy, service, handlers, and 8 security tests")
-	Println("  db <up|down|status>    Run @Embed rolling migrations and check-rolling safety linter")
-	Println("  introspect --json      Emit deterministic architecture graph for AI agents")
-	Println("  check --strict         Run TRAM001-TRAM006 static architectural and security guardrails")
-	Println("  compliance check       Run MLPS3 / GM-TLCP / PQC automated compliance verification")
-	Println("  sdk gen --lang ts      Generate zero-dependency TypeScript client SDK (--adapter fetch|uni|taro)")
-	Println("  add k8s                Generate opt-in minimal Kubernetes Deployment/Service/HPA/PDB manifests")
+	Println("  version                                          Print tram framework version")
+	Println("  help                                             Show this usage guide")
+	Println("  new <app> [--preset starter|pro|gov-pqc]         Scaffold a vertical-slice tram application")
+	Println("            [--ui html|api|spa] [--db lindb|postgres|mysql|sqlite]")
+	Println("  g module <name> [--fields col:type,...]          Generate 8-file vertical slice + rolling migration + 8 security tests")
+	Println("  db <check-rolling|status|migrate> [dir]          Run @Embed rolling migration checks & migrations")
+	Println("  sdk gen --lang ts [--adapter fetch|uni|taro]     Generate zero-dependency TypeScript client SDK")
+	Println("  add k8s [--out deploy/k8s]                       Generate opt-in minimal Kubernetes manifests")
+	Println("  introspect --json [dir]                          Emit deterministic Spec 86 §3.2 JSON architecture graph")
+	Println("  check --strict [--target server|wasm] [dir]      Run TRAM001-TRAM007 static guardrails & sandbox checks")
+	Println("  compliance check --profile mlps3                 Run MLPS3 8-domain compliance check (--format json|sarif)")
 }
 
 fun Main() {
 	let args = os.Args()
-	if args.Len() >= 2 {
-		let cmd = args[1]
-		if cmd == "version" || cmd == "--version" || cmd == "-V" {
-			Println("tram " + tram.VERSION)
-			return
-		}
-		if cmd == "help" || cmd == "--help" || cmd == "-h" {
-			PrintUsage()
-			return
-		}
+	if args.Len() < 2 {
+		PrintUsage()
+		return
 	}
-	PrintUsage()
+	let cmd = args[1]
+	if cmd == "version" || cmd == "--version" || cmd == "-V" {
+		Println("tram " + tram.VERSION)
+		return
+	}
+	if cmd == "help" || cmd == "--help" || cmd == "-h" {
+		PrintUsage()
+		return
+	}
+	let code = if cmd == "new" {
+		CmdNew(args)
+	} else if cmd == "g" || cmd == "generate" {
+		CmdGenerateModule(args)
+	} else if cmd == "db" {
+		CmdDb(args)
+	} else if cmd == "sdk" {
+		CmdSdkGen(args)
+	} else if cmd == "add" {
+		CmdAdd(args)
+	} else if cmd == "introspect" {
+		CmdIntrospect(args)
+	} else if cmd == "check" {
+		CmdCheck(args)
+	} else if cmd == "compliance" {
+		CmdCompliance(args)
+	} else {
+		Println("tram: unknown command '" + cmd + "'")
+		PrintUsage()
+		2
+	}
+	if code != 0 {
+		os.Exit(code)
+	}
 }

@@ -419,6 +419,10 @@ pub fun RedactSqlLiterals(sql: String) -> String {
 			sb.Append("'?'")
 			i += 1
 			for i < n {
+				if bs[i] == b'\\' && i + 1 < n {
+					i += 2
+					continue
+				}
 				if bs[i] == b'\'' {
 					if i + 1 < n && bs[i + 1] == b'\'' {
 						i += 2

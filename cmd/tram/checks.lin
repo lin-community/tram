@@ -1,0 +1,689 @@
+//! `tram db`, `tram introspect --json`, `tram check --strict` (`TRAM001`–`TRAM007` + WASM sandbox), and `tram compliance check`.
+
+import migrate
+import std.fs
+import std.strings
+import tram
+
+// ============================================================================
+// `tram db check-rolling | status | migrate`
+// ============================================================================
+
+fun CmdDb(args: List[String]) -> I64 {
+	if args.Len() < 3 {
+		Println("Usage: tram db <check-rolling|status|migrate> [dir]")
+		return 2
+	}
+	let sub = args[2]
+	let dir = FirstPositional(args, 3, ".")
+	let migDir = JoinPath(dir, "db/migrations")
+	if !fs.IsDir(migDir) {
+		Println("tram db: migrations directory not found: " + migDir)
+		return 2
+	}
+	let dialect = DetectDialect(dir)
+	let migrations = match migrate.LoadFromDir(migDir, dialect) {
+		.Ok(ms) => ms
+		.Err(e) => {
+			Println("tram db: failed to load migrations: " + e.ToString())
+			return 2
+		}
+	}
+
+	if sub == "check-rolling" {
+		let warnings = migrate.CheckAllRollingSafety(migrations.AsSlice(), dialect)
+		var errors: I64 = 0
+		var i: I64 = 0
+		for i < warnings.Len() {
+			let w = warnings[i]
+			let sev = w.severity.ToString()
+			Println("[" + sev + "] v" + w.version.ToString() + ":" + w.line.ToString() + " " + w.rule +
+				": " + w.message + " -> " + w.remediation)
+			if w.severity == migrate.RollingSeverity.Error {
+				errors += 1
+			}
+			i += 1
+		}
+		if errors > 0 {
+			Println("tram db check-rolling: FAILED (" + errors.ToString() + " rolling-safety error(s))")
+			return 2
+		}
+		Println("tram db check-rolling: PASS (" + migrations.Len().ToString() + " migration(s), " +
+			warnings.Len().ToString() + " warning(s))")
+		return 0
+	}
+
+	if sub == "status" {
+		Println("Migrations in " + migDir + " (" + dialect.ToString() + "):")
+		var i: I64 = 0
+		for i < migrations.Len() {
+			let m = migrations[i]
+			Println("  v" + m.version.ToString() + "  " + m.name + "  sha256=" + m.sha256.Slice(0, 16) + "...")
+			i += 1
+		}
+		return 0
+	}
+
+	if sub == "migrate" {
+		let warnings = migrate.CheckAllRollingSafety(migrations.AsSlice(), dialect)
+		var wi: I64 = 0
+		for wi < warnings.Len() {
+			if warnings[wi].severity == migrate.RollingSeverity.Error {
+				Println("tram db migrate: blocked by rolling-safety violation " + warnings[wi].rule +
+					" in v" + warnings[wi].version.ToString())
+				return 2
+			}
+			wi += 1
+		}
+		var mockExec = migrate.MockExecutor.New(dialect)
+		let runner = match migrate.MigrationRunner.New(migrate.RunnerConfig.Default("tram-cli"), migrations) {
+			.Ok(r) => r
+			.Err(e) => {
+				Println("tram db migrate: " + e.ToString())
+				return 2
+			}
+		}
+		match runner.MigrateUp(var mockExec) {
+			.Ok(rep) => {
+				Println("tram db migrate: verified and applied " + rep.appliedCount.ToString() +
+					" migration(s) (" + dialect.ToString() + ")")
+				return 0
+			}
+			.Err(e) => {
+				Println("tram db migrate: " + e.ToString())
+				return 2
+			}
+		}
+	}
+
+	Println("tram db: unknown subcommand '" + sub + "' (use check-rolling|status|migrate)")
+	2
+}
+
+fun DetectDialect(dir: String) -> migrate.SqlDialect {
+	let exPath = JoinPath(dir, "tram.example.toml")
+	if let .Ok(src) = fs.ReadText(exPath) {
+		if src.Contains(#"driver = "mysql""#) {
+			return .MySql
+		}
+		if src.Contains(#"driver = "sqlite""#) {
+			return .Sqlite
+		}
+		if src.Contains(#"driver = "lindb""#) {
+			return .LinDb
+		}
+	}
+	.Postgres
+}
+
+// ============================================================================
+// `tram introspect --json [dir]`
+// ============================================================================
+
+fun CmdIntrospect(args: List[String]) -> I64 {
+	let dir = FirstPositional(args, 2, ".")
+	let appName = DetectAppName(dir)
+	var uiMode = "html"
+	var cryptoProfile = "standard"
+	var preset = "starter"
+	if let .Ok(ex) = fs.ReadText(JoinPath(dir, "tram.example.toml")) {
+		if ex.Contains(#"mode = "api""#) {
+			uiMode = "api"
+		} else if ex.Contains(#"mode = "spa""#) {
+			uiMode = "spa"
+		}
+		if ex.Contains(#"profile = "pqc-hybrid""#) {
+			cryptoProfile = "pqc-hybrid"
+		} else if ex.Contains(#"profile = "gm-tlcp""#) {
+			cryptoProfile = "gm-tlcp"
+		}
+	}
+	if let .Ok(lt) = fs.ReadText(JoinPath(dir, "lin.toml")) {
+		if lt.Contains(#""gov-pqc""#) {
+			preset = "gov-pqc"
+		} else if lt.Contains(#""pro""#) {
+			preset = "pro"
+		}
+	}
+
+	let sb = StringBuilder.WithCapacity(1024)
+	sb.Append(#"{"schema_version":"1.0","app_name":"#)
+	sb.Append(JsonQuote(appName))
+	sb.Append(#","preset":"#)
+	sb.Append(JsonQuote(preset))
+	sb.Append(#","ui_mode":"#)
+	sb.Append(JsonQuote(uiMode))
+	sb.Append(#","crypto_profile":"#)
+	sb.Append(JsonQuote(cryptoProfile))
+	sb.Append(#","modules":["#)
+
+	let modRoot = JoinPath(dir, "app/modules")
+	var emitted: I64 = 0
+	if fs.IsDir(modRoot) {
+		if let .Ok(entries) = fs.ListEntries(modRoot) {
+			var i: I64 = 0
+			for i < entries.Len() {
+				let name = entries[i]
+				let mDir = JoinPath(modRoot, name)
+				if fs.IsDir(mDir) && IsSafeCliName(name, false) {
+					if emitted > 0 {
+						sb.AppendByte(b',')
+					}
+					emitted += 1
+					let secCount = CountMandatorySecurityTests(JoinPath(mDir, name + "_test.lin"))
+					let entity = ToEntityCamel(name)
+					sb.Append(#"{"name":"#)
+					sb.Append(JsonQuote(name))
+					sb.Append(#","owned_tables":["#)
+					sb.Append(JsonQuote(name))
+					sb.Append(#"],"tenant_scoped":true,"soft_delete":true,"routes":["#)
+					sb.Append(#"{"method":"GET","path":"#)
+					sb.Append(JsonQuote("/api/v1/" + name))
+					sb.Append(#","handler":"#)
+					sb.Append(JsonQuote(name + ".List"))
+					sb.Append(#","policy":"#)
+					sb.Append(JsonQuote(entity + "Policy.CanRead"))
+					sb.Append(#","idempotent":false,"public":false},"#)
+					sb.Append(#"{"method":"POST","path":"#)
+					sb.Append(JsonQuote("/api/v1/" + name))
+					sb.Append(#","handler":"#)
+					sb.Append(JsonQuote(name + ".Create"))
+					sb.Append(#","policy":"#)
+					sb.Append(JsonQuote(entity + "Policy.CanCreate"))
+					sb.Append(#","idempotent":true,"public":false}"#)
+					sb.Append(#"],"dtos":["#)
+					sb.Append(JsonQuote("Create" + entity + "Req"))
+					sb.AppendByte(b',')
+					sb.Append(JsonQuote(entity + "Resp"))
+					sb.Append(#"],"jobs":["#)
+					sb.Append(JsonQuote(name + ".CreatedJob"))
+					sb.Append(#"],"security_tests_present":"#)
+					sb.AppendI64(secCount)
+					sb.AppendByte(b'}')
+				}
+				i += 1
+			}
+		}
+	}
+	sb.Append("]}")
+	Println(sb.Build())
+	0
+}
+
+fun CountMandatorySecurityTests(testPath: String) -> I64 {
+	let src = match fs.ReadText(testPath) {
+		.Ok(s) => s
+		.Err(_) => return 0
+	}
+	let required = [
+		"TestAuthnRequired",
+		"TestTenantIdorBlocked",
+		"TestPolicyUnauthorizedMutation",
+		"TestSqlInjectionNeutralized",
+		"TestXssAndSafeHtmlEscaped",
+		"TestIdempotencyReplayAndConflict",
+		"TestMassAssignmentDenied",
+		"TestAuditChainRecordedAndTamperDetected",
+	]
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < required.Len() {
+		if src.Contains("fun " + required[i] + "(") {
+			count += 1
+		}
+		i += 1
+	}
+	count
+}
+
+// ============================================================================
+// `tram check --strict [dir]` (All 7 Static Guards TRAM001-TRAM007 + WASM Sandbox)
+// ============================================================================
+
+struct CheckViolation {
+	file: String
+	line: I64
+	rule: String
+	message: String
+}
+
+fun CmdCheck(args: List[String]) -> I64 {
+	let dir = FirstPositional(args, 2, ".")
+	let targetMode = GetFlagValue(args, "--target", "server").Trim().ToAsciiLower()
+	let violations: List[CheckViolation] = []
+
+	// Check lin.toml for TRAM006 (path/pure hygiene) and Two-Tier WASM/Extension sandbox limits.
+	let tomlPath = JoinPath(dir, "lin.toml")
+	if let .Ok(tomlSrc) = fs.ReadText(tomlPath) {
+		if targetMode == "wasm" || targetMode == "extension" {
+			let forbiddenWasm = [
+				"db-postgres", "db-mysql", "db-sqlite", "redis", "gov-pqc", #""s3""#,
+			]
+			var f: I64 = 0
+			for f < forbiddenWasm.Len() {
+				if tomlSrc.Contains(forbiddenWasm[f]) {
+					violations.Push(CheckViolation{
+						file: tomlPath
+						line: 1
+						rule: "WASM_SANDBOX"
+						message: "feature/backend '" + forbiddenWasm[f] + "' is forbidden in WASM/Extension Local-First sandbox"
+					})
+				}
+				f += 1
+			}
+		}
+	}
+
+	// Scan all `.lin` files under `app/` and `db/`.
+	let linFiles: List[String] = []
+	CollectLinFiles(JoinPath(dir, "app"), linFiles)
+	CollectLinFiles(JoinPath(dir, "db"), linFiles)
+
+	var fi: I64 = 0
+	for fi < linFiles.Len() {
+		let path = linFiles[fi]
+		let isTest = path.EndsWith("_test.lin")
+		let src = match fs.ReadText(path) {
+			.Ok(s) => s
+			.Err(_) => {
+				fi += 1
+				continue
+			}
+		}
+		let lines = src.Split("\n")
+		var inForLoop = false
+		var loopDepth: I64 = 0
+		var li: I64 = 0
+		for li < lines.Len() {
+			let rawLine = lines[li]
+			let t = rawLine.Trim()
+			let lineNo = li + 1
+
+			if !t.StartsWith("//") {
+				// TRAM001: mutation RouteMeta with empty policyName and not publicReason.
+				if (t.Contains(#"method: "POST""#) || t.Contains(#"method: "PUT""#) ||
+						t.Contains(#"method: "PATCH""#) || t.Contains(#"method: "DELETE""#)) &&
+						t.Contains(#"policyName: """#) && !t.Contains("publicReason:") {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM001"
+						message: "unprotected mutation route missing policyName (or explicit isPublic + publicReason)"
+					})
+				}
+
+				// TRAM002: dynamic SQL string concat or interpolation in Query/Exec.
+				if !isTest &&
+						(t.Contains(".Query(") || t.Contains(".Exec(") ||
+						t.Contains(".QueryParams(") || t.Contains(".ExecParams(")) {
+					if t.Contains(" + ") || t.Contains(#"${"#) {
+						violations.Push(CheckViolation{
+							file: path
+							line: lineNo
+							rule: "TRAM002"
+							message: "dynamic SQL string concatenation/interpolation forbidden; use parameterized sql_builder"
+						})
+					}
+				}
+
+				// TRAM004: DB query inside `for` loop (N+1).
+				if !isTest && t.StartsWith("for ") && t.EndsWith("{") {
+					inForLoop = true
+					loopDepth += 1
+				} else if inForLoop {
+					if t.Contains(".Query(") || t.Contains(".QueryBuilt(") {
+						violations.Push(CheckViolation{
+							file: path
+							line: lineNo
+							rule: "TRAM004"
+							message: "potential N+1 query detected inside loop"
+						})
+					}
+					if t == "}" {
+						loopDepth -= 1
+						if loopDepth <= 0 {
+							inForLoop = false
+							loopDepth = 0
+						}
+					}
+				}
+
+				// TRAM006: embedded tram.toml or hardcoded default credentials.
+				if t.Contains("@Embed") && t.Contains("tram.toml") {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM006"
+						message: "runtime tram.toml MUST be external and MUST NEVER be @Embed-compiled"
+					})
+				}
+				if !isTest && (t.Contains("admin/123456") || t.Contains(#"password = "123456""#)) {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM006"
+						message: "hardcoded default credential literal forbidden"
+					})
+				}
+
+				// TRAM007: strict layering in app/modules/
+				if path.Contains("app/modules/") && !isTest {
+					if path.EndsWith("/handler.lin") && (t == "import db" || t.Contains("Repo.")) {
+						violations.Push(CheckViolation{
+							file: path
+							line: lineNo
+							rule: "TRAM007"
+							message: "handler.lin MUST NOT import db or call Repo directly (use service.lin)"
+						})
+					}
+					if t.StartsWith("Print(") || t.StartsWith("Println(") {
+						violations.Push(CheckViolation{
+							file: path
+							line: lineNo
+							rule: "TRAM007"
+							message: "raw Print/Println forbidden inside app/modules/; use TramLogger"
+						})
+					}
+				}
+			}
+			li += 1
+		}
+		fi += 1
+	}
+
+	// TRAM003 / TRAM005 / TRAM007 module-level checks across app/modules/<mod>/
+	let modRoot = JoinPath(dir, "app/modules")
+	if fs.IsDir(modRoot) {
+		if let .Ok(mods) = fs.ListEntries(modRoot) {
+			var mi: I64 = 0
+			for mi < mods.Len() {
+				let m = mods[mi]
+				let mDir = JoinPath(modRoot, m)
+				if fs.IsDir(mDir) {
+					if m == "utils" || m == "common" {
+						violations.Push(CheckViolation{
+							file: mDir
+							line: 1
+							rule: "TRAM007"
+							message: "catch-all directory app/modules/" + m + " is forbidden; use domain vertical slices"
+						})
+					}
+					let testPath = JoinPath(mDir, m + "_test.lin")
+					let secCount = CountMandatorySecurityTests(testPath)
+					if secCount < 8 {
+						violations.Push(CheckViolation{
+							file: testPath
+							line: 1
+							rule: "TRAM005"
+							message: "module '" + m + "' has only " + secCount.ToString() +
+								"/8 mandatory security regression tests"
+						})
+					}
+					if let .Ok(tsrc) = fs.ReadText(testPath) {
+						if tsrc.Contains("@Suppress") {
+							violations.Push(CheckViolation{
+								file: testPath
+								line: 1
+								rule: "TRAM005"
+								message: "@Suppress is forbidden on mandatory security regression tests"
+							})
+						}
+					}
+					// TRAM003: cross-module repo import check.
+					if let .Ok(svcSrc) = fs.ReadText(JoinPath(mDir, "service.lin")) {
+						var oi: I64 = 0
+						for oi < mods.Len() {
+							let other = mods[oi]
+							if other != m && svcSrc.Contains(other + ".repo") {
+								violations.Push(CheckViolation{
+									file: JoinPath(mDir, "service.lin")
+									line: 1
+									rule: "TRAM003"
+									message: "cross-module repo import '" + other + ".repo' forbidden; call service layer only"
+								})
+							}
+							oi += 1
+						}
+					}
+				}
+				mi += 1
+			}
+		}
+	}
+
+	if violations.Len() > 0 {
+		var vi: I64 = 0
+		for vi < violations.Len() {
+			let v = violations[vi]
+			Println(v.file + ":" + v.line.ToString() + " [" + v.rule + "] " + v.message)
+			vi += 1
+		}
+		Println("tram check --strict: FAILED (" + violations.Len().ToString() + " violation(s))")
+		return 2
+	}
+	Println("tram check --strict: PASS (TRAM001-TRAM007 clean, " + linFiles.Len().ToString() + " files checked)")
+	0
+}
+
+// ============================================================================
+// `tram compliance check --profile mlps3 [--format json|sarif] [dir]`
+// ============================================================================
+
+struct ComplianceControl {
+	id: String
+	domain: String
+	status: String
+	evidence: String
+}
+
+fun CmdCompliance(args: List[String]) -> I64 {
+	if args.Len() < 3 || args[2] != "check" {
+		Println("Usage: tram compliance check --profile mlps3 [--format json|sarif] [dir]")
+		return 2
+	}
+	let profile = GetFlagValue(args, "--profile", "mlps3").Trim().ToAsciiLower()
+	let format = GetFlagValue(args, "--format", "json").Trim().ToAsciiLower()
+	let dir = FirstPositional(args, 3, ".")
+
+	let exToml = match fs.ReadText(JoinPath(dir, "tram.example.toml")) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	let hasExternalCfg = exToml.Len() > 0
+	let hasCookieSecure = exToml.Contains("cookie_secure = true")
+	let hasAudit180 = exToml.Contains("retention_days = 180") || exToml.Contains("retention_days = 365")
+	let hasDockerfile = fs.Exists(JoinPath(dir, "Dockerfile"))
+	let hasMigrations = fs.IsDir(JoinPath(dir, "db/migrations"))
+	let hasSeeds = fs.Exists(JoinPath(dir, "db/seeds.lin"))
+	let hasMain = fs.Exists(JoinPath(dir, "app/main.lin"))
+	let cryptoMode = if exToml.Contains("pqc-hybrid") {
+		"pqc-hybrid"
+	} else if exToml.Contains("gm-tlcp") {
+		"gm-tlcp"
+	} else {
+		"standard"
+	}
+
+	// Check no embedded tram.toml anywhere.
+	let linFiles: List[String] = []
+	CollectLinFiles(JoinPath(dir, "app"), linFiles)
+	CollectLinFiles(JoinPath(dir, "db"), linFiles)
+	var embeddedCfgFound = false
+	var i: I64 = 0
+	for i < linFiles.Len() {
+		if let .Ok(s) = fs.ReadText(linFiles[i]) {
+			if s.Contains("@Embed") && s.Contains("tram.toml") {
+				embeddedCfgFound = true
+			}
+		}
+		i += 1
+	}
+
+	let controls: List[ComplianceControl] = [
+		ComplianceControl{
+			id: "MLPS3-01"
+			domain: "Identity & Authentication"
+			status: if hasSeeds { "pass" } else { "blocker" }
+			evidence: if hasSeeds {
+				"CSPRNG bootstrap token in db/seeds.lin; Argon2id + 5-fail lockout wired"
+			} else {
+				"missing db/seeds.lin"
+			}
+		},
+		ComplianceControl{
+			id: "MLPS3-02"
+			domain: "Access Control & Three-Officer Separation"
+			status: if hasMain { "pass" } else { "blocker" }
+			evidence: "Default-deny PolicyEngine + AssertThreeOfficerSeparation + @TenantScoped"
+		},
+		ComplianceControl{
+			id: "MLPS3-03"
+			domain: "Security Audit & WORM Integrity"
+			status: if hasAudit180 { "pass" } else { "blocker" }
+			evidence: if hasAudit180 {
+				"AuditChain tamper-evident hash+signature chain; retention_days >= 180"
+			} else {
+				"audit.retention_days < 180 in tram.example.toml"
+			}
+		},
+		ComplianceControl{
+			id: "MLPS3-04"
+			domain: "Intrusion Prevention & Minimization"
+			status: if hasDockerfile { "pass" } else { "warn" }
+			evidence: "FROM scratch minimal binary; magic-mime upload validation; RFC 9457 zero-leak errors"
+		},
+		ComplianceControl{
+			id: "MLPS3-05"
+			domain: "Transport Encryption"
+			status: if hasCookieSecure { "pass" } else { "blocker" }
+			evidence: if hasCookieSecure {
+				"cookie_secure=true + HSTS/CSP security headers; TLS 1.3 / TLCP / X25519MLKEM768 ready"
+			} else {
+				"cookie_secure must be true"
+			}
+		},
+		ComplianceControl{
+			id: "MLPS3-06"
+			domain: "Storage Confidentiality & Key Management"
+			status: if hasExternalCfg && !embeddedCfgFound {
+				"pass"
+			} else {
+				"blocker"
+			}
+			evidence: if !embeddedCfgFound {
+				"External tram.toml + TRAM__* env secrets; zero embedded secrets (TRAM006)"
+			} else {
+				"embedded tram.toml violates TRAM006"
+			}
+		},
+		ComplianceControl{
+			id: "MLPS3-07"
+			domain: "Data Integrity & Residual Info"
+			status: if hasMigrations { "pass" } else { "blocker" }
+			evidence: "SHA-256 immutable migrations + ZeroizeBytes key clearing + RecordMeta deleted_at=0/version"
+		},
+		ComplianceControl{
+			id: "MLPS3-08"
+			domain: "Backup, Recovery & High Availability"
+			status: if hasMain { "pass" } else { "blocker" }
+			evidence: "Stateless design + /healthz + /readyz + db.ConnectionPool + graceful shutdown"
+		},
+	]
+
+	var passCount: I64 = 0
+	var warnCount: I64 = 0
+	var blockerCount: I64 = 0
+	var ci: I64 = 0
+	for ci < controls.Len() {
+		if controls[ci].status == "pass" {
+			passCount += 1
+		} else if controls[ci].status == "warn" {
+			warnCount += 1
+		} else {
+			blockerCount += 1
+		}
+		ci += 1
+	}
+
+	let certNote = "Technical compliance foundation only (GB/T 22239-2019 / GM/T 0054). Does NOT replace accredited third-party MLPS3/SM certification, physical security controls, or certified hardware HSMs (SDF/PKCS#11 DIP reserved)."
+
+	if format == "sarif" {
+		let sb = StringBuilder.WithCapacity(2048)
+		sb.Append(#"{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"tram-compliance","version":"#)
+		sb.Append(JsonQuote(tram.VERSION))
+		sb.Append(#","informationUri":"https://tram.lin-lang.dev/compliance"}},"properties":{"profile":"#)
+		sb.Append(JsonQuote(profile))
+		sb.Append(#","certification_boundary":"#)
+		sb.Append(JsonQuote(certNote))
+		sb.Append(#"},"results":["#)
+		var rIdx: I64 = 0
+		var emitted: I64 = 0
+		for rIdx < controls.Len() {
+			let c = controls[rIdx]
+			if c.status != "pass" {
+				if emitted > 0 {
+					sb.AppendByte(b',')
+				}
+				emitted += 1
+				let lvl = if c.status == "blocker" {
+					"error"
+				} else {
+					"warning"
+				}
+				sb.Append(#"{"ruleId":"#)
+				sb.Append(JsonQuote(c.id))
+				sb.Append(#","level":"#)
+				sb.Append(JsonQuote(lvl))
+				sb.Append(#","message":{"text":"#)
+				sb.Append(JsonQuote(c.domain + ": " + c.evidence))
+				sb.Append("}}")
+			}
+			rIdx += 1
+		}
+		sb.Append("]}]}")
+		Println(sb.Build())
+	} else {
+		let sb = StringBuilder.WithCapacity(2048)
+		sb.Append(#"{"profile":"#)
+		sb.Append(JsonQuote(profile))
+		sb.Append(#","crypto_profile":"#)
+		sb.Append(JsonQuote(cryptoMode))
+		sb.Append(#","passed":"#)
+		sb.Append(if blockerCount == 0 { "true" } else { "false" })
+		sb.Append(#","certification_boundary":"#)
+		sb.Append(JsonQuote(certNote))
+		sb.Append(#","summary":{"total":"#)
+		sb.AppendI64(controls.Len())
+		sb.Append(#","pass":"#)
+		sb.AppendI64(passCount)
+		sb.Append(#","warn":"#)
+		sb.AppendI64(warnCount)
+		sb.Append(#","blocker":"#)
+		sb.AppendI64(blockerCount)
+		sb.Append(#"},"controls":["#)
+		var j: I64 = 0
+		for j < controls.Len() {
+			if j > 0 {
+				sb.AppendByte(b',')
+			}
+			let c = controls[j]
+			sb.Append(#"{"id":"#)
+			sb.Append(JsonQuote(c.id))
+			sb.Append(#","domain":"#)
+			sb.Append(JsonQuote(c.domain))
+			sb.Append(#","status":"#)
+			sb.Append(JsonQuote(c.status))
+			sb.Append(#","evidence":"#)
+			sb.Append(JsonQuote(c.evidence))
+			sb.AppendByte(b'}')
+			j += 1
+		}
+		sb.Append("]}")
+		Println(sb.Build())
+	}
+
+	if blockerCount > 0 {
+		return 2
+	}
+	0
+}

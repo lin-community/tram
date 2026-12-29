@@ -17,6 +17,13 @@ pub fun RenderLoomAdminPage(pageTitle: String, body: loom_ui.VNode) -> SafeHtml 
 	RenderMobileShellHtml(pageTitle, bodySafe, true)
 }
 
+/// Metric descriptor rendered via `loom-ui` `MetricCard` in `/_admin`.
+pub struct AdminMetric {
+	pub title: String
+	pub value: String
+	pub delta: String
+}
+
 /// Builds a default `/_admin` dashboard card using `loom-ui` components.
 pub fun DefaultAdminMetricCard(title: String, value: String, delta: String) -> loom_ui.VNode {
 	loom_ui.MetricCard(loom_ui.MetricCardProps{
@@ -28,4 +35,25 @@ pub fun DefaultAdminMetricCard(title: String, value: String, delta: String) -> l
 		statusLabel: "healthy"
 		statusTone: .Success
 	})
+}
+
+/// Renders a single `loom-ui` metric card directly into a trusted `SafeHtml` slot fragment.
+pub fun RenderAdminMetricCardSafe(title: String, value: String, delta: String) -> SafeHtml {
+	SafeHtml.FromVNode(DefaultAdminMetricCard(title, value, delta))
+}
+
+/// Renders a complete `/_admin` dashboard page using `loom-ui` VNodes without requiring callers to match `dep_loom_ui` package aliases.
+pub fun RenderLoomAdminDashboard(pageTitle: String, metrics: List[AdminMetric], note: String) -> SafeHtml {
+	let children: List[loom_ui.VNode] = []
+	var i: I64 = 0
+	for i < metrics.Len() {
+		let m = metrics[i]
+		children.Push(DefaultAdminMetricCard(m.title, m.value, m.delta))
+		i += 1
+	}
+	if note.Len() > 0 {
+		children.Push(loom_ui.P("admin-note", note))
+	}
+	let body = loom_ui.Div("admin-grid", children)
+	RenderLoomAdminPage(pageTitle, body)
 }

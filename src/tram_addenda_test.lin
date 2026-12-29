@@ -2,11 +2,13 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import db
 import grove.log
 import magic_mime
 import migrate
 import std.json
 import std.testing
+import std.time
 import uuid
 
 @Test
@@ -469,5 +471,131 @@ fun TestBounceRegressions_LockoutFloodAndSlotHijackBlocked(t: ^testing.Test) {
 	match lockout.CheckAllowedAt("other_user", "203.0.113.99", 5000) {
 		.Ok(_) => t.Fail("actively locked IP must NEVER be cleared by maxKeys flood")
 		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "locked IP survived flood intact")
+	}
+}
+
+@Test
+fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test) {
+	// 1. Outbox RunInTx rollback MUST NOT leak phantom jobs!
+	let mock = db.MockDriver.New(.Postgres)
+	let database = mock.Database()
+	let outbox = TransactionalOutbox.New(100, 1000)
+	let rollbackRes = outbox.RunInTx(database) { tx, stage =>
+		_ = try stage.StageInTx(tx, JobEnvelope{ topic: "orders.cancel"; tenantId: "t1"; payloadJson: "{}" })
+		.Err(TramError.Conflict("BIZ_ABORT", "simulated rollback"))
+	}
+	match rollbackRes {
+		.Ok(_) => t.Fail("expected rolled-back RunInTx to return error")
+		.Err(e) => t.Equal(e.code, "BIZ_ABORT", "rollback error propagated")
+	}
+	t.Equal(outbox.PendingCount(), 0, "rolled-back tx MUST leak zero phantom outbox jobs")
+
+	// Committed RunInTx publishes cleanly.
+	match outbox.RunInTx(database, (tx, stage) => {
+		_ = try stage.StageInTx(tx, JobEnvelope{ topic: "orders.paid"; tenantId: "t1"; payloadJson: "{}" })
+		.Ok(.())
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("committed RunInTx failed: " + e.ToString())
+	}
+	t.Equal(outbox.PendingCount(), 1, "committed tx publishes 1 outbox job")
+
+	// 2. CapLogRecord UTF-8 CJK boundary safety (never slices mid-3-byte CJK character).
+	let cjkPayload = #"{"msg":"中文日志截断测试中文日志截断测试中文日志截断测试中文日志截断测试中文日志截断测试中文日志截断测试"}"#
+	let capped = CapLogRecord(cjkPayload, 70)
+	t.Equal(capped.Bytes().Len() <= 70, true, "capped CJK log respects maxBytes")
+	// Verify valid UTF-8 byte sequence (no orphaned lead byte at truncation point).
+	let bs = capped.Bytes()
+	var idx: I64 = 0
+	for idx < bs.Len() {
+		let b = bs[idx] as I64
+		if b < 0x80 {
+			idx += 1
+		} else if (b & 0xE0) == 0xC0 {
+			t.Equal(idx + 1 < bs.Len() && ((bs[idx + 1] as I64) & 0xC0) == 0x80, true, "valid 2-byte UTF-8")
+			idx += 2
+		} else if (b & 0xF0) == 0xE0 {
+			t.Equal(
+				idx + 2 < bs.Len() && ((bs[idx + 1] as I64) & 0xC0) == 0x80 && ((bs[idx + 2] as I64) & 0xC0) == 0x80,
+				true,
+				"valid 3-byte CJK UTF-8",
+			)
+			idx += 3
+		} else {
+			t.Fail("corrupted UTF-8 sequence after CapLogRecord")
+			break
+		}
+	}
+
+	// 3. Batched Merkle-root AuditChain (batchSize=4): auto-seals every 4 entries + Flush seals tail + catches 1-byte tamper!
+	let profile = MakeTestProfile(t)
+	defer {
+		profile.Close()
+	}
+	let batched = AuditChain.NewBatched(profile, "k1", 4)
+	let ctx = MakeTestCtx("t1", ["member"], "web", "1.0.0")
+	var n: I64 = 0
+	for n < 6 {
+		_ = batched.Append(AuditEvent.FromContext(ctx, "item.write", "items", "id_" + n.ToString(), "allow", "ok_" + n.ToString()))
+		n += 1
+	}
+	t.Equal(batched.BatchSealCount(), 1, "first 4 entries auto-sealed 1 Merkle batch")
+	match batched.Flush() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(batched.BatchSealCount(), 2, "Flush sealed remaining 2 entries into batch #2")
+	match batched.VerifyRange(1, 6) {
+		.Ok(rep) => t.Equal(rep.valid, true, "batched Merkle audit chain verified clean")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Equal(batched.TamperDetailForTest(5, "ok_X"), true, "tamper 1 byte in batch #2")
+	match batched.VerifyRange(1, 6) {
+		.Ok(rep) => {
+			t.Equal(rep.valid, false, "1-byte tamper detected in batched Merkle audit chain")
+			t.Equal(rep.firstTamperedSeq, 5, "exact tampered seq=5 pinpointed")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 4. Short-TTL verified-token cache invalidated strictly on expiry and RevokeFamily!
+	let clockMs = box 1700000000000
+	let codec = match StatelessTokenCodec.NewWithClock(profile, "k1", "tram-cache", 900, 604800, .Some(=> *clockMs)) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tok = match codec.IssueAccess(
+		Principal{
+			subjectId: "u1"
+			tenantId: "t1"
+			roles: ["member"]
+			authMethods: ["pwd"]
+			sessionId: "fam_1"
+		},
+		time.Duration.FromSeconds(10),
+	) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// First verify populates cache; second verify hits cache.
+	match codec.VerifyAccess(tok) {
+		.Ok(p) => t.Equal(p.subjectId, "u1", "cold verify ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match codec.VerifyAccess(tok) {
+		.Ok(p) => t.Equal(p.subjectId, "u1", "cached verify ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// RevokeFamily immediately invalidates cached token!
+	_ = codec.RevokeFamily("fam_1")
+	match codec.VerifyAccess(tok) {
+		.Ok(_) => t.Fail("revoked family token must fail even if previously cached")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "RevokeFamily invalidates cache")
 	}
 }

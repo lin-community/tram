@@ -1,0 +1,364 @@
+//! Shared CLI parsing, filesystem, identifier, and JSON formatting helpers for `cmd/tram`.
+
+import std.fs
+import std.strings
+
+/// Returns the string value following `--flag` (or `--flag=value`), or `fallback` if absent.
+fun GetFlagValue(args: List[String], flag: String, fallback: String) -> String {
+	let prefix = flag + "="
+	var i: I64 = 0
+	for i < args.Len() {
+		let a = args[i]
+		if a == flag && i + 1 < args.Len() {
+			return args[i + 1]
+		}
+		if a.StartsWith(prefix) {
+			return a.Slice(prefix.Len(), a.Len())
+		}
+		i += 1
+	}
+	fallback
+}
+
+/// Returns `true` if `flag` appears anywhere in `args`.
+fun HasFlag(args: List[String], flag: String) -> Bool {
+	var i: I64 = 0
+	for i < args.Len() {
+		if args[i] == flag {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Returns the first non-flag positional argument starting at index `startIdx`, or `fallback`.
+fun FirstPositional(args: List[String], startIdx: I64, fallback: String) -> String {
+	var i = startIdx
+	for i < args.Len() {
+		let a = args[i]
+		if a.StartsWith("--") {
+			// Skip value of known value-taking flags when not using `=`.
+			if !a.Contains("=") && IsValueFlag(a) {
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+		if !a.StartsWith("-") {
+			return a
+		}
+		i += 1
+	}
+	fallback
+}
+
+fun IsValueFlag(f: String) -> Bool {
+	f == "--preset" || f == "--ui" || f == "--db" || f == "--fields" || f == "--lang" ||
+		f == "--adapter" || f == "--out" || f == "--profile" || f == "--format" || f == "--target"
+}
+
+/// Joins two path segments with `/`, avoiding duplicate slashes.
+fun JoinPath(base: String, rel: String) -> String {
+	if base.Len() == 0 || base == "." {
+		return rel
+	}
+	if base.EndsWith("/") {
+		return base + rel
+	}
+	base + "/" + rel
+}
+
+/// Ensures parent directory exists and writes UTF-8 LF text file.
+fun WriteFileChecked(dir: String, relPath: String, content: String) -> Unit ! String {
+	let full = JoinPath(dir, relPath)
+	let slashIdx = LastSlashIndex(full)
+	if slashIdx > 0 {
+		let parent = full.Slice(0, slashIdx)
+		if let .Err(e) = fs.EnsureDir(parent) {
+			return .Err("failed to create dir '" + parent + "': " + e.ToString())
+		}
+	}
+	match fs.WriteText(full, content) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err("failed to write '" + full + "': " + e.ToString())
+	}
+}
+
+fun LastSlashIndex(p: String) -> I64 {
+	let bs = p.Bytes()
+	var i = bs.Len() - 1
+	for i >= 0 {
+		if bs[i] == b'/' {
+			return i
+		}
+		i -= 1
+	}
+	-1
+}
+
+/// Validates a lowercase snake_case or kebab-case project/module name safely.
+fun IsSafeCliName(name: String, allowDash: Bool) -> Bool {
+	let bs = name.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > 48 {
+		return false
+	}
+	let first = bs[0]
+	if !(first >= b'a' && first <= b'z') {
+		return false
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_' || (allowDash && b == b'-')
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Converts plural lowercase snake_case (`orders`) into singular UpperCamelCase (`Order`).
+fun ToEntityCamel(pluralSnake: String) -> String {
+	var base = pluralSnake
+	if base.Len() > 3 && base.EndsWith("ies") {
+		base = base.Slice(0, base.Len() - 3) + "y"
+	} else if base.Len() > 2 && base.EndsWith("s") && !base.EndsWith("ss") {
+		base = base.Slice(0, base.Len() - 1)
+	}
+	ToUpperCamel(base)
+}
+
+/// Converts snake_case or kebab-case to UpperCamelCase.
+fun ToUpperCamel(raw: String) -> String {
+	let bs = raw.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len())
+	var capNext = true
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'_' || b == b'-' {
+			capNext = true
+		} else if capNext && b >= b'a' && b <= b'z' {
+			sb.AppendByte((b - 32u8) as U8)
+			capNext = false
+		} else {
+			sb.AppendByte(b)
+			capNext = false
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Converts snake_case to lowerCamelCase.
+fun ToLowerCamel(raw: String) -> String {
+	let up = ToUpperCamel(raw)
+	if up.Len() == 0 {
+		return up
+	}
+	let bs = up.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len())
+	let first = bs[0]
+	if first >= b'A' && first <= b'Z' {
+		sb.AppendByte((first + 32u8) as U8)
+	} else {
+		sb.AppendByte(first)
+	}
+	var i: I64 = 1
+	for i < bs.Len() {
+		sb.AppendByte(bs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+struct FieldColSpec {
+	colName: String
+	fieldName: String
+	linType: String
+	tsType: String
+	sqlType: String
+	sqlDefault: String
+}
+
+/// Parses `--fields title:str,amount_cents:i64,is_paid:bool` into typed column specs.
+fun ParseFieldsSpec(raw: String) -> List[FieldColSpec] ! String {
+	let out: List[FieldColSpec] = []
+	let trimmed = raw.Trim()
+	if trimmed.Len() == 0 {
+		return .Ok(out)
+	}
+	let parts = trimmed.Split(",")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let item = parts[i].Trim()
+		if item.Len() == 0 {
+			i += 1
+			continue
+		}
+		let kv = item.Split(":")
+		if kv.Len() != 2 {
+			return .Err("invalid field spec '" + item + "' (expected col:type)")
+		}
+		let col = kv[0].Trim().ToAsciiLower()
+		let typ = kv[1].Trim().ToAsciiLower()
+		if !IsSafeCliName(col, false) {
+			return .Err("invalid column name '" + col + "'")
+		}
+		let spec = if typ == "str" || typ == "string" || typ == "text" {
+			FieldColSpec{
+				colName: col
+				fieldName: ToLowerCamel(col)
+				linType: "String"
+				tsType: "string"
+				sqlType: "TEXT NOT NULL"
+				sqlDefault: "''"
+			}
+		} else if typ == "i64" || typ == "int" || typ == "bigint" {
+			FieldColSpec{
+				colName: col
+				fieldName: ToLowerCamel(col)
+				linType: "I64"
+				tsType: "number"
+				sqlType: "BIGINT NOT NULL"
+				sqlDefault: "0"
+			}
+		} else if typ == "bool" {
+			FieldColSpec{
+				colName: col
+				fieldName: ToLowerCamel(col)
+				linType: "Bool"
+				tsType: "boolean"
+				sqlType: "BOOLEAN NOT NULL"
+				sqlDefault: "false"
+			}
+		} else if typ == "f64" || typ == "float" {
+			FieldColSpec{
+				colName: col
+				fieldName: ToLowerCamel(col)
+				linType: "F64"
+				tsType: "number"
+				sqlType: "DOUBLE PRECISION NOT NULL"
+				sqlDefault: "0"
+			}
+		} else {
+			return .Err("unsupported field type '" + typ + "' (use str|i64|bool|f64)")
+		}
+		out.Push(spec)
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Recursively collects all `.lin` file paths under `rootDir`.
+fun CollectLinFiles(rootDir: String, out: List[String]) {
+	if !fs.IsDir(rootDir) {
+		return
+	}
+	let entries = match fs.ListEntries(rootDir) {
+		.Ok(es) => es
+		.Err(_) => return
+	}
+	var i: I64 = 0
+	for i < entries.Len() {
+		let name = entries[i]
+		if name == ".git" || name == ".lin" || name == "node_modules" {
+			i += 1
+			continue
+		}
+		let full = JoinPath(rootDir, name)
+		if fs.IsDir(full) {
+			CollectLinFiles(full, out)
+		} else if name.EndsWith(".lin") {
+			out.Push(full)
+		}
+		i += 1
+	}
+}
+
+/// Escapes a string as a JSON double-quoted literal.
+fun JsonQuote(s: String) -> String {
+	let hex: Slice[U8] = b"0123456789abcdef"
+	let bs = s.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len() + 4)
+	sb.AppendByte(b'"')
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 {
+			let v = b as I64
+			sb.Append("\\u00")
+			sb.AppendByte(hex[(v >> 4) & 0x0F])
+			sb.AppendByte(hex[v & 0x0F])
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
+/// Counts 4-digit migration prefix files in `migDir` and returns the next sequential `NNNN` string.
+fun NextMigrationNumber(migDir: String) -> String {
+	var maxNum: I64 = 0
+	if fs.IsDir(migDir) {
+		if let .Ok(entries) = fs.ListEntries(migDir) {
+			var i: I64 = 0
+			for i < entries.Len() {
+				let e = entries[i]
+				if e.Len() >= 5 && e.EndsWith(".up.sql") {
+					let prefix = e.Slice(0, 4)
+					let v = ParseNonNegDigits(prefix)
+					if v > maxNum {
+						maxNum = v
+					}
+				}
+				i += 1
+			}
+		}
+	}
+	let next = maxNum + 1
+	if next < 10 {
+		return "000" + next.ToString()
+	}
+	if next < 100 {
+		return "00" + next.ToString()
+	}
+	if next < 1000 {
+		return "0" + next.ToString()
+	}
+	next.ToString()
+}
+
+fun ParseNonNegDigits(s: String) -> I64 {
+	let bs = s.Bytes()
+	if bs.Len() == 0 {
+		return 0
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b < b'0' || b > b'9' {
+			return 0
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	acc
+}
