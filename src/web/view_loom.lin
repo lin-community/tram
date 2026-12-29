@@ -24,16 +24,6 @@ pub struct AdminMetric {
 	pub delta: String
 }
 
-/// Live operational status surfaced on the `/_admin` portal linking `/_docs`, `/openapi.json`, migrations, topology, and `install.lock`.
-pub struct AdminPortalStatus {
-	pub installLockStatus: String = "locked"
-	pub migrationStatus: String = "up-to-date"
-	pub modules: List[String] = []
-	pub routeCount: I64 = 0
-	pub docsUrl: String = "/_docs"
-	pub openApiUrl: String = "/openapi.json"
-}
-
 /// Builds a default `/_admin` dashboard card using `loom-ui` components.
 pub fun DefaultAdminMetricCard(title: String, value: String, delta: String) -> loom_ui.VNode {
 	loom_ui.MetricCard(loom_ui.MetricCardProps{

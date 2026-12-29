@@ -1,7 +1,7 @@
 [package]
 name = "tram"
 version = "0.3.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "AI-native, stateless-first full-stack web framework for Lin with vertical slices, @Embed rolling migrations, tri-mode UI, and opt-in MLPS3/GM-TLCP/PQC compliance."
 description_zh = "面向 Lin 的 AI-Native 无状态全栈 Web 框架，内置纵向切片、@Embed 滚动迁移、三态前端与可选三级等保/国密 TLCP/抗量子合规栈。"

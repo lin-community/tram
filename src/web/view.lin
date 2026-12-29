@@ -19,6 +19,16 @@ pub struct SafeHtml {
 	raw: String
 }
 
+/// Live operational status surfaced on the `/_admin` portal linking `/_docs`, `/openapi.json`, migrations, topology, and `install.lock`.
+pub struct AdminPortalStatus {
+	pub installLockStatus: String = "locked"
+	pub migrationStatus: String = "up-to-date"
+	pub modules: List[String] = []
+	pub routeCount: I64 = 0
+	pub docsUrl: String = "/_docs"
+	pub openApiUrl: String = "/openapi.json"
+}
+
 def SafeHtml {
 	/// Escapes untrusted text for safe HTML body/attribute interpolation.
 	pub fun Escaped(untrusted: String) -> SafeHtml {
