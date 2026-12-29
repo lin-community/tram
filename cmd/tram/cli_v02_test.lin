@@ -107,6 +107,16 @@ fun TestCliGuardrailsTram008To010AndDocsGenCheck(t: ^testing.Test) {
 	)
 	_ = fs.WriteText(schPath, origSch)
 
+	// Verify generated Dockerfile builds the package directory (compatible with ui=html views_embed.lin).
+	let dockerSrc = match fs.ReadText(JoinPath(appDir, "Dockerfile")) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dockerSrc.Contains("-o /out/app ."), true, "Dockerfile builds package dir '.' instead of single file")
+
 	// Clean again -> PASS!
 	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 0, "restored project passes TRAM001-TRAM010")
 }

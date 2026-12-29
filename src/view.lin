@@ -83,7 +83,8 @@ pub fun DefaultSecurityHeaders(cspNonce: String, enableHsts: Bool) -> Map[String
 	let hdrs = Map[String, String].New()
 	let csp = if cspNonce.Len() > 0 {
 		"default-src 'self'; script-src 'self' 'nonce-" + cspNonce +
-			"'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+			"'; style-src 'self' 'nonce-" + cspNonce +
+			"'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
 	} else {
 		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
 	}

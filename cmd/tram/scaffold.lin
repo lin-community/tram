@@ -104,7 +104,7 @@ fun ScaffoldProject(
 		COPY lin.toml ./
 		COPY app ./app
 		COPY db ./db
-		RUN lin build --target x86_64-linux --no-libc --opt speed --strip -o /out/app app/main.lin
+		RUN lin build --target x86_64-linux --no-libc --opt speed --strip -o /out/app .
 
 		FROM scratch
 		COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
@@ -345,7 +345,7 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\twizPolicy.argon2Iterations = 1 as U32\n" +
 		"\tlet wizard = match tram.InstallWizard.New(\n" +
 		"\t\ttram.InstallWizardConfig{ appName: \"" + appName +
-		"\"; configOutputPath: cfgOutPath; auditSink: .Some(audit); passwordPolicy: wizPolicy },\n" +
+		"\"; env: cfg.env; configOutputPath: cfgOutPath; auditSink: .Some(audit); passwordPolicy: wizPolicy },\n" +
 		"\t\tlockStore,\n" + "\t\tmigAdapter,\n" + "\t) {\n" + "\t\t.Ok(w) => w\n" +
 		"\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" + "\tapp.MountInstallWizard(wizard)\n" +
 		"\tif !wizard.IsInstalled() {\n" +

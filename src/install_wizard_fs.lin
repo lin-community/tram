@@ -71,6 +71,23 @@ pub fun LookupInstallTokenEnv() -> ?String {
 	.None
 }
 
+/// Looks up `TRAM_INSTALL_LOCK_KEY` from host process environment for signing external `install.lock`.
+@When(BuildTarget.HAS_PROCESS)
+pub fun LookupInstallLockKeyEnv() -> ?String {
+	if let .Some(v) = os.LookupEnv("TRAM_INSTALL_LOCK_KEY") {
+		let t = v.Trim()
+		if t.Len() > 0 {
+			return .Some(t)
+		}
+	}
+	.None
+}
+
+@When(!BuildTarget.HAS_PROCESS)
+pub fun LookupInstallLockKeyEnv() -> ?String {
+	.None
+}
+
 /// Checks whether the target host supports atomic filesystem writes for installation preflight.
 pub fun InstallHostHasFs() -> Bool {
 	true

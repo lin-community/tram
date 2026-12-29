@@ -16,6 +16,11 @@ pub fun LookupInstallTokenEnv() -> ?String {
 	.None
 }
 
+/// Fallback `TRAM_INSTALL_LOCK_KEY` lookup on non-FS/non-process targets.
+pub fun LookupInstallLockKeyEnv() -> ?String {
+	.None
+}
+
 /// Reports filesystem availability on non-FS targets.
 pub fun InstallHostHasFs() -> Bool {
 	false

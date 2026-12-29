@@ -597,4 +597,26 @@ fun TestExternalTomlEscapingAndPathValidation(t: ^testing.Test) {
 	t.Equal(escaped.Contains("\n"), false, "newline escaped in TOML string")
 	t.Equal(escaped.Contains(#"\""#), true, "quote escaped in TOML string")
 	t.Equal(VERSION, "0.2.0", "tram VERSION bumped to 0.2.0")
+
+	// Verify #795 hardening:
+	// 1. Production InstallWizard fails closed when lockSigningKey / TRAM_INSTALL_LOCK_KEY is missing or < 16 bytes.
+	let lockStore = MemoryInstallLockStore.New()
+	let dbAdapter = EmbeddedInstallDbAdapter.New(TEST_MIGRATIONS_FS, .None, "_tram_migrations", true)
+	match InstallWizard.New(InstallWizardConfig{ appName: "prod-app"; env: .Prod }, lockStore, dbAdapter) {
+		.Ok(_) => t.Fail("prod InstallWizard without lockSigningKey must fail-closed")
+		.Err(e) => t.Equal(e.code, "MISSING_INSTALL_LOCK_KEY", "prod missing lock key rejected")
+	}
+	match InstallWizard.New(
+		InstallWizardConfig{ appName: "prod-app"; env: .Prod; lockSigningKey: "short-key" },
+		lockStore,
+		dbAdapter,
+	) {
+		.Ok(_) => t.Fail("short lockSigningKey must fail-closed")
+		.Err(e) => t.Equal(e.code, "WEAK_INSTALL_LOCK_KEY", "short lock key rejected")
+	}
+	// 2. Strict style-src 'nonce-...' in DefaultSecurityHeaders and /_docs & /_install HTML.
+	let secHdrs = DefaultSecurityHeaders("nonce1234567890ab", true)
+	let csp = secHdrs.Get("Content-Security-Policy") ?? ""
+	t.Equal(csp.Contains("style-src 'self' 'nonce-nonce1234567890ab'"), true, "strict style-src nonce header")
+	t.Equal(csp.Contains("'unsafe-inline'"), false, "no unsafe-inline when CSP nonce is active")
 }
