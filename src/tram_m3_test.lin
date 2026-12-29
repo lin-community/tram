@@ -364,6 +364,34 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 	t.Equal(cliSess.suite == .EccSm4GcmSm3, true, "negotiated ECC_SM4_GCM_SM3 (0xE053)")
+
+	// 4. Verify GmTlcpProfile.Close() zeroizes the ACTUAL boxed SM2 private key in-place (not a copy).
+	let privBox = match gmProf.PrivKeyBoxForTest("gm-k1") {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected stored sm2PrivBox handle for gm-k1")
+			return
+		}
+	}
+	let beforeBytes = (*privBox).ToBytes()
+	var nonZeroBefore = false
+	for b in beforeBytes {
+		if b != 0u8 {
+			nonZeroBefore = true
+			break
+		}
+	}
+	t.Assert(nonZeroBefore, "SM2 private key must be non-zero before Close()")
+	gmProf.Close()
+	let afterBytes = (*privBox).ToBytes()
+	var allZeroAfter = true
+	for b in afterBytes {
+		if b != 0u8 {
+			allZeroAfter = false
+			break
+		}
+	}
+	t.Assert(allZeroAfter, "SM2 private key must be zeroized in-place after Close()")
 }
 
 @Test

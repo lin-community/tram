@@ -11,7 +11,7 @@ import std.strings
 
 struct GmKeyEntry {
 	sm4Key16: List[U8]
-	sm2Priv: gm.Sm2PrivateKey
+	sm2PrivBox: ^gm.Sm2PrivateKey
 	sm2Pub: gm.Sm2PublicKey
 }
 
@@ -48,7 +48,7 @@ def GmTlcpProfile {
 		let keys = Map[String, GmKeyEntry].New()
 		keys.Set(kid, GmKeyEntry{
 			sm4Key16: CloneSlice(sm4Key16)
-			sm2Priv: sm2Priv
+			sm2PrivBox: box sm2Priv
 			sm2Pub: sm2Priv.PublicKey()
 		})
 		let st = box GmTlcpProfileState{ keys: keys; activeKid: kid; closed: false }
@@ -100,7 +100,7 @@ def GmTlcpProfile {
 		}
 		(*self.state).keys.Set(kid, GmKeyEntry{
 			sm4Key16: CloneSlice(sm4Key16)
-			sm2Priv: sm2Priv
+			sm2PrivBox: box sm2Priv
 			sm2Pub: sm2Priv.PublicKey()
 		})
 		if makeActive {
@@ -109,20 +109,32 @@ def GmTlcpProfile {
 		.Ok(.())
 	}
 
-	/// Explicitly zeroizes all SM4 keys and SM2 private keys and closes the profile.
+	/// Explicitly zeroizes all SM4 keys and SM2 private keys in-place and closes the profile.
 	pub fun Close(self) {
 		let lock = self.lock
 		LockTram(lock)
 		for k in (*self.state).keys.Keys() {
 			if let .Some(ent) = (*self.state).keys.Get(k) {
 				ZeroizeBytes(ent.sm4Key16)
-				var priv = ent.sm2Priv
-				priv.Zeroize()
+				(*ent.sm2PrivBox).Zeroize()
 			}
 		}
 		(*self.state).keys.Clear()
 		(*self.state).closed = true
 		UnlockTram(lock)
+	}
+
+	/// Returns the boxed SM2 private key handle pointer for verifying in-place zeroization in tests.
+	fun PrivKeyBoxForTest(self, keyId: String) -> ?^gm.Sm2PrivateKey {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		match (*self.state).keys.Get(keyId) {
+			.Some(e) => .Some(e.sm2PrivBox)
+			.None => .None
+		}
 	}
 
 	fun LookupKey(self, keyId: String) -> ResolvedGmKey ! TramError {
@@ -189,7 +201,7 @@ def GmTlcpProfile: CryptoProfile {
 
 	pub fun Sign(self, keyId: String, msg: Slice[U8]) -> List[U8] ! TramError {
 		let resolved = try self.LookupKey(keyId)
-		let sig = match gm.Sm2SignChecked(resolved.entry.sm2Priv, gm.Sm2DefaultUserId(), CloneSlice(msg)) {
+		let sig = match gm.Sm2SignChecked(*resolved.entry.sm2PrivBox, gm.Sm2DefaultUserId(), CloneSlice(msg)) {
 			.Ok(s) => s
 			.Err(e) => return .Err(TramError.Crypto("SM2_SIGN_FAILED", e.ToString()))
 		}
