@@ -376,7 +376,7 @@ fun CmdCheck(args: List[String]) -> I64 {
 							message: "handler.lin MUST NOT import db or call Repo directly (use service.lin)"
 						})
 					}
-					if t.StartsWith("Print(") || t.StartsWith("Println(") {
+					if ContainsRawPrintCall(t) {
 						violations.Push(CheckViolation{
 							file: path
 							line: lineNo
@@ -686,4 +686,63 @@ fun CmdCompliance(args: List[String]) -> I64 {
 		return 2
 	}
 	0
+}
+
+/// Returns true if a non-comment code portion of `line` calls raw `Print(` or `Println(` (including inline blocks like `fun Bad() { Println("raw") }`).
+fun ContainsRawPrintCall(line: String) -> Bool {
+	let bs = line.Bytes()
+	let n = bs.Len()
+	var inStr = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if inStr {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'"' {
+				inStr = false
+			}
+			i += 1
+			continue
+		}
+		if b == b'"' {
+			inStr = true
+			i += 1
+			continue
+		}
+		if b == b'/' && i + 1 < n && bs[i + 1] == b'/' {
+			break
+		}
+		if b == b'P' {
+			let prevOk = i == 0 || !IsIdentByte(bs[i - 1])
+			if prevOk {
+				if MatchesAt(bs, i, "Println(") || MatchesAt(bs, i, "Print(") {
+					return true
+				}
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun IsIdentByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'.'
+}
+
+fun MatchesAt(bs: Slice[U8], pos: I64, needle: String) -> Bool {
+	let nb = needle.Bytes()
+	if pos + nb.Len() > bs.Len() {
+		return false
+	}
+	var j: I64 = 0
+	for j < nb.Len() {
+		if bs[pos + j] != nb[j] {
+			return false
+		}
+		j += 1
+	}
+	true
 }

@@ -1,0 +1,202 @@
+//! Opt-in Redis adapter (`--features redis`) implementing `StateStore`, `CacheStore`, and `RateLimitStore`
+//! over a pooled `redis.Pool` (compatible with Redis, Valkey, Dragonfly, and `lin-redis`).
+
+@file:When(BuildTarget.Feature("redis"))
+
+import dep_redis as redis
+import std.strings
+import std.time
+
+fun MapRedisErr(err: redis.RedisError) -> TramError {
+	TramError.ServiceUnavailable("tram: redis backend error: " + err.ToString())
+}
+
+fun PrefixRedisKey(prefix: String, key: String) -> String {
+	if prefix.Len() == 0 {
+		return key
+	}
+	prefix + ":" + key
+}
+
+/// Pooled Redis implementation of `StateStore` (`SET ... PX`, `SET ... NX PX`, `GET`, `DEL`).
+pub struct RedisStateStore {
+	pool: redis.Pool
+	keyPrefix: String
+}
+
+def RedisStateStore {
+	/// Opens a pooled `RedisStateStore` targeting `host:port`.
+	pub fun Connect(host: String, port: I64, keyPrefix: String) -> RedisStateStore ! TramError {
+		var opts = redis.PoolOptions.Default()
+		opts.client.host = host
+		opts.client.port = port
+		let pool = match redis.Pool.Open(opts) {
+			.Ok(p) => p
+			.Err(e) => return .Err(MapRedisErr(e))
+		}
+		.Ok(RedisStateStore{ pool: pool; keyPrefix: keyPrefix })
+	}
+
+	/// Wraps an existing `redis.Pool`.
+	pub fun FromPool(pool: redis.Pool, keyPrefix: String) -> RedisStateStore {
+		RedisStateStore{ pool: pool; keyPrefix: keyPrefix }
+	}
+
+	/// Closes all pooled connections.
+	pub fun Close(self) {
+		self.pool.Close()
+	}
+
+	/// Executes `PING` against the Redis / `lin-redis` server.
+	pub fun Ping(self) -> String ! TramError {
+		let val = match self.pool.Do(["PING"]) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapRedisErr(e))
+		}
+		.Ok((*val).AsString() ?? "PONG")
+	}
+}
+
+def RedisStateStore: StateStore {
+	pub fun Get(self, key: String) -> ?List[U8] ! TramError {
+		let fullKey = PrefixRedisKey(self.keyPrefix, key)
+		let val = match self.pool.Do(["GET", fullKey]) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapRedisErr(e))
+		}
+		if (*val).IsNull() {
+			return .Ok(.None)
+		}
+		let raw = (*val).AsString() ?? ""
+		let dec = try Base64UrlDecode(raw)
+		.Ok(.Some(dec))
+	}
+
+	pub fun Set(self, key: String, val: List[U8], ttl: time.Duration) -> Unit ! TramError {
+		let fullKey = PrefixRedisKey(self.keyPrefix, key)
+		let encoded = Base64UrlEncode(val.AsSlice())
+		let ttlMs = ttl.AsMillis()
+		let cmd = if ttlMs > 0 {
+			["SET", fullKey, encoded, "PX", ttlMs.ToString()]
+		} else {
+			["SET", fullKey, encoded]
+		}
+		match self.pool.Do(cmd) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapRedisErr(e))
+		}
+	}
+
+	pub fun SetIfAbsent(self, key: String, val: List[U8], ttl: time.Duration) -> Bool ! TramError {
+		let fullKey = PrefixRedisKey(self.keyPrefix, key)
+		let encoded = Base64UrlEncode(val.AsSlice())
+		let ttlMs = ttl.AsMillis()
+		let cmd = if ttlMs > 0 {
+			["SET", fullKey, encoded, "NX", "PX", ttlMs.ToString()]
+		} else {
+			["SET", fullKey, encoded, "NX"]
+		}
+		let res = match self.pool.Do(cmd) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapRedisErr(e))
+		}
+		if (*res).IsNull() {
+			return .Ok(false)
+		}
+		.Ok(true)
+	}
+
+	pub fun Delete(self, key: String) -> Unit ! TramError {
+		let fullKey = PrefixRedisKey(self.keyPrefix, key)
+		match self.pool.Do(["DEL", fullKey]) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapRedisErr(e))
+		}
+	}
+}
+
+/// Pooled Redis implementation of `CacheStore` with namespace isolation.
+pub struct RedisCacheStore {
+	state: RedisStateStore
+}
+
+def RedisCacheStore {
+	/// Wraps a `redis.Pool` as a namespaced `CacheStore`.
+	pub fun FromPool(pool: redis.Pool, keyPrefix: String) -> RedisCacheStore {
+		RedisCacheStore{ state: RedisStateStore.FromPool(pool, keyPrefix) }
+	}
+
+	/// Closes the underlying pool.
+	pub fun Close(self) {
+		self.state.Close()
+	}
+}
+
+def RedisCacheStore: CacheStore {
+	pub fun GetBytes(self, ns: String, key: String) -> ?List[U8] ! TramError {
+		self.state.Get("cache:" + ns + ":" + key)
+	}
+
+	pub fun PutBytes(self, ns: String, key: String, val: List[U8], ttl: time.Duration) -> Unit ! TramError {
+		self.state.Set("cache:" + ns + ":" + key, val, ttl)
+	}
+
+	pub fun Invalidate(self, ns: String, key: String) -> Unit ! TramError {
+		self.state.Delete("cache:" + ns + ":" + key)
+	}
+}
+
+/// Distributed fixed-window `RateLimitStore` backed by Redis `INCR` + `PEXPIRE` / `PTTL`.
+pub struct RedisRateLimitStore {
+	pool: redis.Pool
+	keyPrefix: String
+}
+
+def RedisRateLimitStore {
+	/// Wraps a `redis.Pool` as a distributed `RateLimitStore`.
+	pub fun FromPool(pool: redis.Pool, keyPrefix: String) -> RedisRateLimitStore {
+		RedisRateLimitStore{ pool: pool; keyPrefix: keyPrefix }
+	}
+
+	/// Closes the underlying pool.
+	pub fun Close(self) {
+		self.pool.Close()
+	}
+}
+
+def RedisRateLimitStore: RateLimitStore {
+	pub fun Allow(self, bucket: String, limit: I64, window: time.Duration) -> RateDecision ! TramError {
+		if limit <= 0 {
+			return .Ok(RateDecision{ allowed: false; retryAfterSec: 1 })
+		}
+		let winMs = if window.AsMillis() > 0 {
+			window.AsMillis()
+		} else {
+			1000
+		}
+		let fullKey = PrefixRedisKey(self.keyPrefix, "rl:" + bucket)
+		let countVal = match self.pool.Do(["INCR", fullKey]) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapRedisErr(e))
+		}
+		let count = (*countVal).AsInt() ?? 1
+		if count == 1 {
+			_ = self.pool.Do(["PEXPIRE", fullKey, winMs.ToString()])
+		}
+		if count <= limit {
+			return .Ok(RateDecision{ allowed: true; retryAfterSec: 0 })
+		}
+		var retrySec = (winMs + 999) / 1000
+		if let .Ok(ttlVal) = self.pool.Do(["PTTL", fullKey]) {
+			if let .Some(remMs) = (*ttlVal).AsInt() {
+				if remMs > 0 {
+					retrySec = (remMs + 999) / 1000
+				}
+			}
+		}
+		if retrySec < 1 {
+			retrySec = 1
+		}
+		.Ok(RateDecision{ allowed: false; retryAfterSec: retrySec })
+	}
+}

@@ -1,0 +1,116 @@
+//! Opt-in WebSocket upgrade & frame security guard (`--features ws`) using `dep_ws`.
+//!
+//! Enforces strict Origin allowlisting (anti-CSWSH), single-use `TicketStore` authentication
+//! (supporting WeChat/Alipay/ByteDance MiniProgram `connectSocket` without custom auth headers),
+//! and a hard `64 KiB` maximum frame payload cap.
+
+@file:When(BuildTarget.Feature("ws"))
+
+import dep_ws as ws
+import std.strings
+
+/// Default maximum WebSocket frame payload (`64 KiB`).
+pub const DEFAULT_WS_MAX_FRAME_BYTES: I64 = 65536
+
+/// Authenticated WebSocket upgrade outcome returned by `WsUpgradeGuard.VerifyUpgrade`.
+pub struct WsUpgradeSession {
+	pub principal: Principal
+	pub acceptKey: String
+	pub maxFrameBytes: I64
+	pub subprotocol: String
+}
+
+/// Fail-closed WebSocket upgrade guard enforcing Origin allowlist, single-use `TicketStore`, and frame size limits.
+pub struct WsUpgradeGuard {
+	allowedOrigins: List[String]
+	tickets: TicketStore
+	maxFrameBytes: I64
+	subprotocol: String
+}
+
+def WsUpgradeGuard {
+	/// Creates a `WsUpgradeGuard` with explicit `allowedOrigins` and `maxFrameBytes` (default `65536`).
+	pub fun New(
+		allowedOrigins: List[String],
+		tickets: TicketStore,
+		maxFrameBytes: I64,
+		subprotocol: String,
+	) -> WsUpgradeGuard {
+		let cap = if maxFrameBytes > 0 && maxFrameBytes <= DEFAULT_WS_MAX_FRAME_BYTES {
+			maxFrameBytes
+		} else {
+			DEFAULT_WS_MAX_FRAME_BYTES
+		}
+		WsUpgradeGuard{
+			allowedOrigins: allowedOrigins
+			tickets: tickets
+			maxFrameBytes: cap
+			subprotocol: subprotocol
+		}
+	}
+
+	/// Validates `Origin`, `Sec-WebSocket-Key`, and single-use `ticket` before upgrading to WebSocket.
+	/// Rejects cross-site origins (`403`) and expired/replayed/missing tickets (`401`).
+	pub fun VerifyUpgradeAt(
+		self,
+		headers: Map[String, String],
+		ticket: String,
+		nowMs: I64,
+	) -> WsUpgradeSession ! TramError {
+		let origin = LookupHeaderCI(headers, "Origin") ?? ""
+		if origin.Len() > 0 && !self.IsOriginAllowed(origin) {
+			return .Err(TramError.Forbidden("WS_ORIGIN_DENIED", "tram: WebSocket Origin not in allowlist"))
+		}
+		let wsKey = LookupHeaderCI(headers, "Sec-WebSocket-Key") ?? ""
+		if wsKey.Trim().Len() == 0 {
+			return .Err(TramError.BadRequest("WS_MISSING_KEY", "tram: missing Sec-WebSocket-Key header"))
+		}
+		let acceptKey = match ws.ComputeAcceptKey(wsKey.Trim()) {
+			.Ok(k) => k
+			.Err(e) => return .Err(TramError.BadRequest("WS_INVALID_KEY", e.ToString()))
+		}
+		// Atomically consume the single-use `ws` ticket (works seamlessly on MiniProgram & browsers).
+		let principal = try self.tickets.ConsumeAt(ticket, "ws", nowMs)
+		.Ok(WsUpgradeSession{
+			principal: principal
+			acceptKey: acceptKey
+			maxFrameBytes: self.maxFrameBytes
+			subprotocol: self.subprotocol
+		})
+	}
+
+	/// Validates an inbound WebSocket text/binary frame payload against `maxFrameBytes` (`<= 64 KiB`) and UTF-8 rules.
+	pub fun ValidateFrame(self, frame: ws.Frame) -> Unit ! TramError {
+		if frame.payload.Len() > self.maxFrameBytes {
+			return .Err(TramError.BadRequest("WS_FRAME_TOO_LARGE", "tram: WebSocket frame exceeds maxFrameBytes cap"))
+		}
+		if frame.opcode == .Text && !ws.IsValidUtf8(frame.payload) {
+			return .Err(TramError.BadRequest("WS_INVALID_UTF8", "tram: WebSocket text frame is not valid UTF-8"))
+		}
+		.Ok(.())
+	}
+
+	/// Builds a bounded outbound WebSocket text frame.
+	pub fun BuildTextFrame(self, text: String) -> ws.Frame ! TramError {
+		let frame = ws.Frame.Text(text)
+		try self.ValidateFrame(frame)
+		.Ok(frame)
+	}
+
+	/// Returns `ws.AcceptOptions` configured with this guard's subprotocol.
+	pub fun AcceptOptions(self) -> ws.AcceptOptions {
+		ws.AcceptOptions{ subprotocol: self.subprotocol }
+	}
+
+	fun IsOriginAllowed(self, origin: String) -> Bool {
+		let norm = origin.Trim().ToAsciiLower()
+		var i: I64 = 0
+		for i < self.allowedOrigins.Len() {
+			if self.allowedOrigins[i].Trim().ToAsciiLower() == norm {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+}

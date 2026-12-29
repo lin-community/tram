@@ -1,0 +1,164 @@
+//! Opt-in recurring job scheduler (`--features jobs`) bridging `dep_cron` into `TransactionalOutbox`.
+
+@file:When(BuildTarget.Feature("jobs"))
+
+import dep_cron as cron
+import std.strings
+import std.time
+
+struct ScheduledOutboxSpec {
+	taskId: String
+	schedule: cron.CronSchedule
+	topic: String
+	tenantId: String
+	payloadJson: String
+	lastFiredSec: I64
+}
+
+struct CronJobSchedulerState {
+	specs: List[ScheduledOutboxSpec]
+	scheduler: cron.Scheduler
+}
+
+/// Cron-driven recurring scheduler that enqueues `JobEnvelope` entries into a `TransactionalOutbox`
+/// with deduplicated per-second idempotency keys (`cron:<taskId>:<unixSec>`).
+pub struct CronJobScheduler {
+	outbox: TransactionalOutbox
+	state: ^CronJobSchedulerState
+	lock: TramLock
+}
+
+def CronJobScheduler {
+	/// Creates a `CronJobScheduler` bound to `outbox`.
+	pub fun New(outbox: TransactionalOutbox) -> CronJobScheduler {
+		let st = box CronJobSchedulerState{ specs: []; scheduler: cron.Scheduler.New() }
+		CronJobScheduler{ outbox: outbox; state: st; lock: NewTramLock() }
+	}
+
+	/// Registers a cron schedule (`5-field` or `6-field` expression) that produces an outbox job on each matching tick.
+	pub fun ScheduleOutboxJob(
+		self,
+		taskId: String,
+		expr: String,
+		topic: String,
+		tenantId: String,
+		payloadJson: String,
+	) -> Unit ! TramError {
+		if taskId.Trim().Len() == 0 || topic.Trim().Len() == 0 {
+			return .Err(TramError.InvalidConfig("CRON_INVALID_SPEC", "tram: cron taskId and topic must not be empty"))
+		}
+		let sched = match cron.Cron.Parse(expr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(TramError.InvalidConfig("CRON_SYNTAX", "tram: invalid cron expression: " + e.ToString()))
+		}
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		var i: I64 = 0
+		for i < (*self.state).specs.Len() {
+			if (*self.state).specs[i].taskId == taskId {
+				return .Err(TramError.Conflict("CRON_DUPLICATE_TASK", "tram: duplicate cron taskId: " + taskId))
+			}
+			i += 1
+		}
+		(*self.state).specs.Push(ScheduledOutboxSpec{
+			taskId: taskId
+			schedule: sched
+			topic: topic
+			tenantId: if tenantId.Len() > 0 {
+				tenantId
+			} else {
+				DEFAULT_TENANT_ID
+			}
+			payloadJson: if payloadJson.Len() > 0 {
+				payloadJson
+			} else {
+				"{}"
+			}
+			lastFiredSec: -1
+		})
+		.Ok(.())
+	}
+
+	/// Evaluates all registered schedules at `unixSec` and enqueues due jobs into `TransactionalOutbox`.
+	/// Returns the number of newly enqueued jobs.
+	pub fun TriggerDueAt(self, unixSec: I64) -> I64 ! TramError {
+		let due: List[ScheduledOutboxSpec] = []
+		let lock = self.lock
+		LockTram(lock)
+		var i: I64 = 0
+		for i < (*self.state).specs.Len() {
+			let sp = (*self.state).specs[i]
+			if sp.lastFiredSec != unixSec && sp.schedule.MatchesAt(unixSec) {
+				(*self.state).specs[i] = ScheduledOutboxSpec{
+					taskId: sp.taskId
+					schedule: sp.schedule
+					topic: sp.topic
+					tenantId: sp.tenantId
+					payloadJson: sp.payloadJson
+					lastFiredSec: unixSec
+				}
+				due.Push(sp)
+			}
+			i += 1
+		}
+		UnlockTram(lock)
+
+		var enqueued: I64 = 0
+		var j: I64 = 0
+		for j < due.Len() {
+			let d = due[j]
+			let env = JobEnvelope{
+				topic: d.topic
+				tenantId: d.tenantId
+				payloadJson: d.payloadJson
+				idempotencyKey: "cron:" + d.taskId + ":" + unixSec.ToString()
+				maxAttempts: 5
+			}
+			_ = try self.outbox.Enqueue(env)
+			enqueued += 1
+			j += 1
+		}
+		.Ok(enqueued)
+	}
+
+	/// Computes the next `count` firing Unix timestamps after `unixSec` for `taskId`.
+	pub fun NextFireTimes(self, taskId: String, unixSec: I64, count: I64) -> List[I64] ! TramError {
+		let lock = self.lock
+		LockTram(lock)
+		var found: ?cron.CronSchedule = .None
+		var i: I64 = 0
+		for i < (*self.state).specs.Len() {
+			if (*self.state).specs[i].taskId == taskId {
+				found = .Some((*self.state).specs[i].schedule)
+				break
+			}
+			i += 1
+		}
+		UnlockTram(lock)
+		match found {
+			.Some(sc) => match sc.NextN(unixSec, count) {
+				.Ok(ts) => .Ok(ts)
+				.Err(e) => .Err(TramError.Internal("CRON_NEXT_FAILED", e.ToString()))
+			}
+			.None => .Err(TramError.NotFound("CRON_UNKNOWN_TASK", "tram: unknown cron taskId: " + taskId))
+		}
+	}
+
+	/// Returns the number of registered cron tasks.
+	pub fun TaskCount(self) -> I64 {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		(*self.state).specs.Len()
+	}
+
+	/// Convenience wrapper invoking `TriggerDueAt(now)`.
+	pub fun TriggerNow(self) -> I64 ! TramError {
+		self.TriggerDueAt(time.SystemTime.Now().UnixMillis() / 1000)
+	}
+}

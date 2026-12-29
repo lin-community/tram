@@ -1,0 +1,96 @@
+//! Opt-in OpenTelemetry W3C `traceparent` + OTLP span/metric bridge (`--features otel`) using `dep_otel`.
+
+@file:When(BuildTarget.Feature("otel"))
+
+import dep_otel as otel
+
+/// Return value of `TramOtelBridge.StartRequestSpan`.
+pub struct StartedRequestSpan {
+	pub span: otel.Span
+	pub traceparent: String
+}
+
+/// Bridges `tram` HTTP/RPC requests with W3C `traceparent` propagation and OTLP JSON trace/metric export.
+pub struct TramOtelBridge {
+	provider: otel.TracerProvider
+	tracer: otel.Tracer
+	meterProvider: otel.MeterProvider
+	reqCounter: otel.Counter
+}
+
+def TramOtelBridge {
+	/// Initializes an OpenTelemetry tracer + meter bridge bound to `serviceName`.
+	pub fun New(serviceName: String) -> TramOtelBridge {
+		let res = otel.Resource.New(if serviceName.Len() > 0 {
+			serviceName
+		} else {
+			"tram-app"
+		})
+		let tp = otel.TracerProvider.New(res)
+		let tracer = tp.Tracer("tram")
+		let mp = otel.MeterProvider.New(res)
+		let meter = mp.Meter("tram")
+		let counter = meter.Counter("tram.requests.total", "Total requests traced by tram", "1")
+		TramOtelBridge{
+			provider: tp
+			tracer: tracer
+			meterProvider: mp
+			reqCounter: counter
+		}
+	}
+
+	/// Extracts a W3C `traceparent` header into an `otel.SpanContext` (returns `.None` if absent or malformed).
+	pub fun ExtractTraceparent(headers: Map[String, String]) -> ?otel.SpanContext {
+		for k in headers.Keys() {
+			if k.ToAsciiLower() == "traceparent" {
+				if let .Some(v) = headers.Get(k) {
+					if let .Ok(sc) = otel.ParseTraceparent(v) {
+						return .Some(sc)
+					}
+				}
+			}
+		}
+		.None
+	}
+
+	/// Formats `ctx` as a canonical 55-char W3C `traceparent` header value.
+	pub fun FormatTraceparent(ctx: otel.SpanContext) -> String {
+		otel.FormatTraceparent(ctx)
+	}
+
+	/// Starts a server span for `(method, route)` and returns `StartedRequestSpan`.
+	pub fun StartRequestSpan(self, method: String, route: String, tenantId: String) -> StartedRequestSpan {
+		let opts = otel.SpanOptions
+			.Default()
+			.WithKind(.Server)
+			.WithAttributes([
+				otel.Attribute{ key: "http.method"; value: .Str(method) },
+				otel.Attribute{ key: "http.route"; value: .Str(route) },
+				otel.Attribute{ key: "tram.tenant_id"; value: .Str(tenantId) },
+			])
+		let span = self.tracer.StartSpanWithOptions(method + " " + route, opts)
+		self.reqCounter.Add(1.0, [
+			otel.Attribute{ key: "http.method"; value: .Str(method) },
+			otel.Attribute{ key: "http.route"; value: .Str(route) },
+		])
+		let tp = otel.FormatTraceparent(span.Context())
+		StartedRequestSpan{ span: span; traceparent: tp }
+	}
+
+	/// Drains up to `maxCount` finished spans and encodes them into an OTLP/JSON traces payload.
+	pub fun ExportPendingTracesJson(self, maxCount: I64) -> String {
+		let batch = self.provider.DrainBatch(if maxCount > 0 { maxCount } else { 128 })
+		otel.EncodeTracesJson(batch)
+	}
+
+	/// Returns the number of finished spans awaiting export.
+	pub fun PendingSpanCount(self) -> I64 {
+		self.provider.PendingCount()
+	}
+
+	/// Snapshots current metrics into an OTLP/JSON metrics payload.
+	pub fun ExportMetricsJson(self) -> String {
+		let rm = self.meterProvider.CollectMetrics()
+		otel.EncodeMetricsJson(rm)
+	}
+}

@@ -1,0 +1,364 @@
+//! Opt-in AI inference adapter (`--features ai`) implementing `AiProvider` DIP over `dep_llm` and `dep_tiktoken`.
+//!
+//! Enforces per-tenant token budget circuit breaking, pre-egress PII scrubbing, and SSE streaming deltas.
+
+@file:When(BuildTarget.Feature("ai"))
+
+import dep_llm as llm
+import dep_tiktoken as tiktoken
+import std.strings
+
+struct AiBudgetState {
+	tenantTokensUsed: Map[String, I64]
+	maxTokensPerTenant: I64
+}
+
+/// Production `AiProvider` wrapping `dep_llm.Client` with per-tenant token budget enforcement
+/// and PII scrubbing before cloud LLM dispatch.
+pub struct TramAiProvider {
+	name: String
+	client: llm.Client
+	embedModel: String
+	scrubPii: Bool
+	budget: ^AiBudgetState
+	lock: TramLock
+	mockCompleteFn: ?((AiChatReq) -> AiChatResp ! TramError)
+}
+
+def TramAiProvider {
+	/// Creates an `AiProvider` targeting `cfg` (OpenAI / DeepSeek / Ollama / custom OpenAI-compatible endpoint).
+	pub fun New(
+		name: String,
+		cfg: llm.ClientConfig,
+		embedModel: String,
+		maxTokensPerTenant: I64,
+		scrubPii: Bool,
+	) -> TramAiProvider {
+		let cap = if maxTokensPerTenant > 0 {
+			maxTokensPerTenant
+		} else {
+			100000
+		}
+		let st = box AiBudgetState{ tenantTokensUsed: Map[String, I64].New(); maxTokensPerTenant: cap }
+		TramAiProvider{
+			name: if name.Len() > 0 { name } else { "llm" }
+			client: llm.Client.New(cfg)
+			embedModel: if embedModel.Len() > 0 {
+				embedModel
+			} else {
+				"text-embedding-3-small"
+			}
+			scrubPii: scrubPii
+			budget: st
+			lock: NewTramLock()
+			mockCompleteFn: .None
+		}
+	}
+
+	/// Creates a deterministic local test provider (zero network egress) exercising budget & PII guards.
+	pub fun NewWithMock(
+		name: String,
+		maxTokensPerTenant: I64,
+		scrubPii: Bool,
+		mockFn: (AiChatReq) -> AiChatResp ! TramError,
+	) -> TramAiProvider {
+		let cap = if maxTokensPerTenant > 0 {
+			maxTokensPerTenant
+		} else {
+			100000
+		}
+		let st = box AiBudgetState{ tenantTokensUsed: Map[String, I64].New(); maxTokensPerTenant: cap }
+		TramAiProvider{
+			name: if name.Len() > 0 { name } else { "mock-llm" }
+			client: llm.Client.New(llm.ClientConfig.Ollama())
+			embedModel: "mock-embed"
+			scrubPii: scrubPii
+			budget: st
+			lock: NewTramLock()
+			mockCompleteFn: .Some(mockFn)
+		}
+	}
+
+	/// Returns cumulative tokens consumed by `tenantId`.
+	pub fun TokensUsed(self, tenantId: String) -> I64 {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		(*self.budget).tenantTokensUsed.Get(tenantId) ?? 0
+	}
+
+	/// Counts tokens in `text` via `dep_tiktoken.PresetMini()`.
+	pub fun EstimateTokens(text: String) -> I64 {
+		match tiktoken.PresetMini() {
+			.Ok(enc) => match enc.EncodeOrdinary(text) {
+				.Ok(toks) => toks.Len()
+				.Err(_) => (text.Len() + 3) / 4
+			}
+			.Err(_) => (text.Len() + 3) / 4
+		}
+	}
+
+	/// Scrubs common PII patterns (emails, 11-digit mainland mobile numbers, 18-digit national IDs)
+	/// before sending prompts to external cloud LLM APIs.
+	pub fun ScrubPiiText(text: String) -> String {
+		let words = text.Split(" ")
+		let sb = StringBuilder.WithCapacity(text.Len())
+		var i: I64 = 0
+		for i < words.Len() {
+			if i > 0 {
+				sb.AppendByte(b' ')
+			}
+			let w = words[i]
+			if w.Contains("@") && w.Contains(".") && w.Len() >= 5 {
+				sb.Append(MaskEmail(w))
+			} else if IsAsciiDigitsOfLen(w, 11) && w.StartsWith("1") {
+				sb.Append(MaskPhone(w))
+			} else if IsAsciiDigitsOfLen(w, 18) {
+				sb.Append(MaskIdCard(w))
+			} else {
+				sb.Append(w)
+			}
+			i += 1
+		}
+		sb.Build()
+	}
+
+	fun ReserveBudget(self, tenantId: String, estimated: I64) -> Unit ! TramError {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		let used = (*self.budget).tenantTokensUsed.Get(tenantId) ?? 0
+		let cap = (*self.budget).maxTokensPerTenant
+		if used.SaturatingAdd(estimated) > cap {
+			return .Err(TramError.TooManyRequests("tram: tenant AI token budget exceeded", 60))
+		}
+		.Ok(.())
+	}
+
+	fun RecordUsage(self, tenantId: String, totalTokens: I64) {
+		if totalTokens <= 0 {
+			return
+		}
+		let lock = self.lock
+		LockTram(lock)
+		let used = (*self.budget).tenantTokensUsed.Get(tenantId) ?? 0
+		(*self.budget).tenantTokensUsed.Set(tenantId, used.SaturatingAdd(totalTokens))
+		UnlockTram(lock)
+	}
+
+	fun SanitizeRequest(self, req: AiChatReq) -> AiChatReq {
+		if !self.scrubPii {
+			return req
+		}
+		let cleanMsgs: List[AiChatMessage] = []
+		var i: I64 = 0
+		for i < req.messages.Len() {
+			let m = req.messages[i]
+			cleanMsgs.Push(AiChatMessage{ role: m.role; content: TramAiProvider.ScrubPiiText(m.content) })
+			i += 1
+		}
+		AiChatReq{
+			model: req.model
+			messages: cleanMsgs
+			maxTokens: req.maxTokens
+			temperature: req.temperature
+		}
+	}
+}
+
+def TramAiProvider: AiProvider {
+	pub fun ProviderName(self) -> String {
+		self.name
+	}
+
+	pub fun Embed(self, ctx: dyn RequestContext, texts: List[String]) -> List[List[F32]] ! TramError {
+		let tid = try RequireTenantId(ctx)
+		var est: I64 = 0
+		let clean: List[String] = []
+		var i: I64 = 0
+		for i < texts.Len() {
+			let t = if self.scrubPii {
+				TramAiProvider.ScrubPiiText(texts[i])
+			} else {
+				texts[i]
+			}
+			est += TramAiProvider.EstimateTokens(t)
+			clean.Push(t)
+			i += 1
+		}
+		try self.ReserveBudget(tid, est)
+		if let .Some(_) = self.mockCompleteFn {
+			self.RecordUsage(tid, est)
+			let vecs: List[List[F32]] = []
+			var vi: I64 = 0
+			for vi < clean.Len() {
+				vecs.Push([1.0f32, 0.0f32, 0.0f32, clean[vi].Len() as F32 / 100.0f32])
+				vi += 1
+			}
+			return .Ok(vecs)
+		}
+		let ereq = llm.EmbeddingRequest{
+			model: self.embedModel
+			input: clean
+			encodingFormat: ""
+			dimensions: .None
+		}
+		let eresp = match self.client.Embeddings(ereq) {
+			.Ok(r) => r
+			.Err(e) => return .Err(TramError.ServiceUnavailable("tram: AI embed failed: " + e.ToString()))
+		}
+		self.RecordUsage(tid, eresp.usage.totalTokens)
+		let out: List[List[F32]] = []
+		var di: I64 = 0
+		for di < eresp.data.Len() {
+			let item = eresp.data[di]
+			let v: List[F32] = []
+			var fi: I64 = 0
+			for fi < item.embedding.Len() {
+				v.Push(item.embedding[fi] as F32)
+				fi += 1
+			}
+			out.Push(v)
+			di += 1
+		}
+		.Ok(out)
+	}
+
+	pub fun Complete(self, ctx: dyn RequestContext, req: AiChatReq) -> AiChatResp ! TramError {
+		let tid = try RequireTenantId(ctx)
+		let cleanReq = self.SanitizeRequest(req)
+		var est: I64 = 0
+		var i: I64 = 0
+		for i < cleanReq.messages.Len() {
+			est += TramAiProvider.EstimateTokens(cleanReq.messages[i].content)
+			i += 1
+		}
+		try self.ReserveBudget(tid, est)
+		if let .Some(mockFn) = self.mockCompleteFn {
+			let resp = try mockFn(cleanReq)
+			self.RecordUsage(tid, resp.usage.totalTokens)
+			return .Ok(resp)
+		}
+		let llmMsgs = ConvertMessagesToLlm(cleanReq.messages)
+		let lreq = llm.ChatRequest{
+			model: cleanReq.model
+			messages: llmMsgs
+			temperature: .Some(cleanReq.temperature)
+			topP: .None
+			maxTokens: .Some(cleanReq.maxTokens)
+			stop: []
+			stream: false
+			tools: []
+			responseFormat: .None
+		}
+		let lresp = match self.client.Chat(lreq) {
+			.Ok(r) => r
+			.Err(e) => return .Err(TramError.ServiceUnavailable("tram: AI chat failed: " + e.ToString()))
+		}
+		self.RecordUsage(tid, lresp.usage.totalTokens)
+		.Ok(AiChatResp{
+			content: lresp.FirstContent()
+			model: lresp.model
+			usage: AiUsage{
+				promptTokens: lresp.usage.promptTokens
+				completionTokens: lresp.usage.completionTokens
+				totalTokens: lresp.usage.totalTokens
+			}
+		})
+	}
+
+	pub fun StreamComplete(
+		self,
+		ctx: dyn RequestContext,
+		req: AiChatReq,
+		onDelta: (String) -> Bool,
+	) -> AiUsage ! TramError {
+		let tid = try RequireTenantId(ctx)
+		let cleanReq = self.SanitizeRequest(req)
+		var est: I64 = 0
+		var i: I64 = 0
+		for i < cleanReq.messages.Len() {
+			est += TramAiProvider.EstimateTokens(cleanReq.messages[i].content)
+			i += 1
+		}
+		try self.ReserveBudget(tid, est)
+		if let .Some(mockFn) = self.mockCompleteFn {
+			let resp = try mockFn(cleanReq)
+			let parts = resp.content.Split(" ")
+			var pi: I64 = 0
+			for pi < parts.Len() {
+				let piece = if pi > 0 { " " + parts[pi] } else { parts[pi] }
+				if !onDelta(piece) {
+					break
+				}
+				pi += 1
+			}
+			self.RecordUsage(tid, resp.usage.totalTokens)
+			return .Ok(resp.usage)
+		}
+		let llmMsgs = ConvertMessagesToLlm(cleanReq.messages)
+		let lreq = llm.ChatRequest{
+			model: cleanReq.model
+			messages: llmMsgs
+			temperature: .Some(cleanReq.temperature)
+			topP: .None
+			maxTokens: .Some(cleanReq.maxTokens)
+			stop: []
+			stream: true
+			tools: []
+			responseFormat: .None
+		}
+		let lresp = match self.client.ChatStream(lreq, chunk => {
+			let delta = chunk.FirstDeltaContent()
+			if delta.Len() > 0 {
+				_ = onDelta(delta)
+			}
+		}) {
+			.Ok(r) => r
+			.Err(e) => return .Err(TramError.ServiceUnavailable("tram: AI stream failed: " + e.ToString()))
+		}
+		self.RecordUsage(tid, lresp.usage.totalTokens)
+		.Ok(AiUsage{
+			promptTokens: lresp.usage.promptTokens
+			completionTokens: lresp.usage.completionTokens
+			totalTokens: lresp.usage.totalTokens
+		})
+	}
+}
+
+fun ConvertMessagesToLlm(msgs: List[AiChatMessage]) -> List[llm.ChatMessage] {
+	let out: List[llm.ChatMessage] = []
+	var i: I64 = 0
+	for i < msgs.Len() {
+		let m = msgs[i]
+		let role = m.role.Trim().ToAsciiLower()
+		if role == "system" {
+			out.Push(llm.ChatMessage.System(m.content))
+		} else if role == "assistant" {
+			out.Push(llm.ChatMessage.Assistant(m.content))
+		} else {
+			out.Push(llm.ChatMessage.User(m.content))
+		}
+		i += 1
+	}
+	out
+}
+
+fun IsAsciiDigitsOfLen(s: String, expectedLen: I64) -> Bool {
+	if s.Len() != expectedLen {
+		return false
+	}
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] < b'0' || bs[i] > b'9' {
+			return false
+		}
+		i += 1
+	}
+	true
+}

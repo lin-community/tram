@@ -1,0 +1,486 @@
+//! Unit & security regression tests for ALL 11 M2 `pro` feature adapters.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.Feature("s3") && BuildTarget.Feature("mcp") &&
+	BuildTarget.Feature("kb") && BuildTarget.Feature("ai") && BuildTarget.Feature("otel") &&
+	BuildTarget.Feature("ck") && BuildTarget.Feature("jobs") && BuildTarget.Feature("ws") &&
+	BuildTarget.Feature("smtp") && BuildTarget.Feature("report"))
+
+import dep_chart as chart
+import dep_smtp as smtp
+import std.json
+import std.strings
+import std.testing
+import std.time
+
+struct EchoMcpTool {
+	name: String
+	scope: String
+}
+
+def EchoMcpTool: McpToolAdapter {
+	pub fun ToolName(self) -> String {
+		self.name
+	}
+
+	pub fun InputSchemaJson(self) -> String {
+		#"{"type":"object","properties":{"msg":{"type":"string"}}}"#
+	}
+
+	pub fun RequiredScope(self) -> String {
+		self.scope
+	}
+
+	pub fun Execute(self, ctx: dyn RequestContext, args: json.Value) -> json.Value ! TramError {
+		let tid = try RequireTenantId(ctx)
+		let msg = match args.Get("msg") {
+			.Some(.Str(s)) => s
+			_ => ""
+		}
+		let out = Map[String, json.Value].New()
+		out.Set("tenant_id", json.Value.Str(tid))
+		out.Set("echo", json.Value.Str(msg))
+		.Ok(json.Value.Obj(out))
+	}
+}
+
+@Test
+fun TestM2_S3AdapterPresignAndTenantPrefixIsolation(t: ^testing.Test) {
+	let s3Store = match S3ObjectStorage.New(
+		S3StorageConfig{
+			endpoint: "http://127.0.0.1:9000"
+			region: "us-east-1"
+			bucket: "uploads"
+			accessKeyId: "AKIAIOSFODNN7EXAMPLE"
+			secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+			forcePathStyle: true
+			useTls: false
+		},
+		.None,
+	) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		s3Store.Close()
+	}
+	t.Equal(s3Store.BackendName(), "s3", "S3 backend name")
+	t.Equal(s3Store.Config().pathStyle, true, "RustFS/MinIO path-style enabled")
+
+	let getUrl = match s3Store.PresignGet("uploads", "uploads/tenant_a/doc/2026/12/29/a.png", "a.png", 900, 1767000000) {
+		.Ok(u) => u
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(getUrl.Contains("X-Amz-Signature="), true, "SigV4 PresignGet contains signature")
+	t.Equal(getUrl.Contains("/uploads/uploads/tenant_a/"), true, "path-style URL contains bucket+key")
+
+	let putUrl = match s3Store.PresignPut("uploads", "uploads/tenant_a/doc/2026/12/29/b.png", "image/png", 1048576, 600, 1767000000) {
+		.Ok(u) => u
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(putUrl.Contains("X-Amz-Signature="), true, "SigV4 PresignPut contains signature")
+
+	// Cross-tenant GetObject MUST fail closed with 404 before any network call!
+	match s3Store.GetObject("uploads", "uploads/tenant_a/doc/2026/12/29/a.png", "tenant_b") {
+		.Ok(_) => t.Fail("cross-tenant S3 read must fail")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.NotFound, "cross-tenant S3 returns 404")
+	}
+}
+
+@Test
+fun TestM2_McpBridgeFailClosedAuthPolicyRateLimitAndAudit(t: ^testing.Test) {
+	let profile = match StandardProfile.FromMasterSecret("k1", "m2-mcp-test-secret-0123456789abcd") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		profile.Close()
+	}
+	let codec = match StatelessTokenCodec.New(profile, "k1", "tram-m2", 900, 604800) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let limiter = match BoundedRateLimitStore.New(128) {
+		.Ok(l) => l
+		.Err(e) => panic e.ToString()
+	}
+	let policy = PolicyEngine.New(true)
+	policy.Grant("analyst", "mcp", "orders.read", false)
+	let audit = AuditChain.New(profile, "k1")
+
+	let bridge = TramMcpBridge.New("tram-mcp", "0.1.0", codec, limiter, policy, audit, 2)
+	match bridge.RegisterTool(EchoMcpTool{ name: "orders.echo"; scope: "orders.read" }) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+
+	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let callReq = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"orders.echo","arguments":{"msg":"hello"}}}"#
+
+	// 1. Missing Authorization header -> fail-closed -32001 unauthorized
+	let unauthCtx = TramRequestContext.New(
+		"127.0.0.1",
+		Map[String, String].New(),
+		resolver,
+		time.Duration.FromSeconds(5),
+	)
+	let unauthResp = bridge.HandleJsonRpc(unauthCtx, callReq)
+	t.Equal(unauthResp.Contains("-32001"), true, "unauthenticated MCP call denied")
+
+	// 2. Authenticated user WITHOUT `orders.read` scope -> -32003 forbidden
+	let guestPair = match codec.IssuePair(Principal{
+		subjectId: "u_guest"
+		tenantId: "tenant_a"
+		roles: ["guest"]
+		authMethods: ["pwd"]
+		sessionId: "s_g"
+	}) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	let guestHdrs = Map[String, String].New()
+	guestHdrs.Set("Authorization", "Bearer " + guestPair.accessToken)
+	let guestCtx = TramRequestContext.New("127.0.0.1", guestHdrs, resolver, time.Duration.FromSeconds(5))
+	let denyResp = bridge.HandleJsonRpc(guestCtx, callReq)
+	t.Equal(denyResp.Contains("-32003"), true, "unauthorized MCP scope denied")
+
+	// 3. Authorized analyst -> succeeds, injects tenant_id, and records audit event
+	let analystPair = match codec.IssuePair(Principal{
+		subjectId: "u_analyst"
+		tenantId: "tenant_a"
+		roles: ["analyst"]
+		authMethods: ["pwd"]
+		sessionId: "s_a"
+	}) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	let okHdrs = Map[String, String].New()
+	okHdrs.Set("Authorization", "Bearer " + analystPair.accessToken)
+	let okCtx = TramRequestContext.New("127.0.0.1", okHdrs, resolver, time.Duration.FromSeconds(5))
+	let okResp = bridge.HandleJsonRpc(okCtx, callReq)
+	t.Equal(okResp.Contains("tenant_a"), true, "MCP response includes authenticated tenant_id")
+	t.Equal(okResp.Contains("hello"), true, "MCP tool executed")
+
+	// 4. Rate limit enforcement (limit=2/min; 2nd call ok, 3rd call -> -32029)
+	let listReq = #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+	let listResp = bridge.HandleJsonRpc(okCtx, listReq)
+	t.Equal(listResp.Contains("orders.echo"), true, "tools/list includes registered tool")
+	let rlResp = bridge.HandleJsonRpc(okCtx, callReq)
+	t.Equal(rlResp.Contains("-32029"), true, "rate limiter blocks 3rd call")
+	t.Equal(audit.Len() >= 3, true, "audit chain captured MCP allow & deny events")
+}
+
+@Test
+fun TestM2_KnowledgeStoreTenantPreFilterAndChunking(t: ^testing.Test) {
+	let kb = match TramKnowledgeStore.New(4) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let ctxA = TramRequestContext.New("127.0.0.1", Map[String, String].New(), resolver, time.Duration.FromSeconds(5))
+	ctxA.SetActor(Principal{
+		subjectId: "alice"
+		tenantId: "tenant_a"
+		roles: ["member"]
+		authMethods: ["pwd"]
+		sessionId: "sa"
+	})
+	let ctxB = TramRequestContext.New("127.0.0.1", Map[String, String].New(), resolver, time.Duration.FromSeconds(5))
+	ctxB.SetActor(Principal{
+		subjectId: "bob"
+		tenantId: "tenant_b"
+		roles: ["member"]
+		authMethods: ["pwd"]
+		sessionId: "sb"
+	})
+
+	let nA = match kb.UpsertChunks(ctxA, "doc_secret_a", [
+		KbChunk{
+			chunkId: "c1"
+			tenantId: "tenant_a"
+			aclGroup: "finance"
+			text: "Alpha Q4 revenue forecast"
+			vector: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+		},
+	]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(nA, 1, "upserted tenant_a chunk")
+
+	let nB = match kb.UpsertChunks(ctxB, "doc_secret_b", [
+		KbChunk{
+			chunkId: "c2"
+			tenantId: "tenant_b"
+			aclGroup: "finance"
+			text: "Beta confidential merger"
+			vector: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+		},
+	]) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(nB, 1, "upserted tenant_b chunk")
+
+	// Identical vector query from tenant_a MUST return ONLY tenant_a chunks!
+	let hitsA = match kb.SearchHybrid(ctxA, KbQuery{
+		queryText: "revenue"
+		queryVector: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+		topK: 5
+		aclGroup: "finance"
+	}) {
+		.Ok(h) => h
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(hitsA.Len(), 1, "tenant_a gets exactly 1 hit")
+	t.Equal(hitsA[0].docId, "doc_secret_a", "cross-tenant chunk strictly excluded")
+
+	// Markdown token chunking with overlap
+	let sb = StringBuilder.WithCapacity(512)
+	var i: I64 = 0
+	for i < 80 {
+		sb.Append("tramword ")
+		i += 1
+	}
+	let chunks = match TramKnowledgeStore.ChunkMarkdown("# Title\n\n" + sb.Build(), 32, 8) {
+		.Ok(cs) => cs
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(chunks.Len() >= 2, true, "markdown split into overlapping token chunks")
+}
+
+@Test
+fun TestM2_AiProviderPiiScrubBudgetBreakerAndStreaming(t: ^testing.Test) {
+	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let ctx = TramRequestContext.New("127.0.0.1", Map[String, String].New(), resolver, time.Duration.FromSeconds(5))
+	ctx.SetActor(Principal{
+		subjectId: "alice"
+		tenantId: "tenant_ai"
+		roles: ["member"]
+		authMethods: ["pwd"]
+		sessionId: "s1"
+	})
+
+	let provider = TramAiProvider.NewWithMock("mock-ai", 60, true) { req =>
+		let content = req.messages[0].content
+		if content.Contains("13800138000") || content.Contains("alice@secret.com") {
+			// Verify PII was scrubbed BEFORE reaching provider!
+			return .Err(TramError.Internal("PII_LEAK", "PII leaked to provider"))
+		}
+		.Ok(AiChatResp{
+			content: "hello streaming world"
+			model: req.model
+			usage: AiUsage{ promptTokens: 20; completionTokens: 25; totalTokens: 45 }
+		})
+	}
+
+	let resp = match provider.Complete(ctx, AiChatReq{
+		model: "gpt-4o-mini"
+		messages: [AiChatMessage{ role: "user"; content: "Contact alice@secret.com or 13800138000" }]
+	}) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(resp.usage.totalTokens, 45, "usage recorded")
+	t.Equal(provider.TokensUsed("tenant_ai"), 45, "tenant token accounting updated")
+
+	// Streaming delta check
+	let pieces: List[String] = []
+	let streamUsage = match provider.StreamComplete(
+		ctx,
+		AiChatReq{
+			model: "gpt-4o-mini"
+			messages: [AiChatMessage{ role: "user"; content: "hi" }]
+		},
+		delta => {
+			pieces.Push(delta)
+			true
+		},
+	) {
+		.Ok(u) => u
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(streamUsage.totalTokens, 45, "stream usage returned")
+	t.Equal(pieces.Len() >= 2, true, "stream delivered multiple deltas")
+
+	// Budget breaker: now at 90 > 60 maxTokensPerTenant -> MUST reject with 429!
+	match provider.Complete(ctx, AiChatReq{
+		model: "gpt-4o-mini"
+		messages: [AiChatMessage{ role: "user"; content: "more" }]
+	}) {
+		.Ok(_) => t.Fail("budget exceeded must fail")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "429 budget circuit breaker triggered")
+	}
+}
+
+@Test
+fun TestM2_OtelClickHouseCronWsSmtpAndReportAdapters(t: ^testing.Test) {
+	// 1. OTel W3C traceparent + OTLP JSON export
+	let otelBridge = TramOtelBridge.New("tram-m2-svc")
+	let started = otelBridge.StartRequestSpan("POST", "/api/v1/orders", "tenant_a")
+	t.Equal(started.traceparent.Len(), 55, "W3C traceparent is 55 chars")
+	let hdrs = Map[String, String].New()
+	hdrs.Set("traceparent", started.traceparent)
+	match TramOtelBridge.ExtractTraceparent(hdrs) {
+		.Some(sc) => t.Equal(TramOtelBridge.FormatTraceparent(sc), started.traceparent, "traceparent roundtrip")
+		.None => t.Fail("failed to extract valid traceparent")
+	}
+	started.span.End()
+	let tracesJson = otelBridge.ExportPendingTracesJson(16)
+	t.Equal(tracesJson.Contains("resourceSpans"), true, "OTLP traces JSON encoded")
+	let metricsJson = otelBridge.ExportMetricsJson()
+	t.Equal(metricsJson.Contains("tram.requests.total"), true, "OTLP metrics JSON encoded")
+
+	// 2. ClickHouse AuditSink JSONEachRow batching
+	let ckSink = match ClickHouseAuditSink.NewDryRun("audit_events", 2) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let r1 = match ckSink.Append(AuditEvent{
+		tenantId: "t1"
+		action: "orders.create"
+		resource: "orders"
+		resourceId: "1"
+		outcome: "allow"
+	}) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(r1.seq, 1, "ck seq 1")
+	t.Equal(ckSink.PendingRows(), 1, "1 row buffered before batch threshold")
+	let batchPayload = match ckSink.EncodePendingPayload(false) {
+		.Ok(bs) => String.FromBytes(bs.AsSlice())
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(batchPayload.Contains("orders.create"), true, "JSONEachRow payload valid")
+	_ = match ckSink.Append(AuditEvent{
+		tenantId: "t1"
+		action: "orders.update"
+		resource: "orders"
+		resourceId: "1"
+		outcome: "allow"
+	}) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(ckSink.PendingRows(), 0, "auto-flushed on batchSize=2")
+
+	// 3. CronJobScheduler feeding TransactionalOutbox
+	let outbox = TransactionalOutbox.New(100, 1000)
+	let cronSched = CronJobScheduler.New(outbox)
+	match cronSched.ScheduleOutboxJob("cleanup", "*/5 * * * *", "billing.reconcile", "tenant_a", #"{"run":1}"#) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	let fired1 = match cronSched.TriggerDueAt(300) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fired1, 1, "cron fired once at t=300s (every 5m)")
+	let firedDup = match cronSched.TriggerDueAt(300) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(firedDup, 0, "same second deduplicated")
+
+	// 4. WebSocket Upgrade Guard (Origin allowlist + single-use TicketStore + 64 KiB cap)
+	let tickets = match TicketStore.New(128, 30000) {
+		.Ok(ts) => ts
+		.Err(e) => panic e.ToString()
+	}
+	let wsGuard = WsUpgradeGuard.New(["https://app.example.com"], tickets, 65536, "tram.v1")
+	let wsTicket = match tickets.IssueAt(
+		Principal{
+			subjectId: "mp_user"
+			tenantId: "tenant_a"
+			roles: ["member"]
+			authMethods: ["wx"]
+			sessionId: "s_ws"
+		},
+		"ws",
+		1000,
+	) {
+		.Ok(tk) => tk
+		.Err(e) => panic e.ToString()
+	}
+	let badOriginHdrs = Map[String, String].New()
+	badOriginHdrs.Set("Origin", "https://evil.attacker.com")
+	badOriginHdrs.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	match wsGuard.VerifyUpgradeAt(badOriginHdrs, wsTicket, 1001) {
+		.Ok(_) => t.Fail("evil Origin must be blocked")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Forbidden, "CSWSH Origin rejected")
+	}
+	let okWsHdrs = Map[String, String].New()
+	okWsHdrs.Set("Origin", "https://app.example.com")
+	okWsHdrs.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	let sess = match wsGuard.VerifyUpgradeAt(okWsHdrs, wsTicket, 1002) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(sess.principal.subjectId, "mp_user", "WS ticket authenticated MiniProgram user")
+	// Replay of same ticket MUST fail!
+	match wsGuard.VerifyUpgradeAt(okWsHdrs, wsTicket, 1003) {
+		.Ok(_) => t.Fail("replayed WS ticket must fail")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "WS ticket is strictly single-use")
+	}
+	let frame = match wsGuard.BuildTextFrame("hello ws") {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(frame.payload.Len(), 8, "valid WS frame constructed")
+
+	// 5. SMTP Mailer MIME builder & CRLF header-injection rejection
+	let mailer = match SmtpMailer.New(smtp.SmtpConfig{}, "noreply@example.com") {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	let mime = match mailer.BuildMimeBytes(TramEmail{
+		from: ""
+		to: ["user@example.com"]
+		subject: "Order Confirmed"
+		textBody: "Thanks!"
+	}) {
+		.Ok(bs) => String.FromBytes(bs.AsSlice())
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(mime.Contains("Subject: Order Confirmed"), true, "MIME built cleanly")
+	match mailer.BuildMimeBytes(TramEmail{
+		from: ""
+		to: ["user@example.com"]
+		subject: "Bad\r\nBcc: evil@example.com"
+		textBody: "x"
+	}) {
+		.Ok(_) => t.Fail("CRLF header injection must be blocked")
+		.Err(e) => t.Equal(e.code, "SMTP_HEADER_INJECTION", "CRLF subject rejected")
+	}
+
+	// 6. Report exports: XLSX (with formula injection defense) + PDF + SVG Chart
+	t.Equal(SanitizeSpreadsheetCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0", "Excel formula neutralized")
+	let xlsxBytes = match ExportTableXlsx("Orders", ["ID", "Title"], [["1", "=SUM(A1:A2)"]]) {
+		.Ok(bs) => bs
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(xlsxBytes.Len() > 100, true, "XLSX zip generated")
+	t.Equal(xlsxBytes[0] == b'P' && xlsxBytes[1] == b'K', true, "XLSX starts with PK zip header")
+
+	let pdfBytes = match ExportTablePdf("Monthly Orders", ["ID", "Amount"], [["1", "$25.00"]]) {
+		.Ok(bs) => bs
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(String.FromBytes(pdfBytes.AsSlice()).StartsWith("%PDF-"), true, "PDF header valid")
+
+	let svg = match ExportChartSvg(.Bar, "Orders/Day", ["Mon", "Tue"], "Orders", [12.0, 19.0]) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(svg.Contains("<svg"), true, "SVG chart rendered")
+}

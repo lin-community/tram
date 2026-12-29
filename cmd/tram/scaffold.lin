@@ -304,6 +304,10 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\t\tenvMap.Set(\"TRAM__SERVER__PORT\", p)\n" + "\t}\n" +
 		"\tif let .Some(h) = os.LookupEnv(\"TRAM__SERVER__HOST\") {\n" +
 		"\t\tenvMap.Set(\"TRAM__SERVER__HOST\", h)\n" + "\t}\n" +
+		"\tif let .Some(e) = os.LookupEnv(\"TRAM__APP__ENV\") {\n" +
+		"\t\tenvMap.Set(\"TRAM__APP__ENV\", e)\n" + "\t}\n" +
+		"\tif let .Some(s) = os.LookupEnv(\"TRAM__AUTH__JWT_SECRET\") {\n" +
+		"\t\tenvMap.Set(\"TRAM__AUTH__JWT_SECRET\", s)\n" + "\t}\n" +
 		"\tlet cfg = match tram.TramConfig.Load(.None, envMap, Map[String, String].New()) {\n" +
 		"\t\t.Ok(c) => c\n" + "\t\t.Err(e) => panic e.ToString()\n" + "\t}\n" +
 		"\tlet secret = if cfg.jwtSecret.Len() >= 16 { cfg.jwtSecret } else { \"dev-only-bootstrap-secret-replace-in-prod-998877\" }\n" +
@@ -327,14 +331,16 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\t\t.Err(e) => panic e.ToString()\n" + "\t}\n\n" + homeHandler +
 		"\t_ = app.RegisterRoute(\n" +
 		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/auth/dev-token\"; moduleName: \"auth\"; handlerName: \"auth.DevToken\"; policyName: \"\"; summary: \"Issue dev Bearer token\"; isPublic: true; publicReason: \"dev auth bootstrap endpoint\" },\n" +
-		"\t\t(_ctx, body) => {\n" + "\t\t\tvar tid = tram.DEFAULT_TENANT_ID\n" +
+		"\t\t(_ctx, body) => {\n" + "\t\t\tif cfg.env == .Prod {\n" +
+		"\t\t\t\treturn .Err(tram.TramError.NotFound(\"DEV_TOKEN_DISABLED\", \"dev-token endpoint is disabled in production\"))\n" +
+		"\t\t\t}\n" + "\t\t\tvar tid = tram.DEFAULT_TENANT_ID\n" +
 		"\t\t\tvar sub = \"usr_demo\"\n" + "\t\t\tif body.Trim().Len() > 0 {\n" +
 		"\t\t\t\tif let .Ok(v) = json.Parse(body) {\n" +
 		"\t\t\t\t\tif let .Some(.Str(t)) = v.Get(\"tenant_id\") { if t.Len() > 0 { tid = t } }\n" +
 		"\t\t\t\t\tif let .Some(.Str(s)) = v.Get(\"subject_id\") { if s.Len() > 0 { sub = s } }\n" +
 		"\t\t\t\t}\n" + "\t\t\t}\n" +
 		"\t\t\tlet pair = try codec.IssuePair(tram.Principal{ subjectId: sub; tenantId: tid; roles: [\"member\"]; authMethods: [\"pwd\"]; sessionId: uuid.NewV7().ToString() })\n" +
-		"\t\t\tlet resp = \"{\\\"access_token\\\":\\\"\" + pair.accessToken + \"\\\",\\\"refresh_token\\\":\\\"\" + pair.refreshToken + \"\\\",\\\"tenant_id\\\":\\\"\" + tid + \"\\\"}\"\n" +
+		"\t\t\tlet resp = \"{\\\"access_token\\\":\" + JsonQuoteStr(pair.accessToken) + \",\\\"refresh_token\\\":\" + JsonQuoteStr(pair.refreshToken) + \",\\\"tenant_id\\\":\" + JsonQuoteStr(tid) + \"}\"\n" +
 		"\t\t\t.Ok(tram.TramResponse{ status: 200; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: resp })\n" +
 		"\t\t},\n" + "\t)\n\n" + "\t_ = app.RegisterRoute(\n" +
 		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/orders\"; moduleName: \"orders\"; handlerName: \"orders.Create\"; policyName: \"orders.CanCreate\"; summary: \"Create tenant-scoped order\"; idempotent: true },\n" +
@@ -357,7 +363,7 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\t\t\t(*store).orders.Push(DemoOrder{ meta: meta; title: title; amountCents: amount })\n" +
 		"\t\t\t_ = (*store).lock.TrySend(true)\n" +
 		"\t\t\t_ = try audit.Append(tram.AuditEvent.FromContext(ctx, \"orders.create\", \"orders\", meta.id, \"allow\", \"created\"))\n" +
-		"\t\t\tlet outBody = \"{\\\"id\\\":\\\"\" + meta.id + \"\\\",\\\"tenant_id\\\":\\\"\" + meta.tenantId + \"\\\",\\\"title\\\":\\\"\" + title + \"\\\",\\\"amount_cents\\\":\" + amount.ToString() + \",\\\"version\\\":1}\"\n" +
+		"\t\t\tlet outBody = \"{\\\"id\\\":\" + JsonQuoteStr(meta.id) + \",\\\"tenant_id\\\":\" + JsonQuoteStr(meta.tenantId) + \",\\\"title\\\":\" + JsonQuoteStr(title) + \",\\\"amount_cents\\\":\" + amount.ToString() + \",\\\"version\\\":1}\"\n" +
 		"\t\t\tif idemKey.Len() > 0 {\n" +
 		"\t\t\t\tidem.CompleteAt(tid, idemKey, 201, outBody, nowMs)\n" + "\t\t\t}\n" +
 		"\t\t\t.Ok(tram.TramResponse{ status: 201; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: outBody })\n" +
@@ -371,7 +377,7 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\t\t\tfor i < (*store).orders.Len() {\n" + "\t\t\t\tlet o = (*store).orders[i]\n" +
 		"\t\t\t\tif o.meta.tenantId == tid && !o.meta.IsDeleted() {\n" +
 		"\t\t\t\t\tif count > 0 { sb.AppendByte(b',') }\n" +
-		"\t\t\t\t\tsb.Append(\"{\\\"id\\\":\\\"\" + o.meta.id + \"\\\",\\\"title\\\":\\\"\" + o.title + \"\\\",\\\"amount_cents\\\":\" + o.amountCents.ToString() + \"}\")\n" +
+		"\t\t\t\t\tsb.Append(\"{\\\"id\\\":\" + JsonQuoteStr(o.meta.id) + \",\\\"title\\\":\" + JsonQuoteStr(o.title) + \",\\\"amount_cents\\\":\" + o.amountCents.ToString() + \"}\")\n" +
 		"\t\t\t\t\tlastId = o.meta.id\n" + "\t\t\t\t\tcount += 1\n" + "\t\t\t\t}\n" +
 		"\t\t\t\ti += 1\n" + "\t\t\t}\n" + "\t\t\t_ = (*store).lock.TrySend(true)\n" +
 		"\t\t\tlet cursor = if lastId.Len() > 0 { tram.EncodeCursor(\"created\", lastId) } else { \"\" }\n" +
@@ -415,7 +421,7 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\t\t\t\t\t\t.Some(o) => {\n" +
 		"\t\t\t\t\t\t\tmatch tram.AssertRecordTenant(ctx, o.meta.tenantId) {\n" +
 		"\t\t\t\t\t\t\t\t.Ok(_) => {\n" +
-		"\t\t\t\t\t\t\t\t\tresp = tram.TramResponse{ status: 200; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: \"{\\\"id\\\":\\\"\" + o.meta.id + \"\\\",\\\"title\\\":\\\"\" + o.title + \"\\\"}\" }\n" +
+		"\t\t\t\t\t\t\t\t\tresp = tram.TramResponse{ status: 200; contentType: \"application/json; charset=utf-8\"; headers: tram.DefaultSecurityHeaders(\"\", false); body: \"{\\\"id\\\":\" + JsonQuoteStr(o.meta.id) + \",\\\"title\\\":\" + JsonQuoteStr(o.title) + \"}\" }\n" +
 		"\t\t\t\t\t\t\t\t}\n" + "\t\t\t\t\t\t\t\t.Err(e) => {\n" +
 		"\t\t\t\t\t\t\t\t\tlet pd = e.ToProblemDetail(req.path, ctx.TraceId(), false)\n" +
 		"\t\t\t\t\t\t\t\t\tresp = tram.TramResponse{ status: pd.status; contentType: tram.PROBLEM_JSON_CONTENT_TYPE; headers: tram.DefaultSecurityHeaders(\"\", false); body: pd.ToJson() }\n" +
@@ -439,5 +445,10 @@ fun BuildStarterMainLin(appName: String, uiMode: String) -> String {
 		"\tif code == 409 { return \"Conflict\" }\n" +
 		"\tif code == 422 { return \"Unprocessable Entity\" }\n" +
 		"\tif code == 503 { return \"Service Unavailable\" }\n" + "\t\"Internal Server Error\"\n" +
-		"}\n"
+		"}\n\n" + "fun JsonQuoteStr(s: String) -> String {\n" +
+		"\tlet sb = StringBuilder.WithCapacity(s.Len() + 2)\n" + "\tsb.AppendByte(b'\"')\n" +
+		"\tlet bs = s.Bytes()\n" + "\tvar i: I64 = 0\n" + "\tfor i < bs.Len() {\n" +
+		"\t\tlet b = bs[i]\n" +
+		"\t\tif b == b'\"' { sb.AppendByte(b'\\\\'); sb.AppendByte(b'\"') } else if b == b'\\\\' { sb.AppendByte(b'\\\\'); sb.AppendByte(b'\\\\') } else if b == b'\\n' { sb.AppendByte(b'\\\\'); sb.AppendByte(b'n') } else if b == b'\\r' { sb.AppendByte(b'\\\\'); sb.AppendByte(b'r') } else if b == b'\\t' { sb.AppendByte(b'\\\\'); sb.AppendByte(b't') } else if b >= 0x20u8 { sb.AppendByte(b) }\n" +
+		"\t\ti += 1\n" + "\t}\n" + "\tsb.AppendByte(b'\"')\n" + "\tsb.Build()\n" + "}\n"
 }

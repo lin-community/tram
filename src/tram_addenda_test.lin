@@ -140,13 +140,14 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 		.Ok(_) => t.Fail("expired signed URL must be rejected")
 		.Err(e) => t.Equal(e.code, "SIGNED_URL_EXPIRED", "expired signed URL rejected")
 	}
+	let flippedPrefix = if sigHex.StartsWith("00") { "ff" } else { "00" }
 	match VerifyLocalDownloadUrl(
 		profile,
 		"k1",
 		"private-docs",
 		meta.key,
 		expSec,
-		"00" + sigHex.Slice(2, sigHex.Len()),
+		flippedPrefix + sigHex.Slice(2, sigHex.Len()),
 		1700000100,
 	) {
 		.Ok(_) => t.Fail("tampered signed URL must be rejected")
