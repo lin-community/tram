@@ -2,6 +2,8 @@
 
 # tram
 
+**[开发者门户](docs/index.html)** · **[示例项目](examples/)** · **[AI 参考 (`llms.txt`)](llms.txt)**
+
 面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` 的 AI-Native 无状态全栈 Web 框架（`v0.3.0`），内置 `smart-http` 高性能 HTTP/1.1 服务端统一接入、`/healthz` & `/readyz` 零上下文快速旁路、按需启用的社区乐高适配器（`validator`、`captcha`、`authz`、`webhook`、`queue`、`i18n`、`report`）、纵向切片、`@Embed` 滚动迁移、5 层纵深安全 `/_install` 安装向导、零 CDN `/_docs` 交互式 API 文档、`TRAM001`–`TRAM010` 静态护栏、三态前端（`html | api | spa`）、零依赖 TypeScript SDK 生成器（`fetch | uni | taro`）以及按需裁剪的三级等保 / 国密 TLCP / 抗量子合规基座。
 
 ## 安装

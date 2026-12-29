@@ -1,0 +1,54 @@
+//! High-throughput `SmartHttpAdapter` HTTP/1.1 server example (`maxKeepAliveRequests = 0`, `noDelay = true`).
+//! Run: `lin check --deny-warnings examples/02_smart_http_server.lin`
+
+import tram.core as tcore
+import tram.web as tweb
+
+fun BuildSmartApp() -> tweb.TramApp ! tcore.TramError {
+	let app = try tweb.TramApp.New(tcore.TramConfig.Default())
+	try app.RegisterRoute(
+		tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/ping"
+			moduleName: "ops"
+			handlerName: "ops.Ping"
+			policyName: ""
+			summary: "Lightweight JSON ping response"
+			isPublic: true
+			publicReason: "public operational ping endpoint"
+		},
+		(ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"pong":true,"version":""# + tcore.VERSION + #"","trace_id":""# + ctx.TraceId() + "\"}"
+		}),
+	)
+	app.MarkReady()
+	.Ok(app)
+}
+
+fun Main() {
+	let app = match BuildSmartApp() {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("app init error: " + e.ToString())
+			return
+		}
+	}
+	var adapter = match tweb.SmartHttpAdapter.New(app, tweb.SmartHttpAdapterConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("adapter init error: " + e.ToString())
+			return
+		}
+	}
+	if let .Err(e) = adapter.Listen("127.0.0.1", 0u16) {
+		Println("listen failed: " + e.ToString())
+		return
+	}
+	let port = adapter.BoundPort()
+	Println("SmartHttpAdapter listening on http://127.0.0.1:" + port.ToString())
+	Println("Fast-path /healthz probes bypass TramRequestContext and auth allocation.")
+	adapter.Shutdown()
+}

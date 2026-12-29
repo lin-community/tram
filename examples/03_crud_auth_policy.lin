@@ -1,0 +1,129 @@
+//! Dual-track stateless auth, default-deny RBAC policy, MLPS3 Three-Officer separation,
+//! tamper-evident `AuditChain`, and OpenAPI 3.1 `components.schemas`.
+//! Run: `lin check --deny-warnings examples/03_crud_auth_policy.lin`
+
+import std.time
+import tram.core as tcore
+import tram.security as tsec
+import tram.web as tweb
+
+fun BuildSecuredApp() -> tweb.TramApp ! tcore.TramError {
+	let app = try tweb.TramApp.New(tcore.TramConfig.Default())
+	let policy = tsec.PolicyEngine.New(true)
+	policy.Grant("editor", "items", "create", false)
+
+	try app.RegisterSchema(tweb.ApiSchemaSpec{
+		name: "CreateItemReq"
+		description: "Request body for creating a tenant-scoped item."
+		fields: [
+			tweb.SchemaFieldSpec{
+				name: "title"
+				fieldType: "string"
+				required: true
+				description: "Human-readable item title"
+				example: "Quarterly Report"
+			},
+		]
+	})
+
+	try app.RegisterRoute(tweb.RouteMeta{
+		method: "POST"
+		path: "/api/v1/items"
+		moduleName: "items"
+		handlerName: "items.Create"
+		policyName: "ItemsPolicy.CanCreate"
+		summary: "Create a tenant-scoped item"
+		idempotent: true
+		requestSchema: "CreateItemReq"
+		errorCodes: ["AUTH_REQUIRED", "POLICY_DENIED", "VALIDATION_FAILED"]
+	}) { ctx, body =>
+		let actor = match ctx.Actor() {
+			.Some(p) => p
+			.None => return .Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "authentication required"))
+		}
+		try policy.Authorize(ctx, "items", "create")
+		let meta = tcore.NewRecordMeta(ctx.TenantId(), actor.subjectId, time.SystemTime.Now().UnixMillis())
+		.Ok(tweb.TramResponse{
+			status: 201
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"tenant_id":""# + meta.tenantId + #"","created_by":""# + meta.createdBy +
+				#"","bytes":"# + body.Len().ToString() + "}"
+		})
+	}
+	app.MarkReady()
+	.Ok(app)
+}
+
+fun Main() {
+	let aesKey = "0123456789abcdef0123456789abcdef".Bytes()
+	let edSeed = "fedcba9876543210fedcba9876543210".Bytes()
+	let profile = match tsec.StandardProfile.New("kid-demo", aesKey, edSeed) {
+		.Ok(p) => p
+		.Err(e) => {
+			Println("crypto profile error: " + e.ToString())
+			return
+		}
+	}
+	let codec = match tsec.StatelessTokenCodec.New(profile, "kid-demo", "tram-demo", 900, 604800) {
+		.Ok(c) => c
+		.Err(e) => {
+			Println("token codec error: " + e.ToString())
+			return
+		}
+	}
+	let audit = tsec.AuditChain.New(profile, "kid-demo")
+	let app = match BuildSecuredApp() {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("app init error: " + e.ToString())
+			return
+		}
+	}
+
+	let alice = tcore.Principal{
+		subjectId: "usr_alice"
+		tenantId: "tenant_acme"
+		roles: ["editor"]
+		authMethods: ["password"]
+		sessionId: "sess_01"
+	}
+	let token = match codec.IssueAccess(alice, time.Duration.FromSeconds(900)) {
+		.Ok(t) => t
+		.Err(e) => {
+			Println("issue token error: " + e.ToString())
+			return
+		}
+	}
+	let reqHdrs = Map[String, String].New()
+	reqHdrs.Set("Authorization", "Bearer " + token)
+	let authRes = match tsec.AuthenticateDualTrack(codec, "POST", reqHdrs, "tram_session", "tram_csrf") {
+		.Ok(ar) => ar
+		.Err(e) => {
+			Println("auth error: " + e.ToString())
+			return
+		}
+	}
+	let resp = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/api/v1/items"
+		headers: reqHdrs
+		body: #"{"title":"Quarterly Report"}"#
+		actor: .Some(authRes.principal)
+		tenantId: authRes.principal.tenantId
+	})
+	_ = audit.Append(tsec.AuditEvent{
+		action: "items.create"
+		resource: "items"
+		outcome: if resp.status == 201 { "allow" } else { "deny" }
+		actorId: authRes.principal.subjectId
+		tenantId: authRes.principal.tenantId
+		timestampMs: time.SystemTime.Now().UnixMillis()
+	})
+	let specLen = match app.OpenApiJson() {
+		.Ok(s) => s.Len()
+		.Err(_) => 0
+	}
+	Println("POST /api/v1/items -> " + resp.status.ToString() + " " + resp.body)
+	Println("OpenAPI 3.1 JSON bytes: " + specLen.ToString())
+}

@@ -1,0 +1,44 @@
+//! Minimal starter `tram` app with explicit JSON route, `/healthz`, and Sans-IO `DispatchRequest`.
+//! Run: `lin check --deny-warnings examples/01_hello_starter.lin`
+
+import tram.core as tcore
+import tram.web as tweb
+
+fun BuildStarterApp() -> tweb.TramApp ! tcore.TramError {
+	let cfg = tcore.TramConfig.Default()
+	let app = try tweb.TramApp.New(cfg)
+	try app.RegisterRoute(
+		tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/hello"
+			moduleName: "greet"
+			handlerName: "greet.Hello"
+			policyName: ""
+			summary: "Return a JSON greeting"
+			isPublic: true
+			publicReason: "public demo greeting endpoint"
+		},
+		(ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"message":"hello from tram","trace_id":""# + ctx.TraceId() + "\"}"
+		}),
+	)
+	app.MarkReady()
+	.Ok(app)
+}
+
+fun Main() {
+	let app = match BuildStarterApp() {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("failed to initialize tram app: " + e.ToString())
+			return
+		}
+	}
+	let health = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/healthz" })
+	let hello = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/hello" })
+	Println("GET /healthz -> " + health.status.ToString() + " " + health.body)
+	Println("GET /api/v1/hello -> " + hello.status.ToString() + " " + hello.body)
+}

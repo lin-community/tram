@@ -2,6 +2,8 @@ English | [简体中文](README.zh-CN.md)
 
 # tram
 
+**[Developer Site](docs/index.html)** · **[Examples](examples/)** · **[LLM Reference (`llms.txt`)](llms.txt)**
+
 AI-native, stateless-first full-stack web framework (`v0.3.0`) for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` with `smart-http` high-performance HTTP/1.1 server unification, zero-context `/healthz` & `/readyz` probe bypass, opt-in community LEGO adapters (`validator`, `captcha`, `authz`, `webhook`, `queue`, `i18n`, `report`), vertical slices, `@Embed` rolling migrations, 5-layer hardened `/_install` wizard, zero-CDN `/_docs` interactive API documentation, `TRAM001`–`TRAM010` guardrails, tri-mode UI (`html | api | spa`), zero-dependency TypeScript SDK generation (`fetch | uni | taro`), and opt-in MLPS3 / GM-TLCP / PQC compliance.
 
 ## Installation

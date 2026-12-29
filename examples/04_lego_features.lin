@@ -1,0 +1,116 @@
+//! Opt-in Community LEGO adapters showcase (`validator`, `captcha`, `authz`, `queue`).
+//! Run: `lin check --deny-warnings --features lego examples/04_lego_features.lin`
+
+@file:When(BuildTarget.Feature("validator") && BuildTarget.Feature("captcha") &&
+	BuildTarget.Feature("authz") && BuildTarget.Feature("queue"))
+
+import tram.core as tcore
+import tram.data as tdata
+import tram.features as tfeat
+import tram.web as tweb
+
+fun BuildLegoApp(
+	captchaGuard: tfeat.CaptchaGuard,
+	authzBridge: tfeat.PolicyAuthBridge,
+) -> tweb.TramApp ! tcore.TramError {
+	let app = try tweb.TramApp.New(tcore.TramConfig.Default())
+	let validateMw = tfeat.ValidationMiddleware { obj, var v =>
+		v.Email("email", tfeat.JsonStringField(obj, "email"))
+		v.CnMobile("mobile", tfeat.JsonStringField(obj, "mobile"))
+		v.CnResidentId18("resident_id", tfeat.JsonStringField(obj, "resident_id"))
+		v.CnUscc18("uscc", tfeat.JsonStringField(obj, "uscc"))
+	}
+	let captchaMw = captchaGuard.TextChallengeMiddleware("X-Captcha-Token", "X-Captcha-Answer", => 1767000000)
+	let authzMw = authzBridge.Middleware("/api/v1/kyc", "write")
+
+	try app.RegisterRouteWithMiddlewares(
+		tweb.RouteMeta{
+			method: "POST"
+			path: "/api/v1/kyc"
+			moduleName: "kyc"
+			handlerName: "kyc.Submit"
+			policyName: "KycPolicy.CanSubmit"
+			summary: "Validate PRC KYC payload behind captcha and RBAC policy"
+		},
+		[captchaMw, authzMw, validateMw],
+		(_ctx, _body) => .Ok(tweb.TramResponse{
+			status: 202
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"accepted":true}"#
+		}),
+	)
+	app.MarkReady()
+	.Ok(app)
+}
+
+fun Main() {
+	let guard = match tfeat.CaptchaGuard.New("tram-captcha-demo-secret-0123456".Bytes(), 128, 300) {
+		.Ok(g) => g
+		.Err(e) => {
+			Println("captcha init failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		guard.Close()
+	}
+	let csv = """
+		p, operator, tenant_a, /api/v1/kyc, write, allow, , 10
+		g, usr_ops, operator, tenant_a
+		"""
+	let bridge = match tfeat.PolicyAuthBridge.FromDefaultModelCsv(csv, true) {
+		.Ok(b) => b
+		.Err(e) => {
+			Println("authz init failed: " + e.ToString())
+			return
+		}
+	}
+	let app = match BuildLegoApp(guard, bridge) {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("app init failed: " + e.ToString())
+			return
+		}
+	}
+	let challenge = match guard.IssueTextTokenAt("Lin2026", 1767000000) {
+		.Ok(c) => c
+		.Err(e) => {
+			Println("captcha issue failed: " + e.ToString())
+			return
+		}
+	}
+	let hdrs = Map[String, String].New()
+	hdrs.Set("X-Captcha-Token", challenge.token)
+	hdrs.Set("X-Captcha-Answer", "lin2026")
+	let actor = tcore.Principal{
+		subjectId: "usr_ops"
+		tenantId: "tenant_a"
+		roles: ["operator"]
+		authMethods: ["password"]
+		sessionId: "sess_ops"
+	}
+	let payload = #"{"email":"ops@example.com","mobile":"13800138000","resident_id":"11010519491231002X","uscc":"91350100M000100Y43"}"#
+	let resp = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/api/v1/kyc"
+		headers: hdrs
+		body: payload
+		actor: .Some(actor)
+		tenantId: "tenant_a"
+	})
+	let queue = tfeat.JobQueueAdapter.NewInMemory(64, "kyc")
+	_ = queue.EnqueueEnvelopeAt(
+		tdata.JobEnvelope{
+			topic: "kyc.verify"
+			tenantId: "tenant_a"
+			payloadJson: payload
+			idempotencyKey: "kyc-001"
+		},
+		"kyc",
+		10,
+		0,
+		1767000000000,
+	)
+	Println("POST /api/v1/kyc -> " + resp.status.ToString() + " " + resp.body)
+}

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "stable"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch .
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Check default (starter)
+        run: lin check --deny-warnings --include-tests .
+
+      - name: Check CLI
+        run: lin check --deny-warnings --include-tests ./cmd/tram
+
+      - name: Check minimal core
+        run: lin check --deny-warnings --features "" .
+
+      - name: Check LEGO features
+        run: lin check --deny-warnings --features lego .
+
+      - name: Check examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          for ex in examples/01_hello_starter.lin examples/02_smart_http_server.lin examples/03_crud_auth_policy.lin; do
+            echo "==> $ex"
+            lin check --deny-warnings "$ex"
+          done
+          echo "==> examples/04_lego_features.lin (--features lego)"
+          lin check --deny-warnings --features lego examples/04_lego_features.lin
+
+      - name: Test default (starter)
+        run: lin test --no-cache -j 1 .
+
+      - name: Test LEGO features
+        run: lin test --no-cache -j 1 --features lego .

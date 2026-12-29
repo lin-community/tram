@@ -1,0 +1,192 @@
+# tram 0.3.0 — AI Reference (llms.txt)
+
+> AI-native, stateless-first full-stack web framework for Lin (`>=0.22.0`). 6-layer acyclic subpackage DAG (`0` cycles), `smart-http` HTTP/1.1 unification, zero-context `/healthz` & `/readyz` probe bypass, opt-in LEGO adapters, 5-layer hardened `/_install` wizard, zero-CDN `/_docs` OpenAPI 3.1 UI, and `TRAM001`–`TRAM010` guardrails.
+
+## Installation & Feature Presets (`lin.toml`)
+
+```toml
+[dependencies]
+# Default starter preset (includes smart-http, db-lindb/postgres/mysql, orm, views-html/loom, openapi, auth-basic, audit)
+tram = { pkg = "lin-community/tram", version = "0.3.0" }
+
+# Starter + all 7 community LEGO adapters (validator, captcha, authz, webhook, queue, i18n, report)
+tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["starter", "lego"] }
+
+# Full enterprise stack (starter + lego + redis, s3, otel, ck, jobs, mcp, kb, ai, ws, smtp, report, micro)
+tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["pro"] }
+
+# Compliance & post-quantum stack (starter + mlps3, gm-tlcp, pqc-hybrid)
+tram = { pkg = "lin-community/tram", version = "0.3.0", features = ["gov-pqc"] }
+
+# Minimal core (zero smart-http / LEGO / Redis / AI / OTel / ClickHouse / DB drivers; WASM-friendly)
+tram = { pkg = "lin-community/tram", version = "0.3.0", features = [] }
+```
+
+### Individual Optional Features
+- `smart-http`: `SmartHttpTramHandler` & `SmartHttpAdapter` (`dep_smart_http`)
+- `validator`: JSON payload validation middleware + PRC GB 11643 / GB 32100 rules (`dep_validator`)
+- `captcha`: Stateless HMAC-SHA256 text/math/slider anti-bot middleware + `ReplayCache` (`dep_captcha`)
+- `authz`: Multi-tenant RBAC/ABAC/ReBAC Casbin-style policy middleware (`dep_authz`)
+- `webhook`: Standard Webhooks 1.0 HMAC-SHA256 dispatch + SSRF guard + inbound verify (`dep_webhook`)
+- `queue`: `JobBroker` DIP background queue adapter with `UniqueKey` dedup & DLQ (`dep_queue`)
+- `i18n`: RFC 9110 `Accept-Language` BCP-47 locale negotiation middleware (`dep_i18n`)
+- `report`: XLSX (formula-safe) / PDF / HTML / Table report export helpers (`dep_report`, `dep_xlsx`, `dep_pdf_gen`, `dep_chart`)
+- `db-lindb`, `db-postgres`, `db-mysql`, `db-sqlite`, `orm`
+- `views-html`, `views-loom`, `openapi`, `ui-api`, `auth-basic`, `audit`
+- `redis`, `s3`, `otel`, `ck`, `jobs`, `mcp`, `kb`, `ai`, `ai-llama`, `ai-onnx`, `ws`, `smtp`, `micro`
+- `mlps3`, `gm-tlcp`, `pqc-hybrid`
+
+## 6-Layer Acyclic Module Map
+
+Import high-frequency structs/enums from `tram`, and import **DIP traits explicitly** from their owning subpackage (Lin does not re-export traits through root facades):
+
+| Layer | Import | Key Exports |
+| :--- | :--- | :--- |
+| Root | `import tram` | `VERSION`, `Version()`, `TramApp`, `TramConfig`, `TramError`, `ProblemDetail`, `RouteMeta`, `TramRequest`, `TramResponse`, `SmartHttpAdapter`, `StdHttpAdapter`, `StandardProfile`, `StatelessTokenCodec`, `PolicyEngine`, `AuditChain`, `InstallWizard` |
+| 1. Core | `import tram.core as tcore` | `TramError`, `TramErrorKind`, `FieldError`, `ProblemDetail`, `AppEnv`, `UiMode`, `CryptoProfileKind`, `DbDriverKind`, `TramConfig`, `Principal`, `ClientPlatform`, `ClientMeta`, `TrustedProxyResolver`, `RequestContext` (trait), `TramRequestContext`, `RecordMeta`, `AppendOnlyMeta`, `OptionalColumnFlags`, `NewRecordMeta()`, `BaseColumnsSql()`, `OptionalColumnsSql()`, `BaseIndexesSql()`, `UniqueActiveIndexSql()`, `RedactSqlLiterals()`, `ZeroizeBytes()` |
+| 2. Security | `import tram.security as tsec` | `CryptoProfile` (trait), `StandardProfile`, `AuthTrack`, `RefreshPair`, `SessionTokenCodec` (trait), `StatelessTokenCodec`, `PasswordPolicy`, `AuthResult`, `AuthenticateDualTrack()`, `ExtractBearerToken()`, `ExtractCookieValue()`, `FormatSessionCookie()`, `VerifyBrowserCsrf()`, `TicketStore`, `LoginLockoutGuard`, `PolicyDecision`, `PolicyEngine`, `AssertThreeOfficerSeparation()`, `AuthorizeThreeOfficerAction()`, `ROLE_SYSADMIN`, `ROLE_SECADMIN`, `ROLE_AUDITOR`, `AuditEvent`, `AuditRecord`, `AuditReceipt`, `AuditVerifyReport`, `AuditSink` (trait), `AuditChain` |
+| 3. Data | `import tram.data as tdata` | `RateDecision`, `StateStore` / `CacheStore` / `RateLimitStore` (traits), `InMemoryStateStore`, `IdempotencyStore`, `JobEnvelope`, `OutboxRecord`, `DeadLetterRecord`, `JobQueue` (trait), `TransactionalOutbox`, `OutboxTableDdl()`, `OutboxDlqTableDdl()`, `BucketRule`, `ObjectStorage` (trait), `LocalObjectStorage`, `StorageRegistry` |
+| 4. Web | `import tram.web as tweb` | `TramApp`, `RouteMeta`, `CursorPage[T]`, `ClampCursorLimit()`, `EncodeCursor()`, `DecodeCursor()`, `LifecycleState`, `TramRequest`, `TramResponse`, `TramHandler`, `TramMiddleware`, `ComposeTramMiddlewares()`, `InstallRouteHandler` (trait), `ApiSchemaSpec`, `SchemaFieldSpec`, `ErrorCodeSpec`, `ApiDocsConfig`, `DefaultErrorCodes()`, `DefaultSecurityHeaders()`, `GenerateCspNonce()`, `FormatSseFrame()`, `SseHeartbeatFrame()`, `RenderDevToolbar()`, `GenerateTsTypes()`, `GenerateTsClient()`, `GenerateAdapter()`, `SdkAdapterKind`, `SmartHttpTramHandler`, `SmartHttpAdapter`, `SmartHttpAdapterConfig`, `SmartHttpTlsHookConfig`, `SmartHttpTlcpHookConfig`, `StdHttpAdapter`, `StdHttpServerOptions` |
+| 5. Install | `import tram.install as tinst` | `InstallLockStore` (trait), `InstallDbAdapter` (trait), `InstallWizardConfig`, `InstallWizard`, `InstallLockRecord`, `InstallLockStatus`, `InstallMigrationReport`, `MemoryInstallLockStore`, `EmbeddedInstallDbAdapter`, `FileInstallLockStore` (`HAS_FS`), `DirInstallDbAdapter` (`HAS_FS`) |
+| 6. Features | `import tram.features as tfeat` | Opt-in adapters (zero bytes when off): `ValidationMiddleware()`, `ValidateJsonPayload()`, `ValidatePrcIdentityJson()`, `JsonStringField()`, `CaptchaGuard`, `PolicyAuthBridge`, `WebhookHook`, `JobQueueAdapter`, `I18nMiddleware()`, `ParseAcceptLanguageHeader()`, `ResolveAcceptLanguage()`, `TranslateForContext()`, `TranslatePluralForContext()`, `SanitizeSpreadsheetCell()`, `ExportTableXlsx()`, `ExportTablePdf()`, `ClickHouseAuditSink`, `TramOtelBridge`, `TramAiProvider`, `PqcHybridProfile`, `PqcTlsConfig` |
+
+## Built-In Operational & Developer Endpoints
+
+- `GET /healthz` — Zero-context fast-path liveness probe (`{"status":"ok","version":"0.3.0"}`).
+- `GET /readyz` — Zero-context fast-path readiness probe (`200 {"status":"ready"}` or `503 {"status":"starting|draining|stopped"}`).
+- `GET /metrics` — Prometheus text exposition (`tram_http_requests_total`, `tram_http_inflight_requests`).
+- `GET /openapi.json` — Deterministic OpenAPI 3.1.0 JSON including registered `components.schemas` & error catalog.
+- `GET /_docs` — Zero-CDN interactive API docs UI with strict CSP `nonce` (prod default `404`; opt-in enforces admin role).
+- `GET /_install`, `POST /_install/{check,test-db,configure,migrate,finish}` — 5-layer hardened installer (permanent `404` fuse after signed `install.lock`).
+- `GET /api/v1/meta/client` — Normalized client platform/version & auth-track capabilities.
+
+## CLI Commands (`tram`)
+
+```text
+tram version
+tram new <app> [--preset starter|pro|gov-pqc] [--ui html|api|spa] [--db lindb|postgres|mysql|sqlite]
+tram g module <name> [--fields col:type,...]
+tram db <check-rolling|status|migrate> [dir]
+tram sdk gen --lang ts [--adapter fetch|uni|taro]
+tram add k8s [--out deploy/k8s]
+tram introspect --json [dir]
+tram check --strict [--target server|wasm] [dir]
+tram compliance check --profile mlps3 [--format json|sarif]
+tram docs gen [dir] [--out docs/generated] [--check]
+```
+
+## Copy-Paste Recipes
+
+### 1. Minimal Starter App & Sans-IO Dispatch
+
+```lin
+import tram.core as tcore
+import tram.web as tweb
+
+fun Main() {
+	let app = tweb.TramApp.New(tcore.TramConfig.Default())
+	if let .Ok(a) = app {
+		_ = a.RegisterRoute(tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/hello"
+			moduleName: "greet"
+			handlerName: "greet.Hello"
+			policyName: ""
+			isPublic: true
+			publicReason: "public greeting"
+		}) { ctx, _body =>
+			.Ok(tweb.TramResponse{
+				status: 200
+				contentType: "application/json; charset=utf-8"
+				headers: tweb.DefaultSecurityHeaders("", false)
+				body: #"{"hello":"tram","trace_id":""# + ctx.TraceId() + "\"}"
+			})
+		}
+		a.MarkReady()
+		let resp = a.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/hello" })
+		Println(resp.status.ToString() + " " + resp.body)
+	}
+}
+```
+
+### 2. High-Throughput `SmartHttpAdapter`
+
+```lin
+import tram.core as tcore
+import tram.web as tweb
+
+fun Serve(app: tweb.TramApp) -> Unit ! tcore.TramError {
+	var adapter = try tweb.SmartHttpAdapter.New(app, tweb.SmartHttpAdapterConfig.Default())
+	if let .Err(e) = adapter.Listen("0.0.0.0", 8080u16) {
+		return .Err(tcore.TramError.Internal("LISTEN_FAILED", e.ToString()))
+	}
+	_ = adapter.Serve()
+	.Ok(.())
+}
+```
+
+### 3. Mutation Route with Policy & OpenAPI Schema (`TRAM001`)
+
+```lin
+import tram.core as tcore
+import tram.web as tweb
+
+fun RegisterItemCreate(app: tweb.TramApp) -> Unit ! tcore.TramError {
+	try app.RegisterSchema(tweb.ApiSchemaSpec{
+		name: "CreateItemReq"
+		fields: [tweb.SchemaFieldSpec{ name: "title"; fieldType: "string"; required: true }]
+	})
+	try app.RegisterRoute(tweb.RouteMeta{
+		method: "POST"
+		path: "/api/v1/items"
+		moduleName: "items"
+		handlerName: "items.Create"
+		policyName: "ItemsPolicy.CanCreate"
+		idempotent: true
+		requestSchema: "CreateItemReq"
+	}) { ctx, body =>
+		let _ = ctx.Actor()
+		.Ok(tweb.TramResponse{
+			status: 201
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"bytes":"# + body.Len().ToString() + "}"
+		})
+	}
+	.Ok(.())
+}
+```
+
+### 4. LEGO Validation Middleware (`--features validator`)
+
+```lin
+import tram.features as tfeat
+import tram.web as tweb
+
+let validateMw: tweb.TramMiddleware = tfeat.ValidationMiddleware { obj, var v =>
+	v.Email("email", tfeat.JsonStringField(obj, "email"))
+	v.CnMobile("mobile", tfeat.JsonStringField(obj, "mobile"))
+	v.CnResidentId18("resident_id", tfeat.JsonStringField(obj, "resident_id"))
+	v.CnUscc18("uscc", tfeat.JsonStringField(obj, "uscc"))
+}
+```
+
+## Static Guardrails (`TRAM001`–`TRAM010`)
+
+- `TRAM001`: Mutation routes (`POST`/`PUT`/`PATCH`/`DELETE`) MUST declare `policyName`, or explicit `isPublic: true` + non-empty `publicReason` (enforced at runtime in `RegisterRoute` and statically in `tram check --strict`).
+- `TRAM002`: Dynamic SQL string concatenation/interpolation in `.Query()` / `.Exec()` is forbidden; use parameterized `sql_builder`.
+- `TRAM003`: Cross-module isolation & tenant scoping guardrails.
+- `TRAM004`: Potential N+1 DB queries inside `for` loops are flagged.
+- `TRAM005`: Each vertical-slice module under `app/modules/<mod>/` requires all 8 mandatory security regression tests without `@Suppress`.
+- `TRAM006`: Runtime `tram.toml` MUST stay external (never `@Embed`-compiled); hardcoded default credentials are forbidden.
+- `TRAM007`: Strict layering inside `app/modules/<mod>/` (`handler.lin` must not import `db` or call `*Repo`; use `TramLogger` instead of raw `Print`/`Println`).
+- `TRAM008`: Allowed vertical-slice files (`model`, `schema`, `policy`, `repo`, `service`, `handler`, `jobs`, `<mod>_test.lin`, `README.md`), paired `NNNN_name.{up,down}.sql` migrations, and no catch-all `utils`/`common`/`helpers`/`misc`/`temp` directories.
+- `TRAM009`: Pure `model.lin`/`schema.lin`, no cross-module `*Repo` access in `service.lin`, and no raw `model.lin` entity returns in `handler.lin`.
+- `TRAM010`: Lowercase `snake_case` module dirs, naming suffixes (`*Service`, `*Repo`, `*Req|Query|Resp|Dto|Item`, `Can*|Authorize*|Require*` in `policy.lin`), and file/handler line ceilings (`--max-file-lines`, `--max-handler-lines`).
+
+## Key Gotchas
+
+- Lin uses `def Type { ... }` and `def Type: Trait { ... }` (not `impl`), `for cond { ... }` (not `while`), prefix `try expr` (not postfix `?`), and `;` or newlines between struct fields.
+- DIP traits (`RequestContext`, `SessionTokenCodec`, `CryptoProfile`, `AuditSink`, `StateStore`, `JobQueue`, `InstallLockStore`, `InstallDbAdapter`) must be imported from their owning subpackage (`tram.core`, `tram.security`, `tram.data`, `tram.install`).
+- Prefer `SmartHttpAdapter` (`maxKeepAliveRequests = 0`, unlimited keep-alive, zero-delay flush) for high-throughput HTTP/1.1 production servers.
+- Do not call `tram` internals directly in `TRAM`-checked apps; run `tram check --strict` and `tram docs gen --check` in CI.

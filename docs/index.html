@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>tram 0.3.0 · AI-native full-stack web framework for Lin</title>
+  <meta name="description" content="AI-native, stateless-first full-stack web framework for Lin >=0.22.0 with smart-http HTTP/1.1 unification, opt-in LEGO adapters, hardened /_install wizard, zero-CDN /_docs OpenAPI 3.1 UI, and TRAM001-TRAM010 static guardrails.">
+  <link rel="icon" type="image/svg+xml" href="assets/tram.svg">
+  <script>
+    const root = document.documentElement;
+    root.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    try {
+      const saved = localStorage.getItem("tram-doc-theme");
+      if (saved === "light" || saved === "dark") root.dataset.theme = saved;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5m7 0h7"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#builder" data-i18n="nav.skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="26" height="24" viewBox="0 0 40 36" fill="none">
+            <rect x="3" y="4" width="34" height="23" rx="6" fill="currentColor" opacity="0.14" stroke="currentColor" stroke-width="2.4"/>
+            <rect x="8" y="9" width="24" height="10" rx="2.5" stroke="currentColor" stroke-width="2"/>
+            <circle cx="12" cy="23" r="1.8" fill="currentColor"/>
+            <circle cx="28" cy="23" r="1.8" fill="currentColor"/>
+            <path d="M11 27l-3.5 5M29 27l3.5 5M12 31h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M16 4V2h8v2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span>tram</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#builder" data-i18n="nav.builder">Presets</a>
+        <a href="#guides" data-i18n="nav.guides">Guides</a>
+        <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
+        <a href="#guardrails" data-i18n="nav.guardrails">Guardrails</a>
+        <a href="#architecture" data-i18n="nav.arch">Architecture</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="lang-btn" id="langBtn" type="button" aria-label="Switch language">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span id="langLabel">中文</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/tram" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="hero-grid-bg" aria-hidden="true"></div>
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill accent">v0.3.0</span>
+            <span class="pill" data-i18n="hero.badge">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1 data-i18n="hero.title">Ship stateless, high-throughput web services in Lin.</h1>
+          <p class="hero-lead" data-i18n="hero.lead">
+            AI-native full-stack web framework uniting smart-http (159k p=1 / 264k p=16 RPS on 23 MB RSS), opt-in LEGO adapters, hardened /_install setup, zero-CDN /_docs OpenAPI 3.1 UI, and TRAM001-TRAM010 static guardrails.
+          </p>
+          <div class="hero-actions">
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/tram">
+              <span class="prompt">$</span>
+              <code>lin add lin-community/tram</code>
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+            </button>
+            <a class="btn primary" href="#builder">
+              <span data-i18n="hero.cta">Configure preset</span>
+              <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+            </a>
+          </div>
+          <div class="quick-stats">
+            <div class="stat">
+              <strong>159,176</strong>
+              <span data-i18n="stat.p1">RPS (p=1 Keep-Alive)</span>
+            </div>
+            <div class="stat">
+              <strong>264,269</strong>
+              <span data-i18n="stat.p16">RPS (p=16 Pipelined)</span>
+            </div>
+            <div class="stat">
+              <strong>23.0 MB</strong>
+              <span data-i18n="stat.rss">RSS at peak p=1</span>
+            </div>
+            <div class="stat">
+              <strong>0</strong>
+              <span data-i18n="stat.cycles">DAG cycles (6 layers)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-card">
+          <div class="card-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span data-i18n="hero.termTitle">Quick Start</span>
+            <button class="copy-mini" type="button" data-copy-target="#quickStartCode" data-i18n="common.copy">Copy</button>
+          </div>
+          <pre id="quickStartCode"><code><span class="c"># 1. Add tram to an existing Lin project</span>
+lin add lin-community/tram
+
+<span class="c"># 2. Or scaffold a vertical-slice app</span>
+tram new my-app --preset starter --ui html --db lindb
+cd my-app
+
+<span class="c"># 3. Generate a module with 8 security tests</span>
+tram g module orders --fields code:string,amount:i64
+
+<span class="c"># 4. Run static guardrails &amp; rolling DB checks</span>
+tram check --strict
+tram db check-rolling
+tram docs gen --check</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="highlights" class="section">
+      <div class="container">
+        <div class="feature-grid">
+          <article class="feature-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+            <h3 data-i18n="hl.1.title">smart-http Fast Path</h3>
+            <p data-i18n="hl.1.desc">SmartHttpAdapter bridges TramApp routes onto smart-http with unlimited keep-alive (ka=0), pooled RequestCtx isolation, and zero-context /healthz &amp; /readyz probe bypass.</p>
+          </article>
+          <article class="feature-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3 data-i18n="hl.2.title">Opt-In LEGO Adapters</h3>
+            <p data-i18n="hl.2.desc">Zero bloat in core. Enable validator, captcha, authz, webhook, queue, i18n, and report only when needed with --features lego or individual feature flags.</p>
+          </article>
+          <article class="feature-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-shield"></use></svg></div>
+            <h3 data-i18n="hl.3.title">Security by Construction</h3>
+            <p data-i18n="hl.3.desc">Default-deny policy engine, MLPS3 Three-Officer separation, dual-track Cookie+CSRF / Bearer+Refresh auth, tamper-evident AuditChain, and TRAM001-TRAM010 checks.</p>
+          </article>
+          <article class="feature-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-code"></use></svg></div>
+            <h3 data-i18n="hl.4.title">Zero-CDN Tooling &amp; SDKs</h3>
+            <p data-i18n="hl.4.desc">Built-in 5-layer hardened /_install wizard, interactive /_docs OpenAPI 3.1 UI with strict CSP nonce, and zero-dependency TypeScript SDK generation (fetch | uni | taro).</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="builder" class="section alternate">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="builder.title">Interactive Preset &amp; Feature Builder</h2>
+            <p class="section-sub" data-i18n="builder.sub">Select a preset and toggle optional LEGO or infrastructure adapters to generate your exact lin.toml dependency block.</p>
+          </div>
+          <button class="btn secondary" id="resetBuilderBtn" type="button" data-i18n="builder.reset">Reset defaults</button>
+        </div>
+
+        <div class="builder-layout">
+          <div class="builder-controls">
+            <div class="control-group">
+              <div class="group-label" data-i18n="builder.presetLabel">1. Base Preset</div>
+              <div class="preset-grid" id="presetButtons" role="radiogroup" aria-label="Base preset">
+                <button type="button" class="preset-btn active" data-preset="starter">
+                  <strong>starter</strong>
+                  <span data-i18n="preset.starter">smart-http, DB, ORM, HTML/Loom, OpenAPI, Auth, Audit</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="pro">
+                  <strong>pro</strong>
+                  <span data-i18n="preset.pro">starter + lego + Redis, S3, OTel, CK, Jobs, AI, MCP, WS, Micro</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="gov-pqc">
+                  <strong>gov-pqc</strong>
+                  <span data-i18n="preset.gov">starter + MLPS3, GM/T 0024 SM2 TLCP, PQC-hybrid TLS 1.3</span>
+                </button>
+                <button type="button" class="preset-btn" data-preset="minimal">
+                  <strong>minimal</strong>
+                  <span data-i18n="preset.minimal">Zero optional deps (core, security, data, web, install)</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="group-label" data-i18n="builder.legoLabel">2. Optional LEGO &amp; Infrastructure Features</div>
+              <div class="chip-grid" id="featureChips"></div>
+            </div>
+          </div>
+
+          <div class="builder-output">
+            <div class="code-panel">
+              <div class="card-head">
+                <span class="mono-label">lin.toml</span>
+                <button class="copy-mini" id="copyTomlBtn" type="button" data-copy-target="#tomlOutput" data-i18n="common.copy">Copy</button>
+              </div>
+              <pre id="tomlOutput"><code></code></pre>
+            </div>
+            <div class="code-panel compact">
+              <div class="card-head">
+                <span class="mono-label" data-i18n="builder.checkLabel">Verify command</span>
+                <button class="copy-mini" type="button" data-copy-target="#checkCmdOutput" data-i18n="common.copy">Copy</button>
+              </div>
+              <pre id="checkCmdOutput"><code></code></pre>
+            </div>
+            <div class="builder-meta">
+              <span id="featureSummary"></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="guides" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="guides.title">Core Developer Guides</h2>
+            <p class="section-sub" data-i18n="guides.sub">Real, verified API snippets drawn directly from tram/src/ and runnable examples/.</p>
+          </div>
+        </div>
+
+        <div class="guide-tabs" id="guideTabs" role="tablist" aria-label="Core guides">
+          <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-guide="routing" data-i18n="guide.routing">Routing &amp; Middleware</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-guide="adapters" data-i18n="guide.adapters">SmartHttp vs StdHttp</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-guide="auth" data-i18n="guide.auth">Auth &amp; Policy</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-guide="data" data-i18n="guide.data">DB &amp; Outbox</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-guide="install" data-i18n="guide.install">/_install Wizard</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-guide="docs" data-i18n="guide.docs">/_docs &amp; TS SDK</button>
+        </div>
+
+        <div class="guide-panel">
+          <div class="guide-text">
+            <h3 id="guideHeading"></h3>
+            <p id="guideDesc"></p>
+            <ul id="guidePoints" class="guide-list"></ul>
+            <p class="guide-source" id="guideSource"></p>
+          </div>
+          <div class="code-panel">
+            <div class="card-head">
+              <span class="mono-label" id="guideFile">example.lin</span>
+              <button class="copy-mini" type="button" data-copy-target="#guideCode" data-i18n="common.copy">Copy</button>
+            </div>
+            <pre id="guideCode"><code></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="section alternate">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="bench.title">Verified HTTP Throughput &amp; RSS</h2>
+            <p class="section-sub" data-i18n="bench.sub">Apple M6 (12 cores, 32 GiB RAM, macOS), LIN_MAXPROCS=8, -t 4 -c 64, 3 &times; 2 s trials, 0 errors on smart-http stacks.</p>
+          </div>
+          <div class="segmented" role="group" aria-label="Pipeline profile">
+            <button type="button" class="seg-btn active" data-profile="p1" id="profP1">p=1 Keep-Alive</button>
+            <button type="button" class="seg-btn" data-profile="p16" id="profP16">p=16 Pipelined</button>
+          </div>
+        </div>
+
+        <div class="bench-layout">
+          <div class="bench-bars" id="benchBars"></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-i18n="bench.col.server">Server / Endpoint</th>
+                  <th class="num" data-i18n="bench.col.rps">Median RPS</th>
+                  <th class="num" data-i18n="bench.col.p99">P99 Latency</th>
+                  <th class="num" data-i18n="bench.col.rss">RSS</th>
+                  <th class="num" data-i18n="bench.col.err">Errors</th>
+                </tr>
+              </thead>
+              <tbody id="benchRows"></tbody>
+            </table>
+          </div>
+        </div>
+        <p class="bench-note" data-i18n="bench.note">
+          tram v0.3 SmartHttpAdapter (/healthz, 511 B JSON + 5 security headers) delivers +89.0% RPS (p=1), 7.2&times; lower P99 latency, and 10.7&times; lower RSS compared to tram v0.2 baseline.
+        </p>
+      </div>
+    </section>
+
+    <section id="guardrails" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="guard.title">Static Guardrails (TRAM001-TRAM010)</h2>
+            <p class="section-sub" data-i18n="guard.sub">Enforced by tram check --strict [--target server|wasm] and RegisterRoute runtime assertions.</p>
+          </div>
+          <span class="pill">tram check --strict</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th data-i18n="guard.col.rule">Rule</th>
+                <th data-i18n="guard.col.scope">Scope</th>
+                <th data-i18n="guard.col.desc">Enforcement</th>
+              </tr>
+            </thead>
+            <tbody id="guardRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture" class="section alternate">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="arch.title">6-Layer Acyclic Subpackage DAG</h2>
+            <p class="section-sub" data-i18n="arch.sub">Zero circular dependencies. Import high-frequency types from tram and DIP traits directly from their owning layer.</p>
+          </div>
+        </div>
+        <div class="dag-grid" id="dagGrid"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <strong>tram 0.3.0</strong>
+        <span data-i18n="footer.copy">Apache-2.0 &middot; Built for Lin &ge; 0.22.0</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/lin-community/tram" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/lin-community/tram/tree/main/examples" target="_blank" rel="noopener noreferrer" data-i18n="footer.examples">Examples</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="index.js"></script>
+</body>
+</html>
