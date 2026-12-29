@@ -1,5 +1,10 @@
 [English](README.md) | 简体中文
 
+> [!IMPORTANT]
+> **`tram` 已更名并由 [`lin-community/arbor`](https://github.com/lin-community/arbor) 继任。**
+> 请将新项目与现有项目迁移至 `arbor` —— 文档：https://lin-community.github.io/arbor/
+> 本仓库 `tram 0.3.0` 将作为冻结归档长期保留。
+
 # tram
 
 **[开发者门户](docs/index.html)** · **[示例项目](examples/)** · **[AI 参考 (`llms.txt`)](llms.txt)**

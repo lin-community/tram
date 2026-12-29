@@ -1,5 +1,10 @@
 English | [简体中文](README.zh-CN.md)
 
+> [!IMPORTANT]
+> **`tram` has been renamed and succeeded by [`lin-community/arbor`](https://github.com/lin-community/arbor).**
+> Please migrate new and existing projects to `arbor` — Docs: https://lin-community.github.io/arbor/
+> `tram 0.3.0` remains preserved here as a frozen archive.
+
 # tram
 
 **[Developer Site](docs/index.html)** · **[Examples](examples/)** · **[LLM Reference (`llms.txt`)](llms.txt)**
