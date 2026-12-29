@@ -1,0 +1,194 @@
+//! Opt-in stateless signed anti-bot captcha middleware (`--features captcha`) powered by `dep_captcha`.
+//!
+//! Issues and verifies HMAC-SHA256 signed text, math, and slider puzzle tokens with constant-time
+//! comparison, TTL enforcement, and thread-safe bounded `ReplayCache` anti-replay protection.
+
+@file:When(BuildTarget.Feature("captcha"))
+
+import dep_captcha as captcha
+import std.strings
+import tram.core as tcore
+import tram.web as tweb
+
+struct CaptchaGuardState {
+	secret: List[U8]
+	ttlSec: I64
+	replayCache: captcha.ReplayCache
+}
+
+/// Thread-safe anti-bot challenge issuer & verifier backed by `captcha` HMAC-SHA256 tokens and `ReplayCache`.
+pub struct CaptchaGuard {
+	state: ^CaptchaGuardState
+	lock: tcore.TramLock
+}
+
+fun MapCaptchaErr(err: captcha.CaptchaError) -> tcore.TramError {
+	match err.kind {
+		.InvalidKey => tcore.TramError.InvalidConfig("CAPTCHA_INVALID_KEY", err.ToString())
+		.InvalidToken => tcore.TramError.BadRequest("CAPTCHA_INVALID_TOKEN", err.ToString())
+		.InvalidSignature => tcore.TramError.BadRequest("CAPTCHA_INVALID_SIGNATURE", err.ToString())
+		.Expired => tcore.TramError.BadRequest("CAPTCHA_EXPIRED", err.ToString())
+		.ReplayDetected => tcore.TramError.BadRequest("CAPTCHA_REPLAY", err.ToString())
+		.WrongAnswer => tcore.TramError.BadRequest("CAPTCHA_WRONG_ANSWER", err.ToString())
+		.EncodeFailed => tcore.TramError.Internal("CAPTCHA_ENCODE_FAILED", err.ToString())
+		.RngFailed => tcore.TramError.Internal("CAPTCHA_RNG_FAILED", err.ToString())
+	}
+}
+
+def CaptchaGuard {
+	/// Creates a `CaptchaGuard` with an HMAC signing secret (`>= 16` bytes), bounded replay cache, and TTL.
+	pub fun New(secret: Slice[U8], maxReplayEntries: I64, ttlSec: I64) -> CaptchaGuard ! tcore.TramError {
+		if secret.Len() < 16 {
+			return .Err(tcore.TramError.InvalidConfig("CAPTCHA_WEAK_SECRET", "tram: captcha HMAC secret must be at least 16 bytes"))
+		}
+		let effTtl = if ttlSec > 0 {
+			ttlSec
+		} else {
+			captcha.DEFAULT_TTL_SECONDS
+		}
+		let cache = if maxReplayEntries > 0 {
+			captcha.ReplayCache.New(maxReplayEntries)
+		} else {
+			captcha.ReplayCache.Default()
+		}
+		let st = box CaptchaGuardState{ secret: tcore.CloneSlice(secret); ttlSec: effTtl; replayCache: cache }
+		.Ok(CaptchaGuard{ state: st; lock: tcore.NewTramLock() })
+	}
+
+	/// Explicitly zeroizes the stored HMAC secret bytes.
+	pub fun Close(self) {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		tcore.ZeroizeBytes((*self.state).secret)
+		tcore.UnlockTram(lock)
+	}
+
+	/// Issues a stateless HMAC-SHA256 signed text captcha token at `nowSec`.
+	pub fun IssueTextTokenAt(self, answer: String, nowSec: I64) -> captcha.CreatedToken ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let sec = (*self.state).secret.AsSlice()
+		let ttl = (*self.state).ttlSec
+		let res = captcha.CreateTextToken(sec, answer, nowSec, ttl)
+		tcore.UnlockTram(lock)
+		match res {
+			.Ok(tok) => .Ok(tok)
+			.Err(e) => .Err(MapCaptchaErr(e))
+		}
+	}
+
+	/// Issues a stateless HMAC-SHA256 signed arithmetic math captcha token at `nowSec`.
+	pub fun IssueMathTokenAt(self, answer: I64, nowSec: I64) -> captcha.CreatedToken ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let sec = (*self.state).secret.AsSlice()
+		let ttl = (*self.state).ttlSec
+		let res = captcha.CreateMathToken(sec, answer, nowSec, ttl)
+		tcore.UnlockTram(lock)
+		match res {
+			.Ok(tok) => .Ok(tok)
+			.Err(e) => .Err(MapCaptchaErr(e))
+		}
+	}
+
+	/// Issues a stateless HMAC-SHA256 signed slider puzzle token at `nowSec`.
+	pub fun IssueSliderTokenAt(
+		self,
+		targetX: I64,
+		tolerancePx: I64,
+		nowSec: I64,
+	) -> captcha.CreatedToken ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let sec = (*self.state).secret.AsSlice()
+		let ttl = (*self.state).ttlSec
+		let res = captcha.CreateSliderToken(sec, targetX, tolerancePx, nowSec, ttl)
+		tcore.UnlockTram(lock)
+		match res {
+			.Ok(tok) => .Ok(tok)
+			.Err(e) => .Err(MapCaptchaErr(e))
+		}
+	}
+
+	/// Verifies a signed text captcha answer with constant-time MAC & one-time replay rejection.
+	pub fun VerifyTextAt(self, token: String, userAnswer: String, nowSec: I64) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		var cache = (*self.state).replayCache
+		let res = captcha.VerifyText((*self.state).secret.AsSlice(), token, userAnswer, nowSec, var cache)
+		(*self.state).replayCache = cache
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapCaptchaErr(e))
+		}
+	}
+
+	/// Verifies a signed math captcha answer with constant-time MAC & one-time replay rejection.
+	pub fun VerifyMathAt(self, token: String, userAnswer: String, nowSec: I64) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		var cache = (*self.state).replayCache
+		let res = captcha.VerifyMath((*self.state).secret.AsSlice(), token, userAnswer, nowSec, var cache)
+		(*self.state).replayCache = cache
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapCaptchaErr(e))
+		}
+	}
+
+	/// Verifies a signed slider puzzle X offset within tolerance with one-time replay rejection.
+	pub fun VerifySliderAt(self, token: String, userX: I64, nowSec: I64) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		var cache = (*self.state).replayCache
+		let res = captcha.VerifySlider((*self.state).secret.AsSlice(), token, userX, nowSec, var cache)
+		(*self.state).replayCache = cache
+		match res {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapCaptchaErr(e))
+		}
+	}
+
+	/// Anti-bot `TramMiddleware` verifying `X-Captcha-Token` and `X-Captcha-Answer` headers
+	/// (or custom header names) before allowing the downstream handler to execute.
+	pub fun TextChallengeMiddleware(
+		self,
+		tokenHeader: String,
+		answerHeader: String,
+		nowSecFn: () -> I64,
+	) -> tweb.TramMiddleware {
+		let tokHdr = if tokenHeader.Trim().Len() > 0 {
+			tokenHeader.Trim()
+		} else {
+			"X-Captcha-Token"
+		}
+		let ansHdr = if answerHeader.Trim().Len() > 0 {
+			answerHeader.Trim()
+		} else {
+			"X-Captcha-Answer"
+		}
+		(next: tweb.TramHandler) => {
+			(ctx: dyn tcore.RequestContext, body: String) => {
+				let tok = match ctx.Header(tokHdr) {
+					.Some(v) => v.Trim()
+					.None => return .Err(tcore.TramError.BadRequest("CAPTCHA_REQUIRED", "tram: missing " + tokHdr + " header"))
+				}
+				let ans = match ctx.Header(ansHdr) {
+					.Some(v) => v.Trim()
+					.None => return .Err(tcore.TramError.BadRequest("CAPTCHA_ANSWER_REQUIRED", "tram: missing " + ansHdr + " header"))
+				}
+				try self.VerifyTextAt(tok, ans, nowSecFn())
+				next(ctx, body)
+			}
+		}
+	}
+}

@@ -1,0 +1,37 @@
+//! TLS 1.3 / PQC-hybrid (`X25519MLKEM768`) config hook bridging `PqcTlsConfig` (`dep_tls`)
+//! onto `tram.web.SmartHttpAdapter` (`--features smart-http,pqc-hybrid`).
+
+@file:When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET && BuildTarget.Feature("pqc-hybrid"))
+
+import tram.core as tcore
+import tram.web as tweb
+
+/// Validates `pqcCfg` (`enablePostQuantum = true`) against `certPem` / `ed25519KeyPem` via `dep_tls`
+/// and produces a fail-closed `SmartHttpTlsHookConfig` ready for `SmartHttpAdapter.WithTlsHook`.
+pub fun BuildSmartHttpPqcTlsHook(
+	pqcCfg: PqcTlsConfig,
+	certPem: String,
+	ed25519KeyPem: String,
+) -> tweb.SmartHttpTlsHookConfig ! tcore.TramError {
+	_ = try pqcCfg.BuildServerConfig(certPem, ed25519KeyPem)
+	.Ok(tweb.SmartHttpTlsHookConfig{
+		certPem: certPem
+		keyPem: ed25519KeyPem
+		requireClientAuth: false
+		clientCaPems: []
+		enablePostQuantum: pqcCfg.enablePostQuantum
+		alpnProtocols: pqcCfg.alpnProtocols
+	})
+}
+
+/// Validates and attaches a `PqcTlsConfig` hook onto `adapter` (with optional server customizer).
+pub fun AttachPqcTlsToSmartHttp(
+	adapter: tweb.SmartHttpAdapter,
+	pqcCfg: PqcTlsConfig,
+	certPem: String,
+	ed25519KeyPem: String,
+	customizer: ?tweb.SmartHttpServerCustomizer,
+) -> tweb.SmartHttpAdapter ! tcore.TramError {
+	let hook = try BuildSmartHttpPqcTlsHook(pqcCfg, certPem, ed25519KeyPem)
+	adapter.WithTlsHook(hook, customizer)
+}

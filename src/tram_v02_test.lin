@@ -605,7 +605,7 @@ fun TestExternalTomlEscapingAndPathValidation(t: ^testing.Test) {
 	let escaped = tinst.EscapeTomlString("my\"app\n[injected]")
 	t.Equal(escaped.Contains("\n"), false, "newline escaped in TOML string")
 	t.Equal(escaped.Contains(#"\""#), true, "quote escaped in TOML string")
-	t.Equal(tcore.VERSION, "0.2.0", "tram VERSION bumped to 0.2.0")
+	t.Equal(tcore.VERSION, "0.3.0", "tram VERSION bumped to 0.3.0")
 
 	// Verify #795 hardening:
 	// 1. Production InstallWizard fails closed when lockSigningKey / TRAM_INSTALL_LOCK_KEY is missing or < 16 bytes.

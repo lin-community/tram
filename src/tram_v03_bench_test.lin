@@ -1,0 +1,45 @@
+//! Fast microbenchmarks for v0.3.0 `/healthz` fast-path bypass and `SmartHttpTramHandler`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.Feature("smart-http"))
+
+import dep_smart_http as smart_http
+import std.testing
+import std.time
+import tram.core as tcore
+import tram.web as tweb
+
+@Bench
+fun BenchTramHealthzFastPath(b: ^testing.Bench) {
+	let app = match tweb.TramApp.New(tcore.TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	app.MarkReady()
+	b.Iter { =>
+		match app.TryFastProbe("GET", "/healthz") {
+			.Some(resp) => b.Keep(resp.status)
+			.None => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchTramSmartHttpHealthzFastPath(b: ^testing.Bench) {
+	let app = match tweb.TramApp.New(tcore.TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	app.MarkReady()
+	let handler = match tweb.SmartHttpTramHandler.New(app, time.Duration.FromSeconds(5), .None, "", "") {
+		.Ok(h) => h
+		.Err(e) => panic e.ToString()
+	}
+	let pool = box smart_http.RequestCtxPool.New(4)
+	b.Iter { =>
+		var ctx = (*pool).Acquire()
+		ctx.SetRequestLine(.Get, "/healthz", "/healthz", "", .Http11)
+		handler.ServeHttp(var ctx)
+		b.Keep(ctx.StatusCode())
+		(*pool).Release(var ctx)
+	}
+}

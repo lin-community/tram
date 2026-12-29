@@ -1,0 +1,336 @@
+//! High-performance `SmartHttpAdapter` unifying `TramApp` onto `smart-http`'s `SmartHttpServer`.
+//!
+//! Enforces `maxKeepAliveRequests = 0` (unlimited keep-alive), zero-delay `p=1` flush & pipelined
+//! coalescing, `RequestCtxPool` zero-leak isolation, fast-path `/healthz` & `/readyz` bypass, and
+//! composable server customization hooks for TLS 1.3 / mTLS and optional SM2 TLCP dual-cert transport.
+
+@file:When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+
+import dep_smart_http as smart_http
+import std.time
+import tram.core as tcore
+import tram.security as tsec
+
+/// Customizer callback invoked when constructing the underlying `smart_http.SmartHttpServer`
+/// (e.g. `srv => srv.WithTls(tlsCfg)`, `srv => srv.WithTlcp(tlcpCfg)`, or upgrade/hijack hooks).
+pub type SmartHttpServerCustomizer = (smart_http.SmartHttpServer) -> smart_http.SmartHttpServer
+
+/// TLS 1.3 / mTLS / PQC-hybrid transport hook metadata attached to `SmartHttpAdapter`.
+pub struct SmartHttpTlsHookConfig {
+	pub certPem: String
+	pub keyPem: String
+	pub requireClientAuth: Bool = false
+	pub clientCaPems: List[String] = []
+	pub enablePostQuantum: Bool = false
+	pub alpnProtocols: List[String] = ["http/1.1"]
+}
+
+def SmartHttpTlsHookConfig {
+	/// Fail-closed validation ensuring PEM cert/key and mTLS trust anchors are configured.
+	pub fun Validate(self) -> Unit ! tcore.TramError {
+		if self.certPem.Len() == 0 || self.keyPem.Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig(
+				"SMART_HTTP_TLS_MISSING_KEY",
+				"tram: SmartHttpTlsHookConfig requires non-empty certPem and keyPem",
+			))
+		}
+		if self.requireClientAuth && self.clientCaPems.Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig(
+				"SMART_HTTP_MTLS_MISSING_CA",
+				"tram: mTLS requires at least one client CA PEM",
+			))
+		}
+		.Ok(.())
+	}
+}
+
+/// Optional GM/T 0024-2014 SM2 TLCP 1.1 dual-certificate transport hook metadata attached to `SmartHttpAdapter`.
+pub struct SmartHttpTlcpHookConfig {
+	pub signCertDer: List[U8]
+	pub signKey: List[U8]
+	pub encCertDer: List[U8]
+	pub encKey: List[U8]
+	pub requireClientAuth: Bool = false
+	pub clientCasDer: List[List[U8]] = []
+	pub enforceGcmSuite: Bool = true
+}
+
+def SmartHttpTlcpHookConfig {
+	/// Fail-closed validation enforcing distinct signing and encryption certificates/keys and 32-byte SM2 keys.
+	pub fun Validate(self) -> Unit ! tcore.TramError {
+		if self.signCertDer.Len() == 0 || self.encCertDer.Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig(
+				"SMART_HTTP_TLCP_MISSING_CERT",
+				"tram: TLCP requires both signing and encryption certificates",
+			))
+		}
+		if self.signKey.Len() != 32 || self.encKey.Len() != 32 {
+			return .Err(tcore.TramError.InvalidConfig(
+				"SMART_HTTP_TLCP_INVALID_KEY_LEN",
+				"tram: TLCP SM2 private keys must be 32 bytes",
+			))
+		}
+		if self.signCertDer.Len() == self.encCertDer.Len() {
+			var same = true
+			var i: I64 = 0
+			for i < self.signCertDer.Len() {
+				if self.signCertDer[i] != self.encCertDer[i] {
+					same = false
+					break
+				}
+				i += 1
+			}
+			if same {
+				return .Err(tcore.TramError.InvalidConfig(
+					"SMART_HTTP_TLCP_DUAL_CERT_IDENTICAL",
+					"tram: TLCP signing and encryption certs must be distinct",
+				))
+			}
+		}
+		if !self.enforceGcmSuite {
+			return .Err(tcore.TramError.InvalidConfig(
+				"SMART_HTTP_TLCP_GCM_REQUIRED",
+				"tram: TLCP hook requires ECC_SM4_GCM_SM3 (0xE053)",
+			))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for `SmartHttpAdapter`.
+pub struct SmartHttpAdapterConfig {
+	/// Underlying `smart-http` configuration (`maxKeepAliveRequests = 0`, `noDelay = true` by default).
+	pub httpConfig: smart_http.HttpServerConfig = smart_http.HttpServerConfig{
+		maxKeepAliveRequests: 0
+		noDelay: true
+		serverHeader: "tram/" + tcore.VERSION
+	}
+	pub requestBudget: time.Duration = time.Duration.FromSeconds(30)
+	pub authCodec: ?dyn tsec.SessionTokenCodec = .None
+	pub sessionCookieName: String = "tram_session"
+	pub csrfCookieName: String = "tram_csrf"
+	pub middlewares: List[smart_http.HttpMiddleware] = []
+}
+
+def SmartHttpAdapterConfig {
+	/// Returns high-performance defaults (`maxKeepAliveRequests = 0`, `noDelay = true`, 32 KiB flush threshold).
+	pub fun Default() -> SmartHttpAdapterConfig {
+		SmartHttpAdapterConfig{}
+	}
+}
+
+/// Live `smart-http` server adapter bridging `TramApp` onto `smart_http.SmartHttpServer`
+/// and implementing `smart_http.HttpServerAdapter`.
+pub struct SmartHttpAdapter {
+	cfg: SmartHttpAdapterConfig
+	handler: SmartHttpTramHandler
+	customizers: List[SmartHttpServerCustomizer]
+	tlsHook: ?SmartHttpTlsHookConfig
+	tlcpHook: ?SmartHttpTlcpHookConfig
+	server: ?smart_http.SmartHttpServer
+}
+
+def SmartHttpAdapter {
+	/// Creates a `SmartHttpAdapter` for `app` with `cfg`.
+	pub fun New(app: TramApp, cfg: SmartHttpAdapterConfig) -> SmartHttpAdapter ! tcore.TramError {
+		if let .Err(e) = cfg.httpConfig.Validate() {
+			return .Err(tcore.TramError.InvalidConfig("SMART_HTTP_CONFIG", e.ToString()))
+		}
+		let handler = try SmartHttpTramHandler.New(
+			app,
+			cfg.requestBudget,
+			cfg.authCodec,
+			cfg.sessionCookieName,
+			cfg.csrfCookieName,
+		)
+		.Ok(SmartHttpAdapter{
+			cfg: cfg
+			handler: handler
+			customizers: []
+			tlsHook: .None
+			tlcpHook: .None
+			server: .None
+		})
+	}
+
+	/// Appends a `SmartHttpServerCustomizer` hook (e.g. TLS 1.3 `WithTls`, SM2 TLCP `WithTlcp`,
+	/// WebSocket `WithUpgradeHandler`, `WithHijackHandler`, or `WithStaticSharedResponse`).
+	pub fun WithServerCustomizer(self, customizer: SmartHttpServerCustomizer) -> SmartHttpAdapter {
+		let nextList = List[SmartHttpServerCustomizer].WithCapacity(self.customizers.Len() + 1)
+		var i: I64 = 0
+		for i < self.customizers.Len() {
+			nextList.Push(self.customizers[i])
+			i += 1
+		}
+		nextList.Push(customizer)
+		var next = self
+		next.customizers = nextList
+		next
+	}
+
+	/// Registers a validated TLS 1.3 / mTLS / PQC-hybrid hook configuration alongside an optional customizer.
+	pub fun WithTlsHook(
+		self,
+		tlsHook: SmartHttpTlsHookConfig,
+		customizer: ?SmartHttpServerCustomizer,
+	) -> SmartHttpAdapter ! tcore.TramError {
+		try tlsHook.Validate()
+		var next = self
+		next.tlsHook = .Some(tlsHook)
+		if let .Some(c) = customizer {
+			next = next.WithServerCustomizer(c)
+		}
+		.Ok(next)
+	}
+
+	/// Registers a validated GM/T 0024 SM2 TLCP dual-cert hook configuration alongside an optional customizer.
+	pub fun WithTlcpHook(
+		self,
+		tlcpHook: SmartHttpTlcpHookConfig,
+		customizer: ?SmartHttpServerCustomizer,
+	) -> SmartHttpAdapter ! tcore.TramError {
+		try tlcpHook.Validate()
+		var next = self
+		next.tlcpHook = .Some(tlcpHook)
+		if let .Some(c) = customizer {
+			next = next.WithServerCustomizer(c)
+		}
+		.Ok(next)
+	}
+
+	/// Returns `true` if a validated TLS 1.3 hook has been attached to this adapter.
+	pub fun HasTlsHook(self) -> Bool {
+		self.tlsHook.IsSome()
+	}
+
+	/// Returns `true` if a validated SM2 TLCP dual-cert hook has been attached to this adapter.
+	pub fun HasTlcpHook(self) -> Bool {
+		self.tlcpHook.IsSome()
+	}
+
+	/// Installs a `SwitchableProtocol` upgrade hook on the underlying `SmartHttpServer`.
+	pub fun WithUpgradeHandler(self, cb: smart_http.UpgradeCallback) -> SmartHttpAdapter {
+		self.WithServerCustomizer(srv => srv.WithUpgradeHandler(cb))
+	}
+
+	/// Installs a raw `Session.Hijack()` callback on the underlying `SmartHttpServer`.
+	pub fun WithHijackHandler(self, cb: smart_http.HijackCallback) -> SmartHttpAdapter {
+		self.WithServerCustomizer(srv => srv.WithHijackHandler(cb))
+	}
+
+	/// Installs an upgraded-frame handler on the underlying `SmartHttpServer`.
+	pub fun WithUpgradedFrameHandler(self, cb: smart_http.UpgradedFrameCallback) -> SmartHttpAdapter {
+		self.WithServerCustomizer(srv => srv.WithUpgradedFrameHandler(cb))
+	}
+
+	/// Returns the underlying `SmartHttpTramHandler` (implements `smart_http.HttpHandler`).
+	pub fun Handler(self) -> SmartHttpTramHandler {
+		self.handler
+	}
+
+	/// Returns the active `smart_http.HttpServerConfig` (`maxKeepAliveRequests = 0` by default).
+	pub fun HttpConfig(self) -> smart_http.HttpServerConfig {
+		self.cfg.httpConfig
+	}
+
+	/// Returns how many `/healthz` / `/readyz` requests ran on the zero-context fast path.
+	pub fun FastProbeCount(self) -> I64 {
+		self.handler.FastProbeCount()
+	}
+
+	/// Returns how many requests ran through `TramRequestContext` and optional dual-track auth.
+	pub fun AuthDispatchCount(self) -> I64 {
+		self.handler.AuthDispatchCount()
+	}
+
+	/// Builds a configured `smart_http.SmartHttpServer` (applying middleware chain and all TLS/TLCP/upgrade hooks).
+	pub fun BuildServer(self) -> smart_http.SmartHttpServer {
+		let baseFn = self.handler.AsHandlerFn()
+		let finalFn = if self.cfg.middlewares.Len() > 0 {
+			smart_http.ApplyMiddlewares(baseFn, self.cfg.middlewares)
+		} else {
+			baseFn
+		}
+		var srv = smart_http.SmartHttpServer.New(self.cfg.httpConfig, finalFn)
+		var i: I64 = 0
+		for i < self.customizers.Len() {
+			let f = self.customizers[i]
+			srv = f(srv)
+			i += 1
+		}
+		srv
+	}
+
+	/// Binds and listens on `host:port` (pass `0u16` for an ephemeral loopback port).
+	pub fun Listen(var self, host: String, port: U16) -> Unit ! smart_http.HttpError {
+		var srv = self.BuildServer()
+		try srv.Listen(host, port)
+		self.server = .Some(srv)
+		.Ok(.())
+	}
+
+	/// Returns `RequestCtxPool` reuse and explicit zeroization telemetry.
+	pub fun PoolStats(self) -> smart_http.PoolStatsSnapshot {
+		match self.server {
+			.Some(srv) => srv.PoolStats()
+			.None => smart_http.PoolStatsSnapshot{
+				acquired: 0
+				released: 0
+				reused: 0
+				totalZeroizedBytes: 0
+				pooledLen: 0
+			}
+		}
+	}
+}
+
+def SmartHttpAdapter: smart_http.HttpServerAdapter {
+	pub fun Start(var self) -> Unit ! smart_http.HttpError {
+		match self.server {
+			.Some(srv) => {
+				var s = srv
+				try s.Start()
+				self.server = .Some(s)
+				.Ok(.())
+			}
+			.None => .Err(smart_http.HttpError.InvalidConfig("call Listen before Start"))
+		}
+	}
+
+	pub fun Serve(var self) -> Unit ! smart_http.HttpError {
+		match self.server {
+			.Some(srv) => {
+				var s = srv
+				try s.Serve()
+				self.server = .Some(s)
+				.Ok(.())
+			}
+			.None => .Err(smart_http.HttpError.InvalidConfig("call Listen before Serve"))
+		}
+	}
+
+	pub fun Shutdown(var self) {
+		match self.server {
+			.Some(srv) => {
+				var s = srv
+				s.Shutdown()
+				self.server = .Some(s)
+			}
+			.None => {}
+		}
+	}
+
+	pub fun BoundPort(self) -> U16 {
+		match self.server {
+			.Some(srv) => srv.BoundPort()
+			.None => 0u16
+		}
+	}
+
+	pub fun ActiveConnections(self) -> I64 {
+		match self.server {
+			.Some(srv) => srv.ActiveConnections()
+			.None => 0
+		}
+	}
+}

@@ -1,0 +1,162 @@
+//! Sans-IO `SmartHttpTramHandler` bridging `TramApp` onto `smart-http`'s `HttpHandler` trait.
+//!
+//! Features:
+//! - Fast-path `/healthz` & `/readyz` bypass ahead of `TramRequestContext` and `AuthenticateDualTrack`,
+//!   writing exact JSON probe payloads and security headers directly to pooled `smart_http.RequestCtx`
+//!   with zero intermediate `Map` allocations.
+//! - Zero-leak `RequestCtxPool` isolation (never retains references to `smart_http.RequestCtx`).
+
+@file:When(BuildTarget.Feature("smart-http"))
+
+import core.atomic
+import dep_smart_http as smart_http
+import std.time
+import tram.core as tcore
+import tram.security as tsec
+
+const FAST_DEFAULT_CSP: String = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+const FAST_HEALTHZ_BODY: String = #"{"status":"ok","version":""# + tcore.VERSION + "\"}"
+const FAST_READYZ_BODY: String = #"{"status":"ready"}"#
+
+/// Sans-IO `smart_http.HttpHandler` adapter bridging `TramApp` routes and middlewares onto `smart-http`.
+pub struct SmartHttpTramHandler {
+	app: TramApp
+	resolver: tcore.TrustedProxyResolver
+	requestBudget: time.Duration
+	authCodec: ?dyn tsec.SessionTokenCodec
+	sessionCookieName: String
+	csrfCookieName: String
+	prodMode: Bool
+	fastProbeHits: ^atomic.I64
+	authDispatches: ^atomic.I64
+}
+
+def SmartHttpTramHandler {
+	/// Builds a Sans-IO `SmartHttpTramHandler` for `app`.
+	pub fun New(
+		app: TramApp,
+		requestBudget: time.Duration,
+		authCodec: ?dyn tsec.SessionTokenCodec,
+		sessionCookieName: String,
+		csrfCookieName: String,
+	) -> SmartHttpTramHandler ! tcore.TramError {
+		let cfg = app.Config()
+		let resolver = try tcore.TrustedProxyResolver.FromCidrs(cfg.trustedProxies)
+		let budget = if requestBudget.IsZero() || requestBudget.IsNegative() {
+			time.Duration.FromSeconds(30)
+		} else {
+			requestBudget
+		}
+		.Ok(SmartHttpTramHandler{
+			app: app
+			resolver: resolver
+			requestBudget: budget
+			authCodec: authCodec
+			sessionCookieName: if sessionCookieName.Len() > 0 {
+				sessionCookieName
+			} else {
+				"tram_session"
+			}
+			csrfCookieName: if csrfCookieName.Len() > 0 {
+				csrfCookieName
+			} else {
+				"tram_csrf"
+			}
+			prodMode: cfg.env == tcore.AppEnv.Prod
+			fastProbeHits: box atomic.I64.New(0)
+			authDispatches: box atomic.I64.New(0)
+		})
+	}
+
+	/// Returns how many `/healthz` / `/readyz` requests executed on the zero-context fast path.
+	pub fun FastProbeCount(self) -> I64 {
+		(*self.fastProbeHits).Load()
+	}
+
+	/// Returns how many requests executed through `TramRequestContext` and optional dual-track auth.
+	pub fun AuthDispatchCount(self) -> I64 {
+		(*self.authDispatches).Load()
+	}
+
+	/// Converts this handler into a `smart_http.HttpHandlerFn` closure (composable with `smart_http.ApplyMiddlewares`).
+	pub fun AsHandlerFn(self) -> smart_http.HttpHandlerFn {
+		(var ctx: smart_http.RequestCtx) => { self.ServeHttp(var ctx) }
+	}
+
+	fun WriteFastSecurityHeaders(self, var ctx: smart_http.RequestCtx, enableHsts: Bool) {
+		ctx.SetHeader("Content-Security-Policy", FAST_DEFAULT_CSP)
+		ctx.SetHeader("X-Frame-Options", "DENY")
+		ctx.SetHeader("X-Content-Type-Options", "nosniff")
+		ctx.SetHeader("Referrer-Policy", "strict-origin-when-cross-origin")
+		ctx.SetHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if enableHsts {
+			ctx.SetHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+	}
+}
+
+def SmartHttpTramHandler: smart_http.HttpHandler {
+	/// Dispatches `ctx` onto `TramApp`, executing `/healthz` and `/readyz` on a zero-context fast path
+	/// and preserving full `RequestCtxPool` zero-leak isolation.
+	pub fun ServeHttp(self, var ctx: smart_http.RequestCtx) {
+		let isGet = match ctx.Method() {
+			.Get => true
+			_ => false
+		}
+		if isGet {
+			let p = ctx.Path()
+			if p == "/healthz" {
+				_ = (*self.fastProbeHits).FetchAdd(1)
+				self.WriteFastSecurityHeaders(var ctx, false)
+				ctx.Json(200, FAST_HEALTHZ_BODY)
+				return
+			}
+			if p == "/readyz" {
+				_ = (*self.fastProbeHits).FetchAdd(1)
+				let lc = self.app.Lifecycle()
+				if lc == LifecycleState.Ready {
+					self.WriteFastSecurityHeaders(var ctx, false)
+					ctx.Json(200, FAST_READYZ_BODY)
+				} else {
+					self.WriteFastSecurityHeaders(var ctx, self.prodMode)
+					ctx.Json(503, #"{"status":""# + lc.ToString() + "\"}")
+				}
+				return
+			}
+		}
+
+		_ = (*self.authDispatches).FetchAdd(1)
+		let hdrs = Map[String, String].New()
+		let rawHdrs = ctx.Headers()
+		var i: I64 = 0
+		for i < rawHdrs.Len() {
+			let entry = rawHdrs[i]
+			hdrs.Set(entry.name, entry.value)
+			i += 1
+		}
+		let peerIp = if ctx.RemoteAddr().Len() > 0 {
+			ctx.RemoteAddr()
+		} else {
+			"127.0.0.1"
+		}
+		let methodStr = ctx.Method().AsStr()
+		let tramCtx = tcore.TramRequestContext.New(peerIp, hdrs, self.resolver, self.requestBudget)
+		if let .Some(codec) = self.authCodec {
+			if let .Ok(ar) = tsec.AuthenticateDualTrack(codec, methodStr, hdrs, self.sessionCookieName, self.csrfCookieName) {
+				tramCtx.SetActor(ar.principal)
+			}
+		}
+
+		let resp = self.app.Dispatch(tramCtx, methodStr, ctx.Path(), ctx.BodyString())
+		ctx.SetStatus(resp.status)
+		ctx.SetContentType(resp.contentType)
+		for k in resp.headers.Keys() {
+			if let .Some(v) = resp.headers.Get(k) {
+				ctx.SetHeader(k, v)
+			}
+		}
+		if resp.body.Len() > 0 {
+			ctx.WriteBytes(resp.body.Bytes())
+		}
+	}
+}

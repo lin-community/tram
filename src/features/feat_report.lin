@@ -6,8 +6,10 @@
 @file:When(BuildTarget.Feature("report"))
 
 import tram.core as tcore
+import tram.web as tweb
 import dep_chart as chart
 import dep_pdf_gen as pdf_gen
+import dep_report as report
 import dep_xlsx as xlsx
 import std.strings
 
@@ -107,5 +109,156 @@ pub fun ExportChartSvg(
 	match chart.RenderSvg(spec) {
 		.Ok(svg) => .Ok(svg)
 		.Err(e) => .Err(tcore.TramError.BadRequest("CHART_RENDER_FAILED", e.ToString()))
+	}
+}
+
+/// Supported enterprise report export formats powered by `dep_report`.
+pub enum ReportExportFormat {
+	Xlsx
+	Pdf
+	Html
+	Table
+}
+
+def ReportExportFormat {
+	/// Parses a format label (`xlsx | pdf | html | table`) case-insensitively.
+	pub fun Parse(raw: String) -> ReportExportFormat ! tcore.TramError {
+		let v = raw.Trim().ToAsciiLower()
+		if v == "xlsx" || v == "excel" {
+			return .Ok(.Xlsx)
+		}
+		if v == "pdf" {
+			return .Ok(.Pdf)
+		}
+		if v == "html" {
+			return .Ok(.Html)
+		}
+		if v == "table" || v == "text" {
+			return .Ok(.Table)
+		}
+		.Err(tcore.TramError.BadRequest("UNSUPPORTED_REPORT_FORMAT", "tram: unsupported report format: " + raw))
+	}
+
+	/// Returns the lowercase file extension for this export format.
+	pub fun Extension(self) -> String {
+		match self {
+			.Xlsx => "xlsx"
+			.Pdf => "pdf"
+			.Html => "html"
+			.Table => "txt"
+		}
+	}
+}
+
+fun SanitizeReportDocForSpreadsheet(doc: report.ReportDocument) -> report.ReportDocument {
+	let safeHeaders = List[String].WithCapacity(doc.headers.Len())
+	var h: I64 = 0
+	for h < doc.headers.Len() {
+		safeHeaders.Push(SanitizeSpreadsheetCell(doc.headers[h]))
+		h += 1
+	}
+	let safeRows = List[List[String]].WithCapacity(doc.rows.Len())
+	var r: I64 = 0
+	for r < doc.rows.Len() {
+		let row = doc.rows[r]
+		let outRow = List[String].WithCapacity(row.Len())
+		var c: I64 = 0
+		for c < row.Len() {
+			outRow.Push(SanitizeSpreadsheetCell(row[c]))
+			c += 1
+		}
+		safeRows.Push(outRow)
+		r += 1
+	}
+	var next = doc
+	next.headers = safeHeaders
+	next.rows = safeRows
+	next
+}
+
+fun SanitizeAttachmentFilename(raw: String) -> String {
+	let trimmed = raw.Trim()
+	let bs = trimmed.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len())
+	var i: I64 = 0
+	for i < bs.Len() && i < 64 {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_'
+		if ok {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	let cleaned = sb.Build()
+	if cleaned.Len() > 0 { cleaned } else { "report" }
+}
+
+/// Renders a declarative `report.ReportDocument` (with bands, grouping, exact decimal aggregations,
+/// watermarks, and pagination) via `dep_report`'s 4 real renderers (`Xlsx`, `Pdf`, `Html`, `Table`).
+pub fun RenderEnterpriseReport(
+	doc: report.ReportDocument,
+	format: ReportExportFormat,
+) -> report.RenderedReport ! tcore.TramError {
+	let res = match format {
+		.Xlsx => {
+			let safeDoc = SanitizeReportDocForSpreadsheet(doc)
+			report.XlsxReportRenderer.New().Render(safeDoc)
+		}
+		.Pdf => report.PdfReportRenderer.New().Render(doc)
+		.Html => report.HtmlReportRenderer.New().Render(doc)
+		.Table => report.TableReportRenderer.New().Render(doc)
+	}
+	match res {
+		.Ok(rendered) => .Ok(rendered)
+		.Err(e) => .Err(tcore.TramError.Internal("REPORT_RENDER_FAILED", e.ToString()))
+	}
+}
+
+/// Builds a security-hardened HTTP `TramResponse` exporting `doc` in `format` with safe
+/// `Content-Disposition` attachment filename and `X-Report-Bytes` telemetry header.
+pub fun BuildReportExportResponse(
+	doc: report.ReportDocument,
+	format: ReportExportFormat,
+	filenameBase: String,
+	prodMode: Bool,
+) -> tweb.TramResponse ! tcore.TramError {
+	let rendered = try RenderEnterpriseReport(doc, format)
+	let safeBase = SanitizeAttachmentFilename(filenameBase)
+	let ext = format.Extension()
+	let hdrs = tweb.DefaultSecurityHeaders("", prodMode)
+	hdrs.Set("Content-Disposition", "attachment; filename=\"" + safeBase + "." + ext + "\"")
+	hdrs.Set("Cache-Control", "no-store")
+	hdrs.Set("X-Report-Format", rendered.format)
+	hdrs.Set("X-Report-Bytes", rendered.bytes.Len().ToString())
+	.Ok(tweb.TramResponse{
+		status: 200
+		contentType: rendered.mimeType
+		headers: hdrs
+		body: String.FromBytes(rendered.bytes.AsSlice())
+	})
+}
+
+/// Enterprise report export route helper returning a `TramHandler` that reads `X-Report-Format`
+/// (`xlsx | pdf | html | table`, defaulting to `defaultFormat`) and renders `docBuilder(ctx, body)`.
+pub fun ReportExportHandler(
+	docBuilder: (dyn tcore.RequestContext, String) -> report.ReportDocument ! tcore.TramError,
+	defaultFormat: ReportExportFormat,
+	filenameBase: String,
+	prodMode: Bool,
+) -> tweb.TramHandler {
+	(ctx: dyn tcore.RequestContext, body: String) => {
+		let fmt = match ctx.Header("X-Report-Format") {
+			.Some(raw) => {
+				if raw.Trim().Len() > 0 {
+					try ReportExportFormat.Parse(raw)
+				} else {
+					defaultFormat
+				}
+			}
+			.None => defaultFormat
+		}
+		let doc = try docBuilder(ctx, body)
+		BuildReportExportResponse(doc, fmt, filenameBase, prodMode)
 	}
 }

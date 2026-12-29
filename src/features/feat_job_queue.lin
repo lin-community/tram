@@ -1,0 +1,180 @@
+//! Opt-in distributed background job queue adapter (`--features job-queue`) powered by `dep_job_queue`.
+//!
+//! Bridges `tram.data.JobEnvelope` and `RequestContext` into `job_queue.JobBroker` (Memory/Redis/SQL)
+//! with priority queues, delayed `runAtMs`, `UniqueKey` TTL deduplication, retries, DLQ, and stats.
+
+@file:When(BuildTarget.Feature("job-queue"))
+
+import dep_job_queue as jq
+import std.strings
+import tram.core as tcore
+import tram.data as tdata
+
+/// Adapter bridging `tram` domain jobs & `JobEnvelope` into any `job_queue.JobBroker` DIP backend.
+pub struct JobQueueAdapter {
+	broker: dyn jq.JobBroker
+	defaultQueue: String
+}
+
+fun MapJobErr(err: jq.JobError) -> tcore.TramError {
+	match err.kind {
+		.DuplicateJob => tcore.TramError.Conflict("JOB_DUPLICATE", err.ToString())
+		.InvalidJob => tcore.TramError.BadRequest("JOB_INVALID", err.ToString())
+		.NotFound => tcore.TramError.NotFound("JOB_NOT_FOUND", err.ToString())
+		.QueueFull => tcore.TramError.TooManyRequests(err.ToString(), 5)
+		_ => tcore.TramError.Internal("JOB_QUEUE_ERROR", err.ToString())
+	}
+}
+
+def JobQueueAdapter {
+	/// Creates a `JobQueueAdapter` backed by any `job_queue.JobBroker` implementation.
+	pub fun New(broker: dyn jq.JobBroker, defaultQueue: String) -> JobQueueAdapter {
+		let q = if defaultQueue.Trim().Len() > 0 {
+			defaultQueue.Trim()
+		} else {
+			"default"
+		}
+		JobQueueAdapter{ broker: broker; defaultQueue: q }
+	}
+
+	/// Creates a `JobQueueAdapter` backed by an in-memory `jq.MemoryBroker` (ideal for tests & single-node).
+	pub fun NewInMemory(maxQueueSize: I64, defaultQueue: String) -> JobQueueAdapter {
+		JobQueueAdapter.New(jq.MemoryBroker.WithMaxQueueSize(maxQueueSize), defaultQueue)
+	}
+
+	/// Enqueues a `tram.data.JobEnvelope` onto the broker with priority, optional delay, and `UniqueKey` dedup.
+	pub fun EnqueueEnvelopeAt(
+		self,
+		env: tdata.JobEnvelope,
+		queue: String,
+		priority: I64,
+		delayMs: I64,
+		nowMs: I64,
+	) -> jq.Job ! tcore.TramError {
+		let targetQueue = if queue.Trim().Len() > 0 {
+			queue.Trim()
+		} else {
+			self.defaultQueue
+		}
+		let maxAtt = if env.maxAttempts > 0 {
+			env.maxAttempts
+		} else {
+			3
+		}
+		let runAt = if delayMs > 0 { nowMs + delayMs } else { 0 }
+		let job = jq.Job{
+			queue: targetQueue
+			kind: env.topic
+			payload: env.payloadJson
+			priority: priority
+			maxAttempts: maxAtt
+			runAtMs: runAt
+			uniqueKey: env.idempotencyKey
+			uniqueTtlMs: if env.idempotencyKey.Len() > 0 {
+				60000
+			} else {
+				0
+			}
+		}
+		match self.broker.Enqueue(job, nowMs) {
+			.Ok(stored) => .Ok(stored)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Enqueues a background job directly from an active `RequestContext`, propagating tenant/trace metadata.
+	pub fun EnqueueFromContextAt(
+		self,
+		ctx: dyn tcore.RequestContext,
+		kind: String,
+		payloadJson: String,
+		uniqueKey: String,
+		priority: I64,
+		nowMs: I64,
+	) -> jq.Job ! tcore.TramError {
+		let tid = if ctx.TenantId().Len() > 0 {
+			ctx.TenantId()
+		} else {
+			tcore.DEFAULT_TENANT_ID
+		}
+		let env = tdata.JobEnvelope{
+			topic: kind
+			tenantId: tid
+			payloadJson: if payloadJson.Len() > 0 {
+				payloadJson
+			} else {
+				"{}"
+			}
+			idempotencyKey: uniqueKey
+			maxAttempts: 3
+		}
+		self.EnqueueEnvelopeAt(env, self.defaultQueue, priority, 0, nowMs)
+	}
+
+	/// Promotes delayed jobs whose `runAtMs <= nowMs` to ready state.
+	pub fun PromoteScheduledAt(self, nowMs: I64) -> I64 ! tcore.TramError {
+		match self.broker.PromoteScheduled(nowMs) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Dequeues the next eligible job according to queue weights and scheduling mode.
+	pub fun DequeueAt(
+		self,
+		queues: List[jq.QueueWeight],
+		mode: jq.QueueScheduleMode,
+		nowMs: I64,
+	) -> ?jq.Job ! tcore.TramError {
+		match self.broker.Dequeue(queues, mode, nowMs) {
+			.Ok(opt) => .Ok(opt)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Acknowledges successful completion of `jobId`.
+	pub fun AckAt(self, jobId: String, nowMs: I64) -> Unit ! tcore.TramError {
+		match self.broker.Ack(jobId, nowMs) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Negative-acknowledges `jobId`, scheduling a retry or moving it to DLQ once `maxAttempts` is exhausted.
+	pub fun NackAt(
+		self,
+		jobId: String,
+		errMsg: String,
+		retryDelayMs: I64,
+		nowMs: I64,
+	) -> jq.JobState ! tcore.TramError {
+		match self.broker.Nack(jobId, errMsg, retryDelayMs, nowMs) {
+			.Ok(st) => .Ok(st)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Inspects up to `limit` dead-lettered jobs.
+	pub fun InspectDlq(self, limit: I64) -> List[jq.Job] ! tcore.TramError {
+		match self.broker.InspectDlq(limit) {
+			.Ok(jobs) => .Ok(jobs)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Replays a dead-lettered job back into ready state.
+	pub fun ReplayDlqAt(self, jobId: String, nowMs: I64) -> jq.Job ! tcore.TramError {
+		match self.broker.ReplayDlq(jobId, nowMs) {
+			.Ok(job) => .Ok(job)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+
+	/// Returns point-in-time queue statistics (supporting Prometheus text export).
+	pub fun StatsAt(self, nowMs: I64) -> jq.QueueStats ! tcore.TramError {
+		match self.broker.Stats(nowMs) {
+			.Ok(st) => .Ok(st)
+			.Err(e) => .Err(MapJobErr(e))
+		}
+	}
+}

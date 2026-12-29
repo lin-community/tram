@@ -69,7 +69,29 @@ pub type AdminPortalStatus = tweb.AdminPortalStatus
 pub type RouteMeta = tweb.RouteMeta
 pub type TramRequest = tweb.TramRequest
 pub type TramResponse = tweb.TramResponse
+pub type TramMiddleware = tweb.TramMiddleware
 pub type TramApp = tweb.TramApp
+
+@When(BuildTarget.HAS_NET)
+pub type StdHttpServerOptions = tweb.StdHttpServerOptions
+
+@When(BuildTarget.HAS_NET)
+pub type StdHttpAdapter = tweb.StdHttpAdapter
+
+@When(BuildTarget.Feature("smart-http"))
+pub type SmartHttpTramHandler = tweb.SmartHttpTramHandler
+
+@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+pub type SmartHttpAdapterConfig = tweb.SmartHttpAdapterConfig
+
+@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+pub type SmartHttpTlsHookConfig = tweb.SmartHttpTlsHookConfig
+
+@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+pub type SmartHttpTlcpHookConfig = tweb.SmartHttpTlcpHookConfig
+
+@When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+pub type SmartHttpAdapter = tweb.SmartHttpAdapter
 pub type SchemaFieldSpec = tweb.SchemaFieldSpec
 pub type ApiSchemaSpec = tweb.ApiSchemaSpec
 pub type ErrorCodeSpec = tweb.ErrorCodeSpec
@@ -148,6 +170,10 @@ pub fun ClampCursorLimit(requested: I64, defaultLimit: I64, maxLimit: I64) -> I6
 
 pub fun DefaultErrorCodes() -> List[ErrorCodeSpec] {
 	tweb.DefaultErrorCodes()
+}
+
+pub fun ComposeTramMiddlewares(finalHandler: tweb.TramHandler, middlewares: List[TramMiddleware]) -> tweb.TramHandler {
+	tweb.ComposeTramMiddlewares(finalHandler, middlewares)
 }
 
 pub fun GenerateTsTypes(dtos: List[TsDtoSpec]) -> String {

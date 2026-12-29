@@ -1,0 +1,32 @@
+//! Optional GM/T 0024 SM2 TLCP 1.1 dual-certificate config hook bridging `TlcpDualCertConfig`
+//! onto `tram.web.SmartHttpAdapter` (`--features smart-http,gm-tlcp`).
+
+@file:When(BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET && BuildTarget.Feature("gm-tlcp"))
+
+import tram.core as tcore
+import tram.web as tweb
+
+/// Validates `dualCfg` (distinct SM2 signing & encryption certs/keys + `ECC_SM4_GCM_SM3`) via `dep_tlcp`
+/// and returns a `SmartHttpTlcpHookConfig` ready for `SmartHttpAdapter.WithTlcpHook`.
+pub fun BuildSmartHttpTlcpHook(dualCfg: TlcpDualCertConfig) -> tweb.SmartHttpTlcpHookConfig ! tcore.TramError {
+	_ = try dualCfg.ToServerConfig()
+	.Ok(tweb.SmartHttpTlcpHookConfig{
+		signCertDer: dualCfg.signCertDer
+		signKey: dualCfg.signKey
+		encCertDer: dualCfg.encCertDer
+		encKey: dualCfg.encKey
+		requireClientAuth: dualCfg.requireClientAuth
+		clientCasDer: dualCfg.rootCasDer
+		enforceGcmSuite: true
+	})
+}
+
+/// Validates and attaches a GM/T 0024 SM2 TLCP dual-cert hook onto `adapter` (with optional server customizer).
+pub fun AttachTlcpDualCertToSmartHttp(
+	adapter: tweb.SmartHttpAdapter,
+	dualCfg: TlcpDualCertConfig,
+	customizer: ?tweb.SmartHttpServerCustomizer,
+) -> tweb.SmartHttpAdapter ! tcore.TramError {
+	let hook = try BuildSmartHttpTlcpHook(dualCfg)
+	adapter.WithTlcpHook(hook, customizer)
+}

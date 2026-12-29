@@ -1,0 +1,120 @@
+//! Opt-in signed outbound webhook dispatch & inbound verification hook (`--features webhook`)
+//! powered by `dep_webhook` (Standard Webhooks / Svix 1.0 HMAC-SHA256, SSRF fail-closed guard,
+//! exponential backoff retry, per-endpoint circuit breaker, and DLQ callbacks).
+
+@file:When(BuildTarget.Feature("webhook"))
+
+import dep_webhook as webhook
+import tram.core as tcore
+import tram.web as tweb
+
+/// Bridges `webhook` signing, fail-closed SSRF outbound delivery, and inbound verification into `tram`.
+pub struct WebhookHook {
+	signer: webhook.Signer
+	verifier: webhook.Verifier
+	dispatcher: webhook.WebhookDispatcher
+}
+
+fun MapWebhookErr(err: webhook.WebhookError) -> tcore.TramError {
+	match err.kind {
+		.InvalidSecret => tcore.TramError.InvalidConfig("WEBHOOK_INVALID_SECRET", err.ToString())
+		.InvalidConfig => tcore.TramError.InvalidConfig("WEBHOOK_INVALID_CONFIG", err.ToString())
+		.InvalidUrl => tcore.TramError.BadRequest("WEBHOOK_INVALID_URL", err.ToString())
+		.SsrfBlocked => tcore.TramError.Forbidden("WEBHOOK_SSRF_BLOCKED", err.ToString())
+		.RedirectBlocked => tcore.TramError.Forbidden("WEBHOOK_REDIRECT_BLOCKED", err.ToString())
+		.InvalidHeader => tcore.TramError.Unauthorized("WEBHOOK_INVALID_HEADER", err.ToString())
+		.InvalidTimestamp => tcore.TramError.Unauthorized("WEBHOOK_INVALID_TIMESTAMP", err.ToString())
+		.TimestampOutOfTolerance => tcore.TramError.Unauthorized("WEBHOOK_REPLAY_WINDOW", err.ToString())
+		.SignatureMismatch => tcore.TramError.Unauthorized("WEBHOOK_SIGNATURE_MISMATCH", err.ToString())
+		.CircuitOpen => tcore.TramError.ServiceUnavailable(err.ToString())
+		.TransportError => tcore.TramError.Internal("WEBHOOK_TRANSPORT_ERROR", err.ToString())
+		.DeliveryFailed => tcore.TramError.Internal("WEBHOOK_DELIVERY_FAILED", err.ToString())
+	}
+}
+
+def WebhookHook {
+	/// Creates a `WebhookHook` using a Standard Webhooks `whsec_<base64>` secret and pluggable
+	/// `HostResolver` / `WebhookTransport` / `DlqCallback` DIP hooks.
+	pub fun New(
+		secretStr: String,
+		cfg: webhook.DispatcherConfig,
+		resolver: dyn webhook.HostResolver,
+		transport: dyn webhook.WebhookTransport,
+		dlq: ?webhook.DlqCallback,
+	) -> WebhookHook ! tcore.TramError {
+		let signer = match webhook.Signer.FromSecretString(secretStr) {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapWebhookErr(e))
+		}
+		let verifier = match webhook.Verifier.FromSecretString(secretStr) {
+			.Ok(v) => v
+			.Err(e) => return .Err(MapWebhookErr(e))
+		}
+		let dispatcher = match webhook.WebhookDispatcher.New(cfg, signer, resolver, transport, dlq) {
+			.Ok(d) => d
+			.Err(e) => return .Err(MapWebhookErr(e))
+		}
+		.Ok(WebhookHook{ signer: signer; verifier: verifier; dispatcher: dispatcher })
+	}
+
+	/// Signs `(webhookId, timestampSec, payloadJson)` using Standard Webhooks 1.0 (`v1,<b64-hmac>`).
+	pub fun SignPayload(
+		self,
+		webhookId: String,
+		timestampSec: I64,
+		payloadJson: String,
+	) -> webhook.SignedHeaders ! tcore.TramError {
+		match self.signer.Sign(webhookId, timestampSec, payloadJson) {
+			.Ok(sh) => .Ok(sh)
+			.Err(e) => .Err(MapWebhookErr(e))
+		}
+	}
+
+	/// Dispatches a signed outbound webhook with SSRF defense, retry backoff, circuit breaker, and DLQ.
+	pub fun DispatchSignedAt(
+		self,
+		webhookId: String,
+		targetUrl: String,
+		payloadJson: String,
+		nowSec: I64,
+		nowMs: I64,
+	) -> webhook.DeliveryReport ! tcore.TramError {
+		match self.dispatcher.DispatchAt(webhookId, targetUrl, payloadJson, nowSec, nowMs) {
+			.Ok(rep) => .Ok(rep)
+			.Err(e) => .Err(MapWebhookErr(e))
+		}
+	}
+
+	/// Verifies inbound Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`).
+	pub fun VerifyInbound(
+		self,
+		headers: Map[String, String],
+		payload: String,
+		nowSec: I64,
+	) -> webhook.VerifiedWebhook ! tcore.TramError {
+		match self.verifier.Verify(headers, payload, nowSec) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => .Err(MapWebhookErr(e))
+		}
+	}
+
+	/// `TramMiddleware` verifying incoming Standard Webhooks signatures before running the route handler.
+	pub fun InboundVerifyMiddleware(self, nowSecFn: () -> I64) -> tweb.TramMiddleware {
+		(next: tweb.TramHandler) => {
+			(ctx: dyn tcore.RequestContext, body: String) => {
+				let hdrs = Map[String, String].New()
+				if let .Some(id) = ctx.Header(webhook.HEADER_WEBHOOK_ID) {
+					hdrs.Set(webhook.HEADER_WEBHOOK_ID, id)
+				}
+				if let .Some(ts) = ctx.Header(webhook.HEADER_WEBHOOK_TIMESTAMP) {
+					hdrs.Set(webhook.HEADER_WEBHOOK_TIMESTAMP, ts)
+				}
+				if let .Some(sig) = ctx.Header(webhook.HEADER_WEBHOOK_SIGNATURE) {
+					hdrs.Set(webhook.HEADER_WEBHOOK_SIGNATURE, sig)
+				}
+				_ = try self.VerifyInbound(hdrs, body, nowSecFn())
+				next(ctx, body)
+			}
+		}
+	}
+}

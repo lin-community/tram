@@ -1,0 +1,158 @@
+//! Opt-in RBAC / Multi-Tenant Domain / ABAC / ReBAC policy enforcement adapter (`--features policy-auth`)
+//! powered by `dep_policy_auth` with atomic hot-reload and MLPS3 Three-Officer separation checks.
+
+@file:When(BuildTarget.Feature("policy-auth"))
+
+import dep_policy_auth as policy_auth
+import tram.core as tcore
+import tram.security as tsec
+import tram.web as tweb
+
+const DEFAULT_POLICY_MODEL_CONF: String = """
+	[request_definition]
+	r = sub, dom, obj, act
+
+	[policy_definition]
+	p = sub, dom, obj, act, eft, cond, priority
+
+	[role_definition]
+	g = _, _, _
+	g2 = _, _, _
+
+	[policy_effect]
+	e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+
+	[matchers]
+	m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && r.act == p.act
+	"""
+
+/// Bridges `policy-auth`'s hot-reloadable `Enforcer` onto `tram`'s `RequestContext` & `TramMiddleware`.
+pub struct PolicyAuthBridge {
+	enforcer: policy_auth.Enforcer
+	enforceThreeOfficer: Bool
+}
+
+def PolicyAuthBridge {
+	/// Builds a `PolicyAuthBridge` from explicit Casbin-style `.conf` and `.csv` policies.
+	pub fun FromConfAndCsv(
+		modelConf: String,
+		policiesCsv: String,
+		enforceThreeOfficer: Bool,
+	) -> PolicyAuthBridge ! tcore.TramError {
+		let enf = match policy_auth.Enforcer.FromConfAndCsv(modelConf, policiesCsv) {
+			.Ok(e) => e
+			.Err(e) => return .Err(tcore.TramError.InvalidConfig("POLICY_AUTH_INIT", e.ToString()))
+		}
+		.Ok(PolicyAuthBridge{ enforcer: enf; enforceThreeOfficer: enforceThreeOfficer })
+	}
+
+	/// Builds a `PolicyAuthBridge` using the default multi-tenant RBAC/ABAC/ReBAC model + CSV policies.
+	pub fun FromDefaultModelCsv(policiesCsv: String, enforceThreeOfficer: Bool) -> PolicyAuthBridge ! tcore.TramError {
+		PolicyAuthBridge.FromConfAndCsv(DEFAULT_POLICY_MODEL_CONF, policiesCsv, enforceThreeOfficer)
+	}
+
+	/// Wraps an already-constructed `policy_auth.Enforcer`.
+	pub fun FromEnforcer(enforcer: policy_auth.Enforcer, enforceThreeOfficer: Bool) -> PolicyAuthBridge {
+		PolicyAuthBridge{ enforcer: enforcer; enforceThreeOfficer: enforceThreeOfficer }
+	}
+
+	/// Atomically reloads CSV policies on the underlying `policy_auth.Enforcer`.
+	pub fun ReloadCsv(self, policiesCsv: String) -> I64 ! tcore.TramError {
+		match self.enforcer.ReloadCsv(policiesCsv) {
+			.Ok(ver) => .Ok(ver)
+			.Err(e) => .Err(tcore.TramError.InvalidConfig("POLICY_AUTH_RELOAD", e.ToString()))
+		}
+	}
+
+	/// Returns the active immutable policy snapshot version.
+	pub fun SnapshotVersion(self) -> I64 {
+		self.enforcer.SnapshotVersion()
+	}
+
+	/// Enforces RBAC/ABAC/ReBAC policy for the authenticated principal in `ctx`, returning the full
+	/// `policy_auth.AuthDecision` on allow or `401`/`403` `TramError` on deny.
+	pub fun EnforceContext(
+		self,
+		ctx: dyn tcore.RequestContext,
+		object: String,
+		action: String,
+		requiredRelation: String,
+	) -> policy_auth.AuthDecision ! tcore.TramError {
+		let actor = match ctx.Actor() {
+			.Some(p) => p
+			.None => return .Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "tram: authentication required"))
+		}
+		if self.enforceThreeOfficer {
+			try tsec.AssertThreeOfficerSeparation(actor.roles)
+		}
+		let dom = if ctx.TenantId().Len() > 0 {
+			ctx.TenantId()
+		} else if actor.tenantId.Len() > 0 {
+			actor.tenantId
+		} else {
+			tcore.DEFAULT_TENANT_ID
+		}
+		let req = policy_auth.AuthRequest{
+			subject: actor.subjectId
+			domain: dom
+			object: object
+			action: action
+			requiredRelation: requiredRelation
+		}
+		let dec = match self.enforcer.Enforce(req) {
+			.Ok(d) => d
+			.Err(e) => return .Err(tcore.TramError.PolicyDenied("POLICY_AUTH_ERROR", e.ToString()))
+		}
+		if !dec.allowed {
+			return .Err(tcore.TramError.PolicyDenied(
+				"POLICY_DENIED",
+				"tram: policy-auth denied '" + action + "' on '" + object + "': " + dec.reason,
+			))
+		}
+		.Ok(dec)
+	}
+
+	/// Queries the ReBAC relation graph for the authenticated principal in `ctx`.
+	pub fun CheckRelation(
+		self,
+		ctx: dyn tcore.RequestContext,
+		relation: String,
+		object: String,
+	) -> Bool ! tcore.TramError {
+		let actor = match ctx.Actor() {
+			.Some(p) => p
+			.None => return .Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "tram: authentication required"))
+		}
+		let dom = if ctx.TenantId().Len() > 0 {
+			ctx.TenantId()
+		} else if actor.tenantId.Len() > 0 {
+			actor.tenantId
+		} else {
+			tcore.DEFAULT_TENANT_ID
+		}
+		match self.enforcer.CheckRelation(actor.subjectId, relation, object, dom) {
+			.Ok(ok) => .Ok(ok)
+			.Err(e) => .Err(tcore.TramError.PolicyDenied("POLICY_REBAC_ERROR", e.ToString()))
+		}
+	}
+
+	/// `TramMiddleware` enforcing `(object, action)` authorization before executing the downstream handler.
+	pub fun Middleware(self, object: String, action: String) -> tweb.TramMiddleware {
+		self.MiddlewareWithRelation(object, action, "")
+	}
+
+	/// `TramMiddleware` enforcing `(object, action, requiredRelation)` before executing the downstream handler.
+	pub fun MiddlewareWithRelation(
+		self,
+		object: String,
+		action: String,
+		requiredRelation: String,
+	) -> tweb.TramMiddleware {
+		(next: tweb.TramHandler) => {
+			(ctx: dyn tcore.RequestContext, body: String) => {
+				_ = try self.EnforceContext(ctx, object, action, requiredRelation)
+				next(ctx, body)
+			}
+		}
+	}
+}

@@ -142,6 +142,21 @@ def TramResponse {
 /// Handler signature for explicit `TramApp` routes.
 pub type TramHandler = (dyn tcore.RequestContext, String) -> TramResponse ! tcore.TramError
 
+/// Middleware signature wrapping a `TramHandler` (outermost first).
+pub type TramMiddleware = (TramHandler) -> TramHandler
+
+/// Composes `middlewares` (outermost first) around `finalHandler`.
+pub fun ComposeTramMiddlewares(finalHandler: TramHandler, middlewares: List[TramMiddleware]) -> TramHandler {
+	var h = finalHandler
+	var i = middlewares.Len() - 1
+	for i >= 0 {
+		let mw = middlewares[i]
+		h = mw(h)
+		i -= 1
+	}
+	h
+}
+
 /// DIP interface decouples `TramApp` (`tram.web`) from concrete `/_install` wizard implementations (`tram.install`).
 pub trait InstallRouteHandler {
 	pub fun DispatchInstall(
@@ -546,8 +561,59 @@ def TramApp {
 		sb.Build()
 	}
 
+	/// Returns a copy of this application's `TramConfig`.
+	pub fun Config(self) -> tcore.TramConfig {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let cfg = (*self.state).config
+		tcore.UnlockTram(lock)
+		cfg
+	}
+
+	/// Explicitly registers a route wrapped with `middlewares` (outermost first), enforcing `TRAM001`.
+	pub fun RegisterRouteWithMiddlewares(
+		self,
+		meta: RouteMeta,
+		middlewares: List[TramMiddleware],
+		handler: TramHandler,
+	) -> Unit ! tcore.TramError {
+		let wrapped = ComposeTramMiddlewares(handler, middlewares)
+		self.RegisterRoute(meta, wrapped)
+	}
+
+	/// Fast-path operational probe bypass for `GET /healthz` and `GET /readyz`.
+	///
+	/// Executes ahead of `TramRequestContext` allocation (UUIDv7 + CIDR proxy resolution + ClientMeta)
+	/// and dual-track auth verification, while preserving exact JSON probe bodies and security headers.
+	pub fun TryFastProbe(self, method: String, path: String) -> ?TramResponse {
+		let isGet = method == "GET" || method.ToAsciiUpper() == "GET"
+		if !isGet {
+			return .None
+		}
+		if path == "/healthz" {
+			return .Some(JsonOkResponse(#"{"status":"ok","version":""# + tcore.VERSION + "\"}"))
+		}
+		if path == "/readyz" {
+			let lc = self.Lifecycle()
+			if lc == LifecycleState.Ready {
+				return .Some(JsonOkResponse(#"{"status":"ready"}"#))
+			}
+			let prodMode = (*self.state).config.env == tcore.AppEnv.Prod
+			return .Some(TramResponse{
+				status: 503
+				contentType: "application/json; charset=utf-8"
+				headers: DefaultSecurityHeaders("", prodMode)
+				body: #"{"status":""# + lc.ToString() + "\"}"
+			})
+		}
+		.None
+	}
+
 	/// Dispatches a 100% Sans-IO `TramRequest` without requiring OS sockets or thread-local state.
 	pub fun DispatchRequest(self, req: TramRequest) -> TramResponse {
+		if let .Some(probe) = self.TryFastProbe(req.method, req.path) {
+			return probe
+		}
 		let resolver = match tcore.TrustedProxyResolver.FromCidrs((*self.state).config.trustedProxies) {
 			.Ok(r) => r
 			.Err(_) => {

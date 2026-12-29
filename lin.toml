@@ -1,6 +1,6 @@
 [package]
 name = "tram"
-version = "0.2.0"
+version = "0.3.0"
 lin = ">=0.22.0"
 entry = "src"
 description = "AI-native, stateless-first full-stack web framework for Lin with vertical slices, @Embed rolling migrations, tri-mode UI, and opt-in MLPS3/GM-TLCP/PQC compliance."
@@ -13,9 +13,17 @@ entry = "cmd/tram"
 
 [features]
 default = ["starter"]
-starter = ["db-lindb", "db-postgres", "db-mysql", "orm", "views-html", "views-loom", "openapi", "auth-basic", "audit"]
-pro = ["starter", "redis", "s3", "otel", "ck", "jobs", "mcp", "kb", "ai", "ws", "smtp", "report", "micro"]
+starter = ["smart-http", "db-lindb", "db-postgres", "db-mysql", "orm", "views-html", "views-loom", "openapi", "auth-basic", "audit"]
+lego = ["validator", "captcha", "policy-auth", "webhook", "job-queue", "i18n", "report"]
+pro = ["starter", "lego", "redis", "s3", "otel", "ck", "jobs", "mcp", "kb", "ai", "ws", "smtp", "report", "micro"]
 gov-pqc = ["starter", "mlps3", "gm-tlcp", "pqc-hybrid"]
+smart-http = ["dep_smart_http"]
+validator = ["dep_validator"]
+captcha = ["dep_captcha"]
+policy-auth = ["dep_policy_auth"]
+webhook = ["dep_webhook"]
+job-queue = ["dep_job_queue"]
+i18n = ["dep_i18n"]
 db-lindb = ["dep_lindb"]
 db-postgres = ["dep_postgres"]
 db-mysql = ["dep_mysql"]
@@ -31,7 +39,7 @@ redis = ["dep_redis"]
 s3 = ["dep_s3"]
 otel = ["dep_otel"]
 ck = ["dep_clickhouse"]
-jobs = ["dep_cron"]
+jobs = ["dep_cron", "job-queue"]
 mcp = ["dep_mcp"]
 kb = ["dep_vec_index", "dep_tiktoken", "dep_markdown", "dep_pdf", "dep_xlsx"]
 ai = ["dep_llm", "dep_tiktoken"]
@@ -39,7 +47,7 @@ ai-llama = ["ai", "dep_llama"]
 ai-onnx = ["ai", "dep_onnxruntime"]
 ws = ["grove/ws", "dep_ws"]
 smtp = ["dep_smtp"]
-report = ["dep_xlsx", "dep_pdf_gen", "dep_chart"]
+report = ["dep_xlsx", "dep_pdf_gen", "dep_chart", "dep_report"]
 micro = ["dep_grpc", "dep_nacos", "dep_etcd", "dep_smart_socket"]
 mlps3 = ["auth-basic", "audit", "dep_auth_extra", "dep_webauthn", "dep_cbor", "s3"]
 gm-tlcp = ["dep_gm", "dep_tlcp"]
@@ -98,3 +106,11 @@ dep_gm = { pkg = "lin-community/gm", version = ">=0.3.1", optional = true }
 dep_tlcp = { pkg = "lin-community/tlcp", version = ">=0.1.4", optional = true }
 dep_tls = { pkg = "lin-community/tls", version = ">=0.5.0", optional = true }
 dep_pqc = { pkg = "lin-community/pqc", version = ">=0.2.1", optional = true }
+dep_smart_http = { pkg = "lin-community/smart-http", version = "^0.1.0", optional = true }
+dep_validator = { pkg = "lin-community/validator", version = "^0.1.0", optional = true }
+dep_captcha = { pkg = "lin-community/captcha", version = "^0.1.0", optional = true }
+dep_policy_auth = { pkg = "lin-community/policy-auth", version = "^0.1.0", optional = true }
+dep_webhook = { pkg = "lin-community/webhook", version = "^0.1.0", optional = true }
+dep_job_queue = { pkg = "lin-community/job-queue", version = "^0.1.0", optional = true }
+dep_i18n = { pkg = "lin-community/i18n", version = "^0.1.0", optional = true }
+dep_report = { pkg = "lin-community/report", version = "^0.1.0", optional = true }

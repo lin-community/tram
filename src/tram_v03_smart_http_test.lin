@@ -1,0 +1,378 @@
+//! Live loopback E2E tests for `v0.3.0` high-performance `SmartHttpAdapter` (`smart-http ^0.1.0`),
+//! `StdHttpAdapter` (`maxKeepAliveRequests = 0`), `/healthz` & `/readyz` fast-path bypass,
+//! pipelined keep-alive (`>100` requests on one connection), and zero cross-request context leak.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.Feature("smart-http") && BuildTarget.HAS_NET)
+
+import dep_smart_http as smart_http
+import std.http
+import std.net
+import std.testing
+import std.time
+import tram.core as tcore
+import tram.security as tsec
+import tram.web as tweb
+
+fun WriteAllTcpV3(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! String {
+	var off: I64 = 0
+	for off < data.Len() {
+		match tcp.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err("zero tcp write")
+				}
+				off += n
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadUntilContainsV3(var tcp: net.TcpStream, needle: String, maxBytes: I64) -> String ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(3000))
+	let buf = List[U8].WithCapacity(2048)
+	for buf.Len() < maxBytes {
+		match tcp.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				let s = String.FromBytes(buf.AsSlice())
+				if s.Contains(needle) {
+					return .Ok(s)
+				}
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+fun CountSubstring(haystack: String, needle: String) -> I64 {
+	if needle.Len() == 0 || haystack.Len() < needle.Len() {
+		return 0
+	}
+	let hb = haystack.Bytes()
+	let nb = needle.Bytes()
+	var count: I64 = 0
+	var i: I64 = 0
+	for i + nb.Len() <= hb.Len() {
+		var matched = true
+		var j: I64 = 0
+		for j < nb.Len() {
+			if hb[i + j] != nb[j] {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched {
+			count += 1
+			i += nb.Len()
+		} else {
+			i += 1
+		}
+	}
+	count
+}
+
+fun ReadUntilCountV3(var tcp: net.TcpStream, needle: String, wantCount: I64) -> String ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(3000))
+	let buf = List[U8].WithCapacity(8192)
+	for true {
+		let cur = String.FromBytes(buf.AsSlice())
+		if CountSubstring(cur, needle) >= wantCount {
+			return .Ok(cur)
+		}
+		match tcp.Read(buf, 8192) {
+			.Ok(n) => {
+				if n == 0 {
+					return .Err("unexpected eof after " + CountSubstring(cur, needle).ToString() + " matches")
+				}
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+// Placed FIRST to keep `--race` concurrent loopback runs clean.
+@Test
+fun TestV03_SmartHttpAdapterConcurrentKeepAliveRace(t: ^testing.Test) {
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRoute(
+		tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/ping"
+			moduleName: "core"
+			handlerName: "core.Ping"
+			policyName: ""
+			isPublic: true
+		},
+		(ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"ok":true,"trace":""# + ctx.TraceId() + "\"}"
+		}),
+	))
+	app.MarkReady()
+
+	var adapter = t.AssertOk(tweb.SmartHttpAdapter.New(app, tweb.SmartHttpAdapterConfig.Default()))
+	t.Equal(adapter.HttpConfig().maxKeepAliveRequests, 0, "SmartHttpAdapter defaults maxKeepAliveRequests = 0")
+	_ = t.AssertOk(adapter.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(adapter.Start())
+	let port = adapter.BoundPort()
+
+	let workers: I64 = 4
+	let doneCh = Channel[Bool].New(workers)
+	var w: I64 = 0
+	for w < workers {
+		_ = spawn {
+			let addr = match net.SocketAddr.Parse("127.0.0.1:" + port.ToString()) {
+				.Some(a) => a
+				.None => {
+					_ = doneCh.TrySend(false)
+					return
+				}
+			}
+			var cli = match net.TcpStream.Connect(addr) {
+				.Ok(c) => c
+				.Err(_) => {
+					_ = doneCh.TrySend(false)
+					return
+				}
+			}
+			var ok = true
+			var k: I64 = 0
+			for k < 4 {
+				let req = if k % 2 == 0 {
+					"GET /healthz HTTP/1.1\r\nHost: tram.local\r\n\r\n"
+				} else {
+					"GET /api/v1/ping HTTP/1.1\r\nHost: tram.local\r\n\r\n"
+				}
+				match WriteAllTcpV3(var cli, req.Bytes()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				let needle = if k % 2 == 0 {
+					#"{"status":"ok","version":"0.3.0"}"#
+				} else {
+					#"{"ok":true,"trace":""#
+				}
+				match ReadUntilContainsV3(var cli, needle, 4096) {
+					.Ok(resp) => {
+						if !resp.Contains("HTTP/1.1 200 OK") || !resp.Contains("X-Content-Type-Options: nosniff") {
+							ok = false
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				k += 1
+			}
+			cli.Close()
+			_ = doneCh.TrySend(ok)
+		}
+		w += 1
+	}
+
+	var done: I64 = 0
+	for done < workers {
+		match doneCh.RecvTimeoutMs(5000) {
+			.Ok(ok) => t.Assert(ok, "concurrent SmartHttpAdapter worker failed")
+			_ => t.Fail("concurrent SmartHttpAdapter worker timed out")
+		}
+		done += 1
+	}
+	adapter.Shutdown()
+	t.Assert(adapter.FastProbeCount() >= 8, "fast-path probe counter recorded /healthz hits")
+	t.Assert(adapter.AuthDispatchCount() >= 8, "route dispatch counter recorded /api/v1/ping hits")
+	t.Assert(adapter.PoolStats().reused >= 1, "RequestCtxPool reused pooled contexts")
+}
+
+@Test
+fun TestV03_SmartHttpAdapterRoutesFastPathPipelinedAndZeroLeak(t: ^testing.Test) {
+	let profile = t.AssertOk(tsec.StandardProfile.FromMasterSecret("k1", "tram-v03-smart-http-secret-0123456789abcdef"))
+	defer {
+		profile.Close()
+	}
+	let codec = t.AssertOk(tsec.StatelessTokenCodec.New(profile, "k1", "tram-v03", 900, 604800))
+	let token = t.AssertOk(codec.IssueAccess(
+		tcore.Principal{
+			subjectId: "usr_alice"
+			tenantId: "tenant_alpha"
+			roles: ["member"]
+			authMethods: ["pwd"]
+			sessionId: "sess_1"
+		},
+		time.Duration.FromSeconds(900),
+	))
+
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRoute(tweb.RouteMeta{
+		method: "POST"
+		path: "/api/v1/secret"
+		moduleName: "sec"
+		handlerName: "sec.Echo"
+		policyName: "sec.CanEcho"
+	}) { ctx, body =>
+		let sub = match ctx.Actor() {
+			.Some(p) => p.subjectId
+			.None => "anon"
+		}
+		let hdrs = tweb.DefaultSecurityHeaders("", false)
+		hdrs.Set("Set-Cookie", "secret_session=should_never_leak")
+		.Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: hdrs
+			body: #"{"sub":""# + sub + #"","tenant":""# + ctx.TenantId() + #"","body":"# + body + "}"
+		})
+	})
+	_ = t.AssertOk(app.RegisterRoute(tweb.RouteMeta{
+		method: "GET"
+		path: "/api/v1/check-clean"
+		moduleName: "sec"
+		handlerName: "sec.CheckClean"
+		policyName: ""
+		isPublic: true
+	}) { ctx, body =>
+		let leaked = ctx.Actor().IsSome() || ctx.Header("Authorization").IsSome() ||
+			ctx.Header("Cookie").IsSome() || ctx.Header("X-Secret-Tag").IsSome() ||
+			ctx.TenantId().Len() > 0 || body.Len() > 0
+		if leaked {
+			return .Err(tcore.TramError.Internal("CONTEXT_LEAK", "cross-request context leak detected"))
+		}
+		.Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"clean":true}"#
+		})
+	})
+
+	// Mount smart-http middleware verifying custom header injection works cleanly alongside TramApp.
+	let mw: smart_http.HttpMiddleware = (next: smart_http.HttpHandlerFn) => {
+		(var ctx: smart_http.RequestCtx) => {
+			ctx.SetHeader("X-Tram-Adapter", "smart-http")
+			next(var ctx)
+		}
+	}
+	var cfg = tweb.SmartHttpAdapterConfig.Default()
+	cfg.authCodec = .Some(codec)
+	cfg.middlewares = [mw]
+
+	var adapter = t.AssertOk(tweb.SmartHttpAdapter.New(app, cfg))
+	_ = t.AssertOk(adapter.Listen("127.0.0.1", 0u16))
+	_ = t.AssertOk(adapter.Start())
+	defer {
+		adapter.Shutdown()
+	}
+
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + adapter.BoundPort().ToString()))
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	defer {
+		cli.Close()
+	}
+
+	// 1. Before MarkReady(), /readyz returns 503 via fast-path without incrementing AuthDispatchCount!
+	_ = t.AssertOk(WriteAllTcpV3(var cli, "GET /readyz HTTP/1.1\r\nHost: tram.local\r\n\r\n".Bytes()))
+	let rdyStarting = t.AssertOk(ReadUntilContainsV3(var cli, #"{"status":"starting"}"#, 4096))
+	t.Assert(rdyStarting.Contains("HTTP/1.1 503 Service Unavailable"), "/readyz before MarkReady -> 503")
+	t.Assert(rdyStarting.Contains("X-Frame-Options: DENY"), "/readyz preserves security headers")
+	t.Assert(rdyStarting.Contains("X-Tram-Adapter: smart-http"), "smart-http middleware applied")
+	t.Equal(adapter.FastProbeCount(), 1, "/readyz took fast path")
+	t.Equal(adapter.AuthDispatchCount(), 0, "/readyz bypassed TramRequestContext & auth")
+
+	// 2. MarkReady() -> /readyz & /healthz return 200 via fast path with zero auth dispatches.
+	app.MarkReady()
+	_ = t.AssertOk(WriteAllTcpV3(var cli, "GET /readyz HTTP/1.1\r\nHost: tram.local\r\n\r\n".Bytes()))
+	let rdyOk = t.AssertOk(ReadUntilContainsV3(var cli, #"{"status":"ready"}"#, 4096))
+	t.Assert(rdyOk.Contains("HTTP/1.1 200 OK"), "/readyz after MarkReady -> 200")
+	t.Equal(adapter.AuthDispatchCount(), 0, "readyz still bypassed auth")
+
+	// 3. Request A carries Bearer token + Cookie + secret header + body; Request B on SAME keep-alive
+	// connection must observe ZERO leaked state (RequestCtxPool zero-leak isolation)!
+	let payload = #"{"item":"vault"}"#
+	let reqA = "POST /api/v1/secret HTTP/1.1\r\nHost: tram.local\r\nAuthorization: Bearer " + token +
+		"\r\nCookie: sid=topsecret\r\nX-Secret-Tag: classified\r\nContent-Length: " +
+		payload.Bytes().Len().ToString() + "\r\n\r\n" + payload
+	let reqB = "GET /api/v1/check-clean HTTP/1.1\r\nHost: tram.local\r\n\r\n"
+	_ = t.AssertOk(WriteAllTcpV3(var cli, (reqA + reqB).Bytes()))
+	let pairResp = t.AssertOk(ReadUntilContainsV3(var cli, #"{"clean":true}"#, 8192))
+	t.Assert(pairResp.Contains(#""sub":"usr_alice""#), "Request A authenticated via Bearer token")
+	t.Assert(pairResp.Contains(#""tenant":"tenant_alpha""#), "Request A resolved tenant_alpha")
+	t.Assert(pairResp.Contains(#"{"clean":true}"#), "Request B saw zero leaked headers/actor/body")
+	t.Equal(adapter.AuthDispatchCount(), 2, "only non-probe requests ran full context/auth")
+
+	// 4. Pipelined keep-alive burst of 120 `/healthz` requests on the SAME TCP connection (>100!)
+	// proves `maxKeepAliveRequests = 0` eliminates the `ka=100` teardown footgun!
+	let batchSb = StringBuilder.WithCapacity(120 * 48)
+	var i: I64 = 0
+	for i < 120 {
+		batchSb.Append("GET /healthz HTTP/1.1\r\nHost: tram.local\r\n\r\n")
+		i += 1
+	}
+	_ = t.AssertOk(WriteAllTcpV3(var cli, batchSb.Build().Bytes()))
+	let burstResp = t.AssertOk(ReadUntilCountV3(var cli, #"{"status":"ok","version":"0.3.0"}"#, 120))
+	t.Equal(CountSubstring(burstResp, #"{"status":"ok","version":"0.3.0"}"#), 120, "120 pipelined /healthz on 1 conn")
+	t.Equal(burstResp.Contains("Connection: close"), false, "no ka=100 forced Connection: close")
+	t.Assert(adapter.FastProbeCount() >= 122, "all 120 pipelined /healthz took fast path")
+	t.Equal(adapter.AuthDispatchCount(), 2, "120 /healthz requests caused zero auth allocations")
+}
+
+@Test
+fun TestV03_StdHttpAdapterKeepAliveZeroAndFastProbeBypass(t: ^testing.Test) {
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRoute(
+		tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/hello"
+			moduleName: "hello"
+			handlerName: "hello.Get"
+			policyName: ""
+			isPublic: true
+		},
+		(_ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"hello":"std"}"#
+		}),
+	))
+	app.MarkReady()
+
+	let stdAdapter = t.AssertOk(tweb.StdHttpAdapter.New(app, tweb.StdHttpServerOptions.Default()))
+	t.Equal(stdAdapter.ServerConfig().maxKeepAliveRequests, 0, "StdHttpAdapter sets maxKeepAliveRequests = 0")
+
+	let healthReq = http.Request{
+		method: "GET"
+		path: "/healthz"
+		headers: Map[String, String].New()
+		body: ""
+	}
+	let healthResp = stdAdapter.HandleStdRequest(healthReq)
+	t.Equal(healthResp.status, 200, "StdHttpAdapter /healthz -> 200")
+	t.Equal(healthResp.body, #"{"status":"ok","version":"0.3.0"}"#, "StdHttpAdapter /healthz exact JSON")
+	t.Equal(stdAdapter.FastProbeCount(), 1, "StdHttpAdapter /healthz fast-path hit")
+	t.Equal(stdAdapter.AuthDispatchCount(), 0, "StdHttpAdapter /healthz bypassed auth/context")
+
+	let apiReq = http.Request{
+		method: "GET"
+		path: "/api/v1/hello"
+		headers: Map[String, String].New()
+		body: ""
+	}
+	let apiResp = stdAdapter.HandleStdRequest(apiReq)
+	t.Equal(apiResp.status, 200, "StdHttpAdapter route -> 200")
+	t.Equal(apiResp.body, #"{"hello":"std"}"#, "StdHttpAdapter route body")
+	t.Equal(stdAdapter.AuthDispatchCount(), 1, "StdHttpAdapter route incremented dispatch count")
+}

@@ -3,7 +3,7 @@
 import std.strings
 
 /// Semantic version of the `tram` framework aligned with `lin.toml`.
-pub const VERSION: String = "0.2.0"
+pub const VERSION: String = "0.3.0"
 
 /// Canonical RFC 9457 media type for `tram` API errors.
 pub const PROBLEM_JSON_CONTENT_TYPE: String = "application/problem+json; charset=utf-8"

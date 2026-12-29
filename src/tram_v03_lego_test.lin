@@ -1,0 +1,486 @@
+//! Comprehensive E2E round-trip tests for all 7 opt-in v0.3.0 Community LEGO adapters:
+//! 1. `validator` (`^0.1.0`): JSON / GB 11643-1999 Resident ID / GB 32100-2015 USCC validation middleware
+//! 2. `captcha` (`^0.1.0`): stateless HMAC-SHA256 anti-bot challenge middleware + replay rejection
+//! 3. `policy-auth` (`^0.1.0`): multi-tenant RBAC/ABAC/ReBAC enforcement middleware + atomic reload
+//! 4. `webhook` (`^0.1.0`): Standard Webhooks signed outbound dispatch + SSRF defense + inbound verify middleware
+//! 5. `job-queue` (`^0.1.0`): background job enqueue/dedup/priority/retry/DLQ adapter
+//! 6. `i18n` (`^0.1.0`): `Accept-Language` BCP-47 locale negotiation middleware + plural/parameterized translation
+//! 7. `report` (`^0.1.0`): enterprise report export route helper (XLSX/PDF/HTML/Table + formula neutralization)
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.Feature("validator") && BuildTarget.Feature("captcha") &&
+	BuildTarget.Feature("policy-auth") && BuildTarget.Feature("webhook") &&
+	BuildTarget.Feature("job-queue") && BuildTarget.Feature("i18n") && BuildTarget.Feature("report"))
+
+import dep_i18n as i18n
+import dep_job_queue as jq
+import dep_report as report
+import dep_webhook as webhook
+import ip_trie
+import std.testing
+import tram.core as tcore
+import tram.data as tdata
+import tram.features as tfeat
+import tram.web as tweb
+
+struct RecordingWebhookTransport {
+	lastHeaders: ^Map[String, String]
+	lastBody: ^String
+	statusToReturn: I64
+}
+
+def RecordingWebhookTransport: webhook.WebhookTransport {
+	pub fun Send(self, req: webhook.TransportRequest) -> webhook.TransportResponse ! webhook.WebhookError {
+		let copy = Map[String, String].New()
+		for k in req.headers.Keys() {
+			if let .Some(v) = req.headers.Get(k) {
+				copy.Set(k, v)
+			}
+		}
+		*self.lastHeaders = copy
+		*self.lastBody = req.body
+		.Ok(webhook.TransportResponse{
+			statusCode: self.statusToReturn
+			headers: Map[String, String].New()
+			body: #"{"received":true}"#
+		})
+	}
+}
+
+@Test
+fun TestV03_LegoValidatorGb11643AndGb32100Middleware(t: ^testing.Test) {
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	let mw = tfeat.ValidationMiddleware { obj, var v =>
+		let email = tfeat.JsonStringField(obj, "email")
+		let mobile = tfeat.JsonStringField(obj, "mobile")
+		let rid = tfeat.JsonStringField(obj, "resident_id")
+		let uscc = tfeat.JsonStringField(obj, "uscc")
+		v.Email("email", email)
+		v.CnMobile("mobile", mobile)
+		v.CnResidentId18("resident_id", rid)
+		v.CnUscc18("uscc", uscc)
+	}
+	_ = t.AssertOk(app.RegisterRouteWithMiddlewares(
+		tweb.RouteMeta{
+			method: "POST"
+			path: "/api/v1/kyc"
+			moduleName: "kyc"
+			handlerName: "kyc.Submit"
+			policyName: ""
+			isPublic: true
+			publicReason: "kyc validation test endpoint"
+		},
+		[mw],
+		(_ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"verified":true}"#
+		}),
+	))
+	app.MarkReady()
+
+	// 1. Invalid email, mobile, GB 11643 resident ID, and GB 32100 USCC -> 422 RFC 9457 with all 4 field errors!
+	let badBody = #"{"email":"not-an-email","mobile":"12345","resident_id":"110105194912310020","uscc":"91350100M000100Y40"}"#
+	let badResp = app.DispatchRequest(tweb.TramRequest{ method: "POST"; path: "/api/v1/kyc"; body: badBody })
+	t.Equal(badResp.status, 422, "invalid KYC payload rejected with 422")
+	t.Assert(badResp.body.Contains(#""code":"VALIDATION_FAILED""#), "RFC 9457 VALIDATION_FAILED code")
+	t.Assert(badResp.body.Contains("cn_resident_id_18"), "GB 11643 error reported")
+	t.Assert(badResp.body.Contains("cn_uscc_18"), "GB 32100 error reported")
+
+	// 2. Valid GB 11643-1999 (`11010519491231002X`) & GB 32100-2015 (`91350100M000100Y43`) -> 200!
+	let okBody = #"{"email":"alice@example.com","mobile":"13800138000","resident_id":"11010519491231002X","uscc":"91350100M000100Y43"}"#
+	let okResp = app.DispatchRequest(tweb.TramRequest{ method: "POST"; path: "/api/v1/kyc"; body: okBody })
+	t.Equal(okResp.status, 200, "valid GB 11643 + GB 32100 payload accepted")
+	t.Equal(okResp.body, #"{"verified":true}"#, "downstream handler ran after validation")
+}
+
+@Test
+fun TestV03_LegoCaptchaMiddlewareVerifyAndReplayReject(t: ^testing.Test) {
+	let guard = t.AssertOk(tfeat.CaptchaGuard.New("tram-captcha-hmac-secret-0123456789".Bytes(), 128, 300))
+	defer {
+		guard.Close()
+	}
+	let nowBox = box 1767000000
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRouteWithMiddlewares(
+		tweb.RouteMeta{
+			method: "POST"
+			path: "/api/v1/signup"
+			moduleName: "auth"
+			handlerName: "auth.Signup"
+			policyName: ""
+			isPublic: true
+			publicReason: "public signup protected by captcha"
+		},
+		[guard.TextChallengeMiddleware("X-Captcha-Token", "X-Captcha-Answer", => *nowBox)],
+		(_ctx, _body) => .Ok(tweb.TramResponse{
+			status: 201
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"created":true}"#
+		}),
+	))
+	app.MarkReady()
+
+	let created = t.AssertOk(guard.IssueTextTokenAt("Lin2026", *nowBox))
+
+	// 1. Missing headers -> 400 CAPTCHA_REQUIRED
+	let noHdrResp = app.DispatchRequest(tweb.TramRequest{ method: "POST"; path: "/api/v1/signup" })
+	t.Equal(noHdrResp.status, 400, "missing captcha rejected")
+
+	// 2. Valid answer (case-insensitive) -> 201 Created!
+	let okHdrs = Map[String, String].New()
+	okHdrs.Set("X-Captcha-Token", created.token)
+	okHdrs.Set("X-Captcha-Answer", "lin2026")
+	let okResp = app.DispatchRequest(tweb.TramRequest{ method: "POST"; path: "/api/v1/signup"; headers: okHdrs })
+	t.Equal(okResp.status, 201, "valid signed captcha accepted")
+
+	// 3. Replaying the exact same token -> 400 CAPTCHA_REPLAY!
+	let replayResp = app.DispatchRequest(tweb.TramRequest{ method: "POST"; path: "/api/v1/signup"; headers: okHdrs })
+	t.Equal(replayResp.status, 400, "replayed captcha rejected")
+	t.Assert(replayResp.body.Contains("CAPTCHA_REPLAY"), "anti-replay error code returned")
+
+	// 4. Slider tolerance & expiry checks
+	let slider = t.AssertOk(guard.IssueSliderTokenAt(140, 5, *nowBox))
+	_ = t.AssertOk(guard.VerifySliderAt(slider.token, 144, *nowBox + 10))
+	let expiredTok = t.AssertOk(guard.IssueMathTokenAt(42, *nowBox))
+	match guard.VerifyMathAt(expiredTok.token, "42", *nowBox + 301) {
+		.Ok(_) => t.Fail("expired captcha must fail")
+		.Err(e) => t.Equal(e.code, "CAPTCHA_EXPIRED", "expired captcha rejected")
+	}
+}
+
+@Test
+fun TestV03_LegoPolicyAuthRbacAbacAndHotReload(t: ^testing.Test) {
+	let csvV1 = """
+		p, admin, tenant_a, /api/v1/billing/*, read|write, allow, , 10
+		g, usr_alice, admin, tenant_a
+		g, usr_bob, viewer, tenant_a
+		p, viewer, tenant_a, /api/v1/billing/*, read, allow, , 20
+		"""
+	let bridge = t.AssertOk(tfeat.PolicyAuthBridge.FromDefaultModelCsv(csvV1, true))
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRouteWithMiddlewares(
+		tweb.RouteMeta{
+			method: "POST"
+			path: "/api/v1/billing/charge"
+			moduleName: "billing"
+			handlerName: "billing.Charge"
+			policyName: "billing.CanWrite"
+		},
+		[bridge.Middleware("/api/v1/billing/charge", "write")],
+		(_ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"charged":true}"#
+		}),
+	))
+	app.MarkReady()
+
+	// 1. Unauthenticated -> 401
+	let unauth = app.DispatchRequest(tweb.TramRequest{ method: "POST"; path: "/api/v1/billing/charge" })
+	t.Equal(unauth.status, 401, "unauthenticated request denied with 401")
+
+	// 2. usr_bob (viewer) trying write -> 403 POLICY_DENIED
+	let bob = tcore.Principal{
+		subjectId: "usr_bob"
+		tenantId: "tenant_a"
+		roles: ["viewer"]
+		authMethods: ["pwd"]
+		sessionId: "sb"
+	}
+	let bobResp = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/api/v1/billing/charge"
+		actor: .Some(bob)
+		tenantId: "tenant_a"
+	})
+	t.Equal(bobResp.status, 403, "viewer denied write with 403")
+
+	// 3. usr_alice (admin in tenant_a) -> 200 ALLOWED!
+	let alice = tcore.Principal{
+		subjectId: "usr_alice"
+		tenantId: "tenant_a"
+		roles: ["admin"]
+		authMethods: ["pwd"]
+		sessionId: "sa"
+	}
+	let aliceResp = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/api/v1/billing/charge"
+		actor: .Some(alice)
+		tenantId: "tenant_a"
+	})
+	t.Equal(aliceResp.status, 200, "admin allowed write in tenant_a")
+
+	// 4. Cross-tenant domain isolation: usr_alice acting in tenant_b -> 403!
+	let aliceInB = tcore.Principal{
+		subjectId: "usr_alice"
+		tenantId: "tenant_b"
+		roles: ["admin"]
+		authMethods: ["pwd"]
+		sessionId: "sa_b"
+	}
+	let crossTenant = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/api/v1/billing/charge"
+		actor: .Some(aliceInB)
+		tenantId: "tenant_b"
+	})
+	t.Equal(crossTenant.status, 403, "cross-tenant write denied")
+
+	// 5. Atomic CSV hot-reload granting usr_bob write -> 200 immediately!
+	let csvV2 = csvV1 + "\np, viewer, tenant_a, /api/v1/billing/*, write, allow, , 15\n"
+	let newVer = t.AssertOk(bridge.ReloadCsv(csvV2))
+	t.Assert(newVer >= 2, "snapshot version incremented on hot reload")
+	let bobAfter = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/api/v1/billing/charge"
+		actor: .Some(bob)
+		tenantId: "tenant_a"
+	})
+	t.Equal(bobAfter.status, 200, "hot-reloaded policy immediately allows bob")
+}
+
+@Test
+fun TestV03_LegoWebhookSignedDispatchSsrfAndInboundVerify(t: ^testing.Test) {
+	// whsec_ + base64("tram-webhook-signing-key-32bytes")
+	let secret = "whsec_dHJhbS13ZWJob29rLXNpZ25pbmcta2V5LTMyYnl0ZXM="
+	let pubIp = t.AssertOk(ip_trie.IpAddr.Parse("93.184.216.34"))
+	let privIp = t.AssertOk(ip_trie.IpAddr.Parse("169.254.169.254"))
+	let resolver = webhook.StaticHostResolver
+		.New()
+		.AddRecord("hooks.partner.example", [pubIp])
+		.AddRecord("metadata.internal", [privIp])
+	let lastHdrs = box Map[String, String].New()
+	let lastBody = box ""
+	let transport = RecordingWebhookTransport{ lastHeaders: lastHdrs; lastBody: lastBody; statusToReturn: 200 }
+	let dlqCount = box 0
+
+	let hook = t.AssertOk(tfeat.WebhookHook.New(secret, webhook.DispatcherConfig{}, resolver, transport, .Some(_ev => {
+		*dlqCount = *dlqCount + 1
+	})))
+
+	let nowSec: I64 = 1767000100
+	let payload = #"{"event":"order.paid","order_id":"ord_99"}"#
+
+	// 1. Outbound signed dispatch to verified public HTTPS endpoint -> 200 & valid Standard Webhooks signature!
+	let rep = t.AssertOk(hook.DispatchSignedAt("msg_01JTRAM", "https://hooks.partner.example/v1/events", payload, nowSec, nowSec * 1000))
+	t.Equal(rep.delivered, true, "webhook delivered")
+	t.Equal(rep.finalStatusCode, 200, "webhook receiver 200")
+	let verified = t.AssertOk(hook.VerifyInbound(*lastHdrs, *lastBody, nowSec + 5))
+	t.Equal(verified.webhookId, "msg_01JTRAM", "round-trip signature verified")
+
+	// 2. SSRF fail-closed block against cloud metadata IP (169.254.169.254) -> WEBHOOK_SSRF_BLOCKED + DLQ!
+	match hook.DispatchSignedAt("msg_ssrf", "https://metadata.internal/latest", payload, nowSec, nowSec * 1000) {
+		.Ok(_) => t.Fail("SSRF private/metadata target must be blocked")
+		.Err(e) => t.Equal(e.code, "WEBHOOK_SSRF_BLOCKED", "SSRF blocked fail-closed")
+	}
+	t.Equal(*dlqCount, 1, "SSRF failure emitted DLQ event")
+
+	// 3. Inbound verify middleware mounted on TramApp: accepts signed, rejects forged!
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRouteWithMiddlewares(
+		tweb.RouteMeta{
+			method: "POST"
+			path: "/webhooks/partner"
+			moduleName: "webhooks"
+			handlerName: "webhooks.Receive"
+			policyName: ""
+			isPublic: true
+			publicReason: "signed inbound webhook endpoint"
+		},
+		[hook.InboundVerifyMiddleware(=> nowSec + 10)],
+		(_ctx, _body) => .Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"accepted":true}"#
+		}),
+	))
+	app.MarkReady()
+
+	let okResp = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/webhooks/partner"
+		headers: *lastHdrs
+		body: payload
+	})
+	t.Equal(okResp.status, 200, "inbound signed webhook accepted")
+
+	let forged = app.DispatchRequest(tweb.TramRequest{
+		method: "POST"
+		path: "/webhooks/partner"
+		headers: *lastHdrs
+		body: #"{"event":"order.paid","order_id":"TAMPERED"}"#
+	})
+	t.Equal(forged.status, 401, "tampered inbound webhook rejected with 401")
+}
+
+@Test
+fun TestV03_LegoJobQueueEnqueuePriorityDedupRetryAndDlq(t: ^testing.Test) {
+	let adapter = tfeat.JobQueueAdapter.NewInMemory(128, "orders")
+	let nowMs: I64 = 1767000000000
+
+	let lowEnv = tdata.JobEnvelope{
+		topic: "email.send"
+		tenantId: "t1"
+		payloadJson: #"{"to":"low@example.com"}"#
+		idempotencyKey: "idem-low-1"
+		maxAttempts: 2
+	}
+	let highEnv = tdata.JobEnvelope{
+		topic: "invoice.issue"
+		tenantId: "t1"
+		payloadJson: #"{"order":"ord_1"}"#
+		idempotencyKey: "idem-high-1"
+		maxAttempts: 1
+	}
+
+	let lowJob = t.AssertOk(adapter.EnqueueEnvelopeAt(lowEnv, "orders", 1, 0, nowMs))
+	let highJob = t.AssertOk(adapter.EnqueueEnvelopeAt(highEnv, "orders", 10, 0, nowMs))
+
+	// Duplicate UniqueKey within TTL -> 409 JOB_DUPLICATE!
+	match adapter.EnqueueEnvelopeAt(highEnv, "orders", 10, 0, nowMs + 1000) {
+		.Ok(_) => t.Fail("duplicate uniqueKey must be rejected")
+		.Err(e) => t.Equal(e.code, "JOB_DUPLICATE", "UniqueKey dedup enforced")
+	}
+
+	// Higher priority job dequeued first!
+	let queues = [jq.QueueWeight{ queue: "orders"; weight: 1 }]
+	let first = t.AssertSome(t.AssertOk(adapter.DequeueAt(queues, .StrictPriority, nowMs + 10)))
+	t.Equal(first.id, highJob.id, "higher priority job dequeued first")
+	// Fail with maxAttempts=1 -> moves to DLQ!
+	let deadState = t.AssertOk(adapter.NackAt(first.id, "downstream 503", 100, nowMs + 20))
+	t.Equal(deadState.ToString(), "dead", "exhausted job moved to DLQ")
+	let dlq = t.AssertOk(adapter.InspectDlq(10))
+	t.Equal(dlq.Len(), 1, "DLQ holds 1 dead job")
+
+	// Dequeue and Ack second job -> completed!
+	let second = t.AssertSome(t.AssertOk(adapter.DequeueAt(queues, .StrictPriority, nowMs + 30)))
+	t.Equal(second.id, lowJob.id, "second job dequeued")
+	_ = t.AssertOk(adapter.AckAt(second.id, nowMs + 40))
+
+	let stats = t.AssertOk(adapter.StatsAt(nowMs + 50))
+	t.Equal(stats.completed, 1, "1 job completed")
+	t.Equal(stats.deadLettered, 1, "1 job dead-lettered")
+	t.Equal(stats.deduplicated, 1, "1 duplicate blocked")
+}
+
+@Test
+fun TestV03_LegoI18nAcceptLanguageMiddlewareAndTranslation(t: ^testing.Test) {
+	var cat = t.AssertOk(i18n.Catalog.New("en"))
+	_ = t.AssertOk(cat.LoadJson("en", #"{"greeting":"Hello, {name}!","items":{"one":"{count} item","other":"{count} items"}}"#))
+	_ = t.AssertOk(cat.LoadJson("zh-Hans", #"{"greeting":"你好，{name}！","items":{"other":"共 {count} 件商品"}}"#))
+
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	_ = t.AssertOk(app.RegisterRouteWithMiddlewares(
+		tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/welcome"
+			moduleName: "i18n"
+			handlerName: "i18n.Welcome"
+			policyName: ""
+			isPublic: true
+		},
+		[tfeat.I18nMiddleware(cat, "en")],
+	) { ctx, _body =>
+		let params: Map[String, String] = [:]
+		params.Set("name", "Lin")
+		let msg = try tfeat.TranslateForContext(cat, ctx, "en", "greeting", params)
+		let items = try tfeat.TranslatePluralForContext(cat, ctx, "en", "items", 3, [:])
+		.Ok(tweb.TramResponse{
+			status: 200
+			contentType: "application/json; charset=utf-8"
+			headers: tweb.DefaultSecurityHeaders("", false)
+			body: #"{"msg":""# + msg + #"","items":""# + items + "\"}"
+		})
+	})
+	app.MarkReady()
+
+	// 1. Accept-Language with q-weights picking zh-Hans-CN -> BCP-47 fallback to zh-Hans!
+	let zhHdrs = Map[String, String].New()
+	zhHdrs.Set("Accept-Language", "fr-CA;q=0.4, zh-Hans-CN;q=0.9, en-US;q=0.7")
+	let zhResp = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/welcome"; headers: zhHdrs })
+	t.Equal(zhResp.status, 200, "i18n zh response 200")
+	t.Equal(zhResp.headers.Get("Content-Language") ?? "", "zh-Hans", "Content-Language resolved via BCP-47 fallback")
+	t.Assert((zhResp.headers.Get("Vary") ?? "").Contains("Accept-Language"), "Vary includes Accept-Language")
+	t.Assert(zhResp.body.Contains("你好，Lin！"), "zh greeting translated")
+	t.Assert(zhResp.body.Contains("共 3 件商品"), "zh plural translated")
+
+	// 2. Fallback to default locale `en` when unsupported language requested.
+	let jpHdrs = Map[String, String].New()
+	jpHdrs.Set("Accept-Language", "ja-JP")
+	let enResp = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/welcome"; headers: jpHdrs })
+	t.Equal(enResp.headers.Get("Content-Language") ?? "", "en", "unsupported locale fell back to en")
+	t.Assert(enResp.body.Contains("Hello, Lin!"), "en fallback greeting")
+	t.Assert(enResp.body.Contains("3 items"), "en plural translated")
+}
+
+@Test
+fun TestV03_LegoEnterpriseReportExportRouteHelper(t: ^testing.Test) {
+	let app = t.AssertOk(tweb.TramApp.New(tcore.TramConfig.Default()))
+	let handler = tfeat.ReportExportHandler(
+		(_ctx, _body) => .Ok(report.ReportDocument{
+			title: "Q4 Revenue Report"
+			watermark: "INTERNAL"
+			headers: ["Region", "Account", "Amount"]
+			rows: [
+				["North", "=CMD|' /C calc'!A0", "1250.25"],
+				["North", "Acme Corp", "749.50"],
+				["South", "Globex", "500.00"],
+			]
+			groupByCol: 0
+			rowsPerPage: 10
+			aggSpecs: [report.AggColumn{ columnIndex: 2; label: "Total"; op: .Sum }]
+		}),
+		.Html,
+		"q4_revenue",
+		false,
+	)
+	_ = t.AssertOk(app.RegisterRoute(
+		tweb.RouteMeta{
+			method: "GET"
+			path: "/api/v1/reports/revenue"
+			moduleName: "reports"
+			handlerName: "reports.Export"
+			policyName: ""
+			isPublic: true
+		},
+		handler,
+	))
+	app.MarkReady()
+
+	// 1. HTML export (default)
+	let htmlResp = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/reports/revenue" })
+	t.Equal(htmlResp.status, 200, "HTML report export -> 200")
+	t.Assert(htmlResp.contentType.Contains("text/html"), "HTML MIME type")
+	t.Assert(htmlResp.body.Contains("Q4 Revenue Report"), "HTML report contains title")
+	t.Assert(htmlResp.body.Contains("2499.75"), "exact decimal SUM grand total 2499.75")
+
+	// 2. XLSX export (real ZIP PK\x03\x04 + Content-Disposition)
+	let xlsxHdrs = Map[String, String].New()
+	xlsxHdrs.Set("X-Report-Format", "xlsx")
+	let xlsxResp = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/reports/revenue"; headers: xlsxHdrs })
+	t.Equal(xlsxResp.status, 200, "XLSX report export -> 200")
+	t.Assert(xlsxResp.contentType.Contains("spreadsheetml"), "XLSX MIME type")
+	t.Assert((xlsxResp.headers.Get("Content-Disposition") ?? "").Contains("q4_revenue.xlsx"), "XLSX attachment header")
+	let xlsxBytes = xlsxResp.body.Bytes()
+	t.Assert(xlsxBytes.Len() > 100 && xlsxBytes[0] == b'P' && xlsxBytes[1] == b'K', "XLSX starts with PK zip signature")
+
+	// 3. PDF export (real %PDF- header)
+	let pdfHdrs = Map[String, String].New()
+	pdfHdrs.Set("X-Report-Format", "pdf")
+	let pdfResp = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/reports/revenue"; headers: pdfHdrs })
+	t.Equal(pdfResp.status, 200, "PDF report export -> 200")
+	t.Assert(pdfResp.contentType.Contains("application/pdf"), "PDF MIME type")
+	t.Assert(pdfResp.body.StartsWith("%PDF-"), "PDF starts with %PDF-")
+
+	// 4. Table export
+	let tblHdrs = Map[String, String].New()
+	tblHdrs.Set("X-Report-Format", "table")
+	let tblResp = app.DispatchRequest(tweb.TramRequest{ method: "GET"; path: "/api/v1/reports/revenue"; headers: tblHdrs })
+	t.Equal(tblResp.status, 200, "Table report export -> 200")
+	t.Assert(tblResp.body.Contains("2499.75"), "Table export includes exact decimal SUM")
+}

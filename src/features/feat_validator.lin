@@ -1,0 +1,102 @@
+//! Opt-in request payload validation middleware (`--features validator`) powered by `dep_validator`.
+//!
+//! Validates JSON payloads with multi-error collection (Email, HTTP URL, IPv4/IPv6/CIDR, UUID,
+//! ISO Date, Luhn, Decimal ranges, China Mobile, GB 11643-1999 Resident ID, GB 32100-2015 USCC)
+//! and maps failures to RFC 9457 `422 Unprocessable Entity` `ProblemDetail` responses.
+
+@file:When(BuildTarget.Feature("validator"))
+
+import dep_validator as validator
+import std.json
+import tram.core as tcore
+import tram.web as tweb
+
+/// Converts `validator.ValidationErrors` into a structured `422 Unprocessable Entity` `TramError`.
+pub fun MapValidationErrors(errs: validator.ValidationErrors) -> tcore.TramError {
+	let raw = errs.All()
+	let fields = List[tcore.FieldError].WithCapacity(raw.Len())
+	var i: I64 = 0
+	for i < raw.Len() {
+		let fe = raw[i]
+		fields.Push(tcore.FieldError.New(fe.field, fe.code, fe.message))
+		i += 1
+	}
+	tcore.TramError.Unprocessable("VALIDATION_FAILED", "tram: request validation failed", fields)
+}
+
+/// Runs a `validator.Validator` closure and maps any collected errors to RFC 9457 `TramError`.
+pub fun RunValidator(check: (var validator.Validator) -> Unit) -> Unit ! tcore.TramError {
+	var v = validator.Validator.New()
+	check(var v)
+	match v.Finish() {
+		.Ok(_) => .Ok(.())
+		.Err(errs) => .Err(MapValidationErrors(errs))
+	}
+}
+
+/// Parses `body` as a JSON object and validates it using `check`, returning `400` on invalid JSON
+/// or `422` (`VALIDATION_FAILED` with structured `FieldError` list) on rule violations.
+pub fun ValidateJsonPayload(
+	body: String,
+	check: (json.Value, var validator.Validator) -> Unit,
+) -> json.Value ! tcore.TramError {
+	let parsed = match json.Parse(body) {
+		.Ok(v) => v
+		.Err(_) => return .Err(tcore.TramError.BadRequest("INVALID_JSON", "tram: request body must be valid JSON"))
+	}
+	match parsed {
+		.Obj(_) => {}
+		_ => return .Err(tcore.TramError.BadRequest("INVALID_JSON_OBJECT", "tram: request body must be a JSON object"))
+	}
+	var v = validator.Validator.New()
+	check(parsed, var v)
+	match v.Finish() {
+		.Ok(_) => .Ok(parsed)
+		.Err(errs) => .Err(MapValidationErrors(errs))
+	}
+}
+
+/// Helper extracting a string field from a `json.Value` object (returns `""` if absent or non-string).
+pub fun JsonStringField(obj: json.Value, key: String) -> String {
+	match obj.Get(key) {
+		.Some(.Str(s)) => s
+		_ => ""
+	}
+}
+
+/// Validates a PRC compliance payload containing `email`, `mobile`, `resident_id` (GB 11643-1999),
+/// and `uscc` (GB 32100-2015) fields.
+pub fun ValidatePrcIdentityJson(body: String) -> json.Value ! tcore.TramError {
+	ValidateJsonPayload(body) { obj, var v =>
+		let email = JsonStringField(obj, "email")
+		let mobile = JsonStringField(obj, "mobile")
+		let residentId = JsonStringField(obj, "resident_id")
+		let uscc = JsonStringField(obj, "uscc")
+		v.Required("email", email)
+		if email.Len() > 0 {
+			v.Email("email", email)
+		}
+		v.Required("mobile", mobile)
+		if mobile.Len() > 0 {
+			v.CnMobile("mobile", mobile)
+		}
+		v.Required("resident_id", residentId)
+		if residentId.Len() > 0 {
+			v.CnResidentId18("resident_id", residentId)
+		}
+		v.Required("uscc", uscc)
+		if uscc.Len() > 0 {
+			v.CnUscc18("uscc", uscc)
+		}
+	}
+}
+
+/// Middleware enforcing `validator.Validator` rules on incoming JSON payloads before invoking `next`.
+pub fun ValidationMiddleware(check: (json.Value, var validator.Validator) -> Unit) -> tweb.TramMiddleware {
+	(next: tweb.TramHandler) => {
+		(ctx: dyn tcore.RequestContext, body: String) => {
+			_ = try ValidateJsonPayload(body, check)
+			next(ctx, body)
+		}
+	}
+}
