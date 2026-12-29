@@ -84,6 +84,19 @@ fun TestM2_S3AdapterPresignAndTenantPrefixIsolation(t: ^testing.Test) {
 		.Ok(_) => t.Fail("cross-tenant S3 read must fail")
 		.Err(e) => t.Equal(e.kind, TramErrorKind.NotFound, "cross-tenant S3 returns 404")
 	}
+	// Path traversal key MUST be rejected on GetObject, PresignGet, and PresignPut!
+	match s3Store.GetObject("uploads", "uploads/tenant_a/../tenant_b/secret.png", "tenant_a") {
+		.Ok(_) => t.Fail("S3 traversal key must be rejected on GetObject")
+		.Err(e) => t.Equal(e.code, "OBJECT_KEY_TRAVERSAL", "S3 traversal blocked on GetObject")
+	}
+	match s3Store.PresignGet("uploads", "uploads/tenant_a/../tenant_b/secret.png", "s.png", 600, 1767000000) {
+		.Ok(_) => t.Fail("S3 traversal key must be rejected on PresignGet")
+		.Err(e) => t.Equal(e.code, "OBJECT_KEY_TRAVERSAL", "S3 traversal blocked on PresignGet")
+	}
+	match s3Store.PresignPut("uploads", "uploads/tenant_a/../tenant_b/secret.png", "image/png", 1024, 600, 1767000000) {
+		.Ok(_) => t.Fail("S3 traversal key must be rejected on PresignPut")
+		.Err(e) => t.Equal(e.code, "OBJECT_KEY_TRAVERSAL", "S3 traversal blocked on PresignPut")
+	}
 }
 
 @Test
@@ -241,6 +254,37 @@ fun TestM2_KnowledgeStoreTenantPreFilterAndChunking(t: ^testing.Test) {
 	t.Equal(hitsA.Len(), 1, "tenant_a gets exactly 1 hit")
 	t.Equal(hitsA[0].docId, "doc_secret_a", "cross-tenant chunk strictly excluded")
 
+	// Atomic pre-validation: failed dimension-mismatched upsert MUST NOT wipe existing document!
+	match kb.UpsertChunks(ctxA, "doc_secret_a", [
+		KbChunk{
+			chunkId: "bad_dim"
+			tenantId: "tenant_a"
+			aclGroup: "finance"
+			text: "bad"
+			vector: [1.0f32, 0.0f32]
+		},
+	]) {
+		.Ok(_) => t.Fail("dim mismatch upsert must fail")
+		.Err(e) => t.Equal(e.code, "KB_DIM_MISMATCH", "dim mismatch rejected before delete")
+	}
+	let hitsAfterBad = match kb.SearchHybrid(ctxA, KbQuery{
+		queryText: "revenue"
+		queryVector: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+		topK: 5
+		aclGroup: "finance"
+	}) {
+		.Ok(h) => h
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(hitsAfterBad.Len(), 1, "existing doc preserved after failed upsert")
+
+	// Length-prefixed composite key: ("a", "b:c") vs ("a:b", "c") MUST NOT collide!
+	t.Equal(
+		MakeKbCompositeKey("a", "b:c") != MakeKbCompositeKey("a:b", "c"),
+		true,
+		"composite keys do not collide on ':'",
+	)
+
 	// Markdown token chunking with overlap
 	let sb = StringBuilder.WithCapacity(512)
 	var i: I64 = 0
@@ -311,6 +355,45 @@ fun TestM2_AiProviderPiiScrubBudgetBreakerAndStreaming(t: ^testing.Test) {
 	}
 	t.Equal(streamUsage.totalTokens, 45, "stream usage returned")
 	t.Equal(pieces.Len() >= 2, true, "stream delivered multiple deltas")
+
+	// Verify PII scrubbing across newlines, tabs, ASCII/CJK punctuation, trailing '.', and 18-char X/x IDs!
+	let scrubbed = TramAiProvider.ScrubPiiText("""
+		邮箱：alice@secret.com，电话=13800138000
+		身份证:11010119900101123X。	backup=bob@corp.cn.
+		""")
+	t.Equal(scrubbed.Contains("alice@secret.com"), false, "CJK-delimited email scrubbed")
+	t.Equal(scrubbed.Contains("13800138000"), false, "equals/newline-delimited phone scrubbed")
+	t.Equal(scrubbed.Contains("11010119900101123X"), false, "18-char trailing-X ID card scrubbed")
+	t.Equal(scrubbed.Contains("bob@corp.cn"), false, "tab/period-delimited email scrubbed")
+
+	// Atomic reservation rollback on provider failure + in-flight deduction verification!
+	let failProvider = TramAiProvider.NewWithMock("fail-ai", 20, true) { _req => .Err(TramError.ServiceUnavailable("upstream down")) }
+	match failProvider.Complete(ctx, AiChatReq{
+		model: "gpt-4o-mini"
+		messages: [AiChatMessage{ role: "user"; content: "short prompt" }]
+	}) {
+		.Ok(_) => t.Fail("failing provider must return err")
+		.Err(_) => {}
+	}
+	t.Equal(failProvider.TokensUsed("tenant_ai"), 0, "failed call rolled back reserved budget")
+
+	// Concurrent TOCTOU guard: a tight budget (cap=4) with in-flight reservation rejects a 2nd concurrent call before settlement!
+	let tightProvider = TramAiProvider.NewWithMock("tight-ai", 4, true) { _req =>
+		.Ok(AiChatResp{
+			content: "ok"
+			model: "m"
+			usage: AiUsage{ promptTokens: 2; completionTokens: 2; totalTokens: 4 }
+		})
+	}
+	let rOk = match tightProvider.Complete(ctx, AiChatReq{ model: "m"; messages: [AiChatMessage{ role: "user"; content: "hi" }] }) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rOk.usage.totalTokens, 4, "exact budget consumed")
+	match tightProvider.Complete(ctx, AiChatReq{ model: "m"; messages: [AiChatMessage{ role: "user"; content: "hi" }] }) {
+		.Ok(_) => t.Fail("second call must be rejected when budget == cap")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "exact cap enforced")
+	}
 
 	// Budget breaker: now at 90 > 60 maxTokensPerTenant -> MUST reject with 429!
 	match provider.Complete(ctx, AiChatReq{
@@ -463,8 +546,10 @@ fun TestM2_OtelClickHouseCronWsSmtpAndReportAdapters(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.code, "SMTP_HEADER_INJECTION", "CRLF subject rejected")
 	}
 
-	// 6. Report exports: XLSX (with formula injection defense) + PDF + SVG Chart
-	t.Equal(SanitizeSpreadsheetCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0", "Excel formula neutralized")
+	// 6. Report exports: XLSX (with full OWASP formula injection defense =+-@\t\r) + PDF + SVG Chart
+	t.Equal(SanitizeSpreadsheetCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0", "Excel '=' neutralized")
+	t.Equal(SanitizeSpreadsheetCell("\t=1+1"), "'\t=1+1", "Excel leading tab neutralized")
+	t.Equal(SanitizeSpreadsheetCell("\r+1+1"), "'\r+1+1", "Excel leading CR neutralized")
 	let xlsxBytes = match ExportTableXlsx("Orders", ["ID", "Title"], [["1", "=SUM(A1:A2)"]]) {
 		.Ok(bs) => bs
 		.Err(e) => panic e.ToString()

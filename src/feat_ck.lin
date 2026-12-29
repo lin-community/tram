@@ -146,6 +146,7 @@ def ClickHouseAuditSink: AuditSink {
 		.Ok(AuditReceipt{ seq: nextSeq; hashHex: recHash; signatureHex: "" })
 	}
 
+	/// Validates local monotonic sequence range metadata only (does not re-fetch or recompute remote ClickHouse row hashes).
 	pub fun VerifyRange(self, fromSeq: I64, toSeq: I64) -> AuditVerifyReport ! TramError {
 		let lock = self.lock
 		LockTram(lock)
@@ -177,13 +178,20 @@ def ClickHouseAuditSink: AuditSink {
 			match cli.InsertJsonEachRow(self.table, batch) {
 				.Ok(_) => {}
 				.Err(e) => {
-					// Re-queue on transient ClickHouse failure so zero audit rows are dropped.
+					// Prepend failed batch BEFORE any newly queued rows to preserve strict audit sequence order.
 					LockTram(lock)
+					let merged = List[String].WithCapacity(batch.Len() + (*self.state).pendingRows.Len())
 					var i: I64 = 0
 					for i < batch.Len() {
-						(*self.state).pendingRows.Push(batch[i])
+						merged.Push(batch[i])
 						i += 1
 					}
+					var j: I64 = 0
+					for j < (*self.state).pendingRows.Len() {
+						merged.Push((*self.state).pendingRows[j])
+						j += 1
+					}
+					(*self.state).pendingRows = merged
 					UnlockTram(lock)
 					return .Err(TramError.ServiceUnavailable("tram: ClickHouse insert failed: " + e.ToString()))
 				}

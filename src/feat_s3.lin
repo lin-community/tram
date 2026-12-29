@@ -27,8 +27,9 @@ fun MapS3Err(err: s3.S3Error) -> TramError {
 	}
 }
 
-/// Validates that `key` belongs to `callerTenantId` under `<bucket>/<tenant>/...` prefix so cross-tenant reads fail closed with `404`.
+/// Validates that `key` is free of path traversal and belongs to `callerTenantId` under `<bucket>/<tenant>/...` prefix so cross-tenant reads fail closed with `404`.
 fun AssertS3KeyTenantPrefix(bucket: String, key: String, callerTenantId: String) -> Unit ! TramError {
+	try ValidateObjectKeyPath(key)
 	if callerTenantId.Trim().Len() == 0 {
 		return .Err(TramError.NotFound("S3_OBJECT_NOT_FOUND", "tram: object not found"))
 	}
@@ -216,6 +217,7 @@ def S3ObjectStorage: ObjectStorage {
 		expiresSec: I64,
 		nowSec: I64,
 	) -> String ! TramError {
+		try ValidateObjectKeyPath(key)
 		if expiresSec <= 0 || expiresSec > 604800 {
 			return .Err(TramError.BadRequest("INVALID_PRESIGN_TTL", "tram: presign expiresSec must be in 1..604800"))
 		}
@@ -240,6 +242,7 @@ def S3ObjectStorage: ObjectStorage {
 		expiresSec: I64,
 		nowSec: I64,
 	) -> String ! TramError {
+		try ValidateObjectKeyPath(key)
 		if maxBytes <= 0 {
 			return .Err(TramError.BadRequest("INVALID_PRESIGN_MAX_BYTES", "tram: presign maxBytes must be positive"))
 		}

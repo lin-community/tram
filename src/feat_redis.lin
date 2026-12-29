@@ -189,7 +189,10 @@ def RedisRateLimitStore: RateLimitStore {
 		var retrySec = (winMs + 999) / 1000
 		if let .Ok(ttlVal) = self.pool.Do(["PTTL", fullKey]) {
 			if let .Some(remMs) = (*ttlVal).AsInt() {
-				if remMs > 0 {
+				if remMs == -1 {
+					// Self-heal missing TTL if a prior client disconnected between INCR and PEXPIRE.
+					_ = self.pool.Do(["PEXPIRE", fullKey, winMs.ToString()])
+				} else if remMs > 0 {
 					retrySec = (remMs + 999) / 1000
 				}
 			}

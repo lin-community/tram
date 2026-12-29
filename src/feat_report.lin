@@ -10,13 +10,13 @@ import dep_pdf_gen as pdf_gen
 import dep_xlsx as xlsx
 import std.strings
 
-/// Sanitizes an untrusted cell string against Excel formula injection (`=`, `+`, `-`, `@`).
+/// Sanitizes an untrusted cell string against OWASP spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
 pub fun SanitizeSpreadsheetCell(raw: String) -> String {
 	if raw.Len() == 0 {
 		return ""
 	}
 	let b = raw.ByteAt(0)
-	if b == b'=' || b == b'+' || b == b'-' || b == b'@' {
+	if b == b'=' || b == b'+' || b == b'-' || b == b'@' || b == b'\t' || b == b'\r' {
 		return "'" + raw
 	}
 	raw

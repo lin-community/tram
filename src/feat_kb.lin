@@ -118,6 +118,10 @@ def TramKnowledgeStore {
 	}
 }
 
+fun MakeKbCompositeKey(tid: String, docId: String) -> String {
+	tid.Len().ToString() + ":" + tid + ":" + docId
+}
+
 def TramKnowledgeStore: KnowledgeStore {
 	pub fun UpsertChunks(self, ctx: dyn RequestContext, docId: String, chunks: List[KbChunk]) -> I64 ! TramError {
 		let tid = try RequireTenantId(ctx)
@@ -129,7 +133,17 @@ def TramKnowledgeStore: KnowledgeStore {
 		defer {
 			UnlockTram(lock)
 		}
-		let compositeKey = tid + ":" + docId
+		// Pre-validate EVERY chunk before deleting existing vectors so invalid upserts NEVER wipe or half-update a document.
+		let expectedDim = (*self.state).dim
+		var vi: I64 = 0
+		for vi < chunks.Len() {
+			if chunks[vi].vector.Len() != expectedDim {
+				return .Err(TramError.BadRequest("KB_DIM_MISMATCH", "tram: chunk vector dimension mismatch"))
+			}
+			vi += 1
+		}
+
+		let compositeKey = MakeKbCompositeKey(tid, docId)
 		if let .Some(oldIds) = (*self.state).docVecIds.Get(compositeKey) {
 			var oi: I64 = 0
 			for oi < oldIds.Len() {
@@ -144,9 +158,6 @@ def TramKnowledgeStore: KnowledgeStore {
 		var i: I64 = 0
 		for i < chunks.Len() {
 			let ch = chunks[i]
-			if ch.vector.Len() != (*self.state).dim {
-				return .Err(TramError.BadRequest("KB_DIM_MISMATCH", "tram: chunk vector dimension mismatch"))
-			}
 			let vid = (*self.state).nextVecId
 			(*self.state).nextVecId += 1
 
@@ -225,7 +236,7 @@ def TramKnowledgeStore: KnowledgeStore {
 
 	pub fun DeleteDocument(self, ctx: dyn RequestContext, docId: String) -> Unit ! TramError {
 		let tid = try RequireTenantId(ctx)
-		let compositeKey = tid + ":" + docId
+		let compositeKey = MakeKbCompositeKey(tid, docId)
 		let lock = self.lock
 		LockTram(lock)
 		defer {
