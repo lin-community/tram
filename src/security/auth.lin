@@ -1,0 +1,1036 @@
+//! Dual-track stateless authentication (`SessionTokenCodec`, Cookie+CSRF, Bearer+Refresh rotation, WS/SSE TicketStore, Argon2id & 5-fail lockout).
+
+import tram.core as tcore
+import core.math
+import std.hash
+import std.json
+import std.rand
+import std.strings
+import std.time
+import uuid
+
+/// Authentication channel track.
+pub enum AuthTrack {
+	BrowserCookie
+	BearerToken
+}
+
+def AuthTrack: Eq, ToString {
+	pub fun Eq(self, other: AuthTrack) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.BrowserCookie => "cookie"
+			.BearerToken => "bearer"
+		}
+	}
+}
+
+/// Access + rotated refresh token pair returned by login or `POST /api/v1/auth/refresh`.
+pub struct RefreshPair {
+	pub accessToken: String
+	pub refreshToken: String
+	pub refreshHash: String
+	pub familyId: String
+	pub expiresAtMs: I64
+}
+
+/// 3. SessionTokenCodec DIP trait (Spec 86 §2.2).
+///
+/// Zero sticky memory sessions: short-lived Access Tokens are verified locally via signature;
+/// Refresh Tokens are stored hashed and rotated atomically with replay family revocation.
+pub trait SessionTokenCodec {
+	pub fun IssueAccess(self, principal: tcore.Principal, ttl: time.Duration) -> String ! tcore.TramError
+	pub fun VerifyAccess(self, token: String) -> tcore.Principal ! tcore.TramError
+	pub fun RotateRefresh(self, refreshHash: String, nowMs: I64) -> RefreshPair ! tcore.TramError
+	pub fun RevokeFamily(self, familyId: String) -> Unit ! tcore.TramError
+}
+
+/// Password complexity policy aligned with MLPS3 (`>= 12` chars, 4 character classes).
+pub struct PasswordPolicy {
+	pub minLen: I64 = 12
+	pub maxLen: I64 = 128
+	pub requireUpper: Bool = true
+	pub requireLower: Bool = true
+	pub requireDigit: Bool = true
+	pub requireSymbol: Bool = true
+	/// Argon2id memory parameter in KiB (production default `65536` = 64 MiB; tests may lower for speed).
+	pub argon2MemoryKiB: U32 = 65536 as U32
+	pub argon2Iterations: U32 = 3 as U32
+	pub argon2Parallelism: U32 = 1 as U32
+}
+
+def PasswordPolicy {
+	/// Returns MLPS3 production password policy (`minLen=12`, Argon2id `m=64 MiB, t=3, p=1`).
+	pub fun Mlps3Default() -> PasswordPolicy {
+		PasswordPolicy{}
+	}
+
+	/// Validates `password` against complexity and length bounds.
+	pub fun Validate(self, password: String) -> Unit ! tcore.TramError {
+		let bs = password.Bytes()
+		let n = bs.Len()
+		if n < self.minLen {
+			return .Err(tcore.TramError.Unprocessable("WEAK_PASSWORD", "tram: password shorter than minimum length", [
+				tcore.FieldError.New("password", "min_length", "must be at least " + self.minLen.ToString() + " bytes"),
+			]))
+		}
+		if n > self.maxLen {
+			return .Err(tcore.TramError.Unprocessable("PASSWORD_TOO_LONG", "tram: password exceeds maximum length", [
+				tcore.FieldError.New("password", "max_length", "must be at most " + self.maxLen.ToString() + " bytes"),
+			]))
+		}
+		var hasUpper = false
+		var hasLower = false
+		var hasDigit = false
+		var hasSymbol = false
+		var i: I64 = 0
+		for i < n {
+			let b = bs[i]
+			if b >= b'A' && b <= b'Z' {
+				hasUpper = true
+			} else if b >= b'a' && b <= b'z' {
+				hasLower = true
+			} else if b >= b'0' && b <= b'9' {
+				hasDigit = true
+			} else if b >= 0x21u8 && b <= 0x7Eu8 {
+				hasSymbol = true
+			}
+			i += 1
+		}
+		if (self.requireUpper && !hasUpper) || (self.requireLower && !hasLower) ||
+				(self.requireDigit && !hasDigit) || (self.requireSymbol && !hasSymbol) {
+			return .Err(tcore.TramError.Unprocessable(
+				"WEAK_PASSWORD",
+				"tram: password must contain upper, lower, digit, and symbol characters",
+				[
+					tcore.FieldError.New(
+						"password",
+						"complexity",
+						"must include uppercase, lowercase, digit, and symbol",
+					),
+				],
+			))
+		}
+		.Ok(.())
+	}
+
+	/// Validates and hashes `password` via Argon2id (or fallback when `auth-basic` disabled).
+	pub fun Hash(self, password: String) -> String ! tcore.TramError {
+		try self.Validate(password)
+		HashPasswordPhc(password, self.argon2MemoryKiB, self.argon2Iterations, self.argon2Parallelism)
+	}
+
+	/// Verifies `password` against a stored hash string in constant time.
+	pub fun Verify(self, password: String, storedHash: String) -> Bool ! tcore.TramError {
+		VerifyPasswordPhc(password, storedHash)
+	}
+}
+
+struct RefreshRecord {
+	familyId: String
+	principal: tcore.Principal
+	expiresAtMs: I64
+	consumed: Bool
+	revoked: Bool
+}
+
+struct CachedPrincipal {
+	principal: tcore.Principal
+	cacheExpMs: I64
+	tokenExpMs: I64
+}
+
+struct CodecState {
+	profile: dyn CryptoProfile
+	keyId: String
+	issuer: String
+	accessTtlMs: I64
+	refreshTtlMs: I64
+	clockMsFn: ?(() -> I64)
+	/// Keyed by SHA-256 hex of raw refresh token (mirroring `_tram_refresh_tokens`).
+	refreshTokens: Map[String, RefreshRecord]
+	/// Revoked family IDs (replay detection revokes entire token family!).
+	revokedFamilies: Map[String, Bool]
+	/// Bounded short-TTL (`<= 5s`) verified-token cache keyed by `SHA-256(token)`.
+	verifiedCache: Map[String, CachedPrincipal]
+	maxCacheEntries: I64
+	cacheTtlMs: I64
+}
+
+/// Stateless EdDSA/CryptoProfile-backed `SessionTokenCodec` with hashed refresh rotation and replay family revocation.
+pub struct StatelessTokenCodec {
+	state: ^CodecState
+	lock: tcore.TramLock
+}
+
+fun SystemWallMs() -> I64 {
+	time.SystemTime.Now().UnixMillis()
+}
+
+/// URL-safe Base64 encoding (no `=` padding) for compact stateless JWT/JWS segments.
+pub fun Base64UrlEncode(data: Slice[U8]) -> String {
+	let alphabet: Slice[U8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	let n = data.Len()
+	let sb = StringBuilder.WithCapacity((n * 4 + 2) / 3)
+	var i: I64 = 0
+	for i + 3 <= n {
+		let b0 = data[i] as I64
+		let b1 = data[i + 1] as I64
+		let b2 = data[i + 2] as I64
+		let triple = (b0 << 16) | (b1 << 8) | b2
+		sb.AppendByte(alphabet[(triple >> 18) & 0x3F])
+		sb.AppendByte(alphabet[(triple >> 12) & 0x3F])
+		sb.AppendByte(alphabet[(triple >> 6) & 0x3F])
+		sb.AppendByte(alphabet[triple & 0x3F])
+		i += 3
+	}
+	let rem = n - i
+	if rem == 1 {
+		let b0 = data[i] as I64
+		sb.AppendByte(alphabet[(b0 >> 2) & 0x3F])
+		sb.AppendByte(alphabet[(b0 & 0x03) << 4])
+	} else if rem == 2 {
+		let b0 = data[i] as I64
+		let b1 = data[i + 1] as I64
+		let pair = (b0 << 8) | b1
+		sb.AppendByte(alphabet[(pair >> 10) & 0x3F])
+		sb.AppendByte(alphabet[(pair >> 4) & 0x3F])
+		sb.AppendByte(alphabet[(pair & 0x0F) << 2])
+	}
+	sb.Build()
+}
+
+fun Base64UrlVal(b: U8) -> I64 {
+	if b >= b'A' && b <= b'Z' {
+		return (b - b'A') as I64
+	}
+	if b >= b'a' && b <= b'z' {
+		return 26 + (b - b'a') as I64
+	}
+	if b >= b'0' && b <= b'9' {
+		return 52 + (b - b'0') as I64
+	}
+	if b == b'-' {
+		return 62
+	}
+	if b == b'_' {
+		return 63
+	}
+	-1
+}
+
+/// URL-safe Base64 decoding (rejects invalid characters and malformed lengths).
+pub fun Base64UrlDecode(s: String) -> List[U8] ! tcore.TramError {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	let rem = n % 4
+	if rem == 1 {
+		return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: malformed base64url segment"))
+	}
+	let out = List[U8].WithCapacity(n * 3 / 4)
+	var i: I64 = 0
+	for i + 4 <= n {
+		let v0 = Base64UrlVal(bs[i])
+		let v1 = Base64UrlVal(bs[i + 1])
+		let v2 = Base64UrlVal(bs[i + 2])
+		let v3 = Base64UrlVal(bs[i + 3])
+		if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+			return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: invalid base64url character"))
+		}
+		let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+		out.Push(((triple >> 16) & 0xFF) as U8)
+		out.Push(((triple >> 8) & 0xFF) as U8)
+		out.Push((triple & 0xFF) as U8)
+		i += 4
+	}
+	if rem == 2 {
+		let v0 = Base64UrlVal(bs[i])
+		let v1 = Base64UrlVal(bs[i + 1])
+		if v0 < 0 || v1 < 0 {
+			return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: invalid base64url tail"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+	} else if rem == 3 {
+		let v0 = Base64UrlVal(bs[i])
+		let v1 = Base64UrlVal(bs[i + 1])
+		let v2 = Base64UrlVal(bs[i + 2])
+		if v0 < 0 || v1 < 0 || v2 < 0 {
+			return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: invalid base64url tail"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
+	}
+	.Ok(out)
+}
+
+fun EncodeStringArrayJson(sb: StringBuilder, xs: List[String]) {
+	sb.AppendByte(b'[')
+	var i: I64 = 0
+	for i < xs.Len() {
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		tcore.AppendJsonQuoted(sb, xs[i])
+		i += 1
+	}
+	sb.AppendByte(b']')
+}
+
+fun ExtractJsonStrList(obj: json.Value, key: String) -> List[String] {
+	let out: List[String] = []
+	match obj.Get(key) {
+		.Some(v) => {
+			if let .Arr(items) = v {
+				var i: I64 = 0
+				for i < items.Len() {
+					if let .Str(s) = items[i] {
+						out.Push(s)
+					}
+					i += 1
+				}
+			}
+		}
+		.None => {}
+	}
+	out
+}
+
+/// Computes the SHA-256 hex digest of a raw refresh token for safe database storage.
+pub fun HashRefreshToken(rawToken: String) -> String {
+	hash.Sha256Hex(("tram:refresh:" + rawToken).Bytes())
+}
+
+def StatelessTokenCodec {
+	/// Creates a `StatelessTokenCodec` using `profile` for signing/verification.
+	pub fun New(
+		profile: dyn CryptoProfile,
+		keyId: String,
+		issuer: String,
+		accessTtlSec: I64,
+		refreshTtlSec: I64,
+	) -> StatelessTokenCodec ! tcore.TramError {
+		StatelessTokenCodec.NewWithClock(profile, keyId, issuer, accessTtlSec, refreshTtlSec, .None)
+	}
+
+	internal fun NewWithClock(
+		profile: dyn CryptoProfile,
+		keyId: String,
+		issuer: String,
+		accessTtlSec: I64,
+		refreshTtlSec: I64,
+		clockMsFn: ?(() -> I64),
+	) -> StatelessTokenCodec ! tcore.TramError {
+		if accessTtlSec <= 0 || refreshTtlSec <= accessTtlSec {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_AUTH_TTL", "tram: refreshTtlSec must exceed positive accessTtlSec"))
+		}
+		let st = box CodecState{
+			profile: profile
+			keyId: keyId
+			issuer: if issuer.Len() > 0 { issuer } else { "tram" }
+			accessTtlMs: accessTtlSec.SaturatingMul(1000)
+			refreshTtlMs: refreshTtlSec.SaturatingMul(1000)
+			clockMsFn: clockMsFn
+			refreshTokens: Map[String, RefreshRecord].New()
+			revokedFamilies: Map[String, Bool].New()
+			verifiedCache: Map[String, CachedPrincipal].New()
+			maxCacheEntries: 4096
+			cacheTtlMs: 5000
+		}
+		.Ok(StatelessTokenCodec{ state: st; lock: tcore.NewTramLock() })
+	}
+
+	fun NowMs(self) -> I64 {
+		match (*self.state).clockMsFn {
+			.Some(fn) => fn()
+			.None => SystemWallMs()
+		}
+	}
+
+	/// Clears the short-TTL verified-token cache (useful for key rotation or uncached benchmarking).
+	pub fun ClearVerifyCache(self) {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).verifiedCache.Clear()
+		tcore.UnlockTram(lock)
+	}
+
+	/// Issues a fresh Access + Refresh token pair and registers the hashed refresh token in a new family.
+	pub fun IssuePair(self, principal: tcore.Principal) -> RefreshPair ! tcore.TramError {
+		let nowMs = self.NowMs()
+		let access = try self.IssueAccess(principal, time.Duration.FromMillis((*self.state).accessTtlMs))
+		let rnd = match rand.Bytes(32) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(tcore.TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+		}
+		let rawRefresh = Base64UrlEncode(rnd.AsSlice())
+		tcore.ZeroizeBytes(rnd)
+		let refreshHash = HashRefreshToken(rawRefresh)
+		let familyId = uuid.NewV7().ToString()
+		let expMs = nowMs.SaturatingAdd((*self.state).refreshTtlMs)
+
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).refreshTokens.Set(refreshHash, RefreshRecord{
+			familyId: familyId
+			principal: principal
+			expiresAtMs: expMs
+			consumed: false
+			revoked: false
+		})
+		tcore.UnlockTram(lock)
+
+		.Ok(RefreshPair{
+			accessToken: access
+			refreshToken: rawRefresh
+			refreshHash: refreshHash
+			familyId: familyId
+			expiresAtMs: expMs
+		})
+	}
+}
+
+def StatelessTokenCodec: SessionTokenCodec {
+	pub fun IssueAccess(self, principal: tcore.Principal, ttl: time.Duration) -> String ! tcore.TramError {
+		let ttlMs = ttl.AsMillis()
+		if ttlMs <= 0 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_TTL", "tram: access token TTL must be positive"))
+		}
+		let nowMs = self.NowMs()
+		let expMs = nowMs.SaturatingAdd(ttlMs)
+		let jti = uuid.NewV7().ToString()
+
+		let hdrSb = StringBuilder.WithCapacity(64)
+		hdrSb.Append(#"{"alg":"EdDSA","typ":"JWT","kid":"#)
+		tcore.AppendJsonQuoted(hdrSb, (*self.state).keyId)
+		hdrSb.AppendByte(b'}')
+		let hdrB64 = Base64UrlEncode(hdrSb.Build().Bytes())
+
+		let paySb = StringBuilder.WithCapacity(256)
+		paySb.Append(#"{"iss":"#)
+		tcore.AppendJsonQuoted(paySb, (*self.state).issuer)
+		paySb.Append(#","sub":"#)
+		tcore.AppendJsonQuoted(paySb, principal.subjectId)
+		paySb.Append(#","tid":"#)
+		tcore.AppendJsonQuoted(paySb, principal.tenantId)
+		paySb.Append(#","sid":"#)
+		tcore.AppendJsonQuoted(paySb, principal.sessionId)
+		paySb.Append(#","jti":"#)
+		tcore.AppendJsonQuoted(paySb, jti)
+		paySb.Append(#","roles":"#)
+		EncodeStringArrayJson(paySb, principal.roles)
+		paySb.Append(#","amr":"#)
+		EncodeStringArrayJson(paySb, principal.authMethods)
+		paySb.Append(#","iat":"#)
+		paySb.AppendI64(nowMs)
+		paySb.Append(#","exp":"#)
+		paySb.AppendI64(expMs)
+		paySb.AppendByte(b'}')
+		let payB64 = Base64UrlEncode(paySb.Build().Bytes())
+
+		let signingInput = hdrB64 + "." + payB64
+		let sig = try (*self.state).profile.Sign((*self.state).keyId, signingInput.Bytes())
+		let sigB64 = Base64UrlEncode(sig.AsSlice())
+		.Ok(signingInput + "." + sigB64)
+	}
+
+	pub fun VerifyAccess(self, token: String) -> tcore.Principal ! tcore.TramError {
+		if token.Bytes().Len() == 0 || token.Bytes().Len() > 8192 {
+			return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: invalid access token size"))
+		}
+		let nowMs = self.NowMs()
+		let tokenHash = hash.Sha256Hex(token.Bytes())
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if let .Some(cached) = (*self.state).verifiedCache.Get(tokenHash) {
+			if nowMs < cached.cacheExpMs && nowMs < cached.tokenExpMs &&
+					!(*self.state).revokedFamilies.Has(cached.principal.sessionId) {
+				tcore.UnlockTram(lock)
+				return .Ok(cached.principal)
+			}
+			_ = (*self.state).verifiedCache.Delete(tokenHash)
+		}
+		tcore.UnlockTram(lock)
+
+		let parts = token.Split(".")
+		if parts.Len() != 3 {
+			return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: malformed access token"))
+		}
+		let hdrBytes = try Base64UrlDecode(parts[0])
+		let hdrStr = String.FromBytes(hdrBytes.AsSlice())
+		let hdrJson = match json.Parse(hdrStr) {
+			.Ok(v) => v
+			.Err(_) => return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: invalid token header JSON"))
+		}
+		let alg = match hdrJson.Get("alg") {
+			.Some(.Str(s)) => s
+			_ => return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: missing token alg"))
+		}
+		if alg != "EdDSA" {
+			return .Err(tcore.TramError.Unauthorized("INVALID_ALG", "tram: unsupported token algorithm"))
+		}
+		let kid = match hdrJson.Get("kid") {
+			.Some(.Str(s)) => s
+			_ => (*self.state).keyId
+		}
+
+		let sigBytes = try Base64UrlDecode(parts[2])
+		let signingInput = parts[0] + "." + parts[1]
+		let verified = try (*self.state).profile.Verify(kid, signingInput.Bytes(), sigBytes.AsSlice())
+		if !verified {
+			return .Err(tcore.TramError.Unauthorized("INVALID_SIGNATURE", "tram: token signature verification failed"))
+		}
+
+		let payBytes = try Base64UrlDecode(parts[1])
+		let payStr = String.FromBytes(payBytes.AsSlice())
+		let payJson = match json.Parse(payStr) {
+			.Ok(v) => v
+			.Err(_) => return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: invalid token payload JSON"))
+		}
+		let iss = match payJson.Get("iss") {
+			.Some(.Str(s)) => s
+			_ => ""
+		}
+		if iss != (*self.state).issuer {
+			return .Err(tcore.TramError.Unauthorized("INVALID_ISSUER", "tram: token issuer mismatch"))
+		}
+		let expMs = match payJson.Get("exp") {
+			.Some(.Int(n)) => n
+			_ => return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: missing token exp"))
+		}
+		if nowMs >= expMs {
+			return .Err(tcore.TramError.Unauthorized("TOKEN_EXPIRED", "tram: access token has expired"))
+		}
+		let sub = match payJson.Get("sub") {
+			.Some(.Str(s)) => s
+			_ => return .Err(tcore.TramError.Unauthorized("INVALID_TOKEN", "tram: missing token sub"))
+		}
+		let tid = match payJson.Get("tid") {
+			.Some(.Str(s)) => s
+			_ => ""
+		}
+		let sid = match payJson.Get("sid") {
+			.Some(.Str(s)) => s
+			_ => ""
+		}
+		let roles = ExtractJsonStrList(payJson, "roles")
+		let amr = ExtractJsonStrList(payJson, "amr")
+		let principal = tcore.Principal{
+			subjectId: sub
+			tenantId: tid
+			roles: roles
+			authMethods: amr
+			sessionId: sid
+		}
+
+		tcore.LockTram(lock)
+		if (*self.state).revokedFamilies.Has(sid) {
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Unauthorized("SESSION_REVOKED", "tram: session family has been revoked"))
+		}
+		if (*self.state).verifiedCache.Len() >= (*self.state).maxCacheEntries {
+			PruneExpiredVerifiedCacheLocked(self.state, nowMs)
+		}
+		if (*self.state).verifiedCache.Len() < (*self.state).maxCacheEntries {
+			let shortExp = nowMs.SaturatingAdd((*self.state).cacheTtlMs)
+			let cacheExp = if expMs < shortExp { expMs } else { shortExp }
+			(*self.state).verifiedCache.Set(
+				tokenHash,
+				CachedPrincipal{ principal: principal; cacheExpMs: cacheExp; tokenExpMs: expMs },
+			)
+		}
+		tcore.UnlockTram(lock)
+		.Ok(principal)
+	}
+
+	pub fun RotateRefresh(self, refreshHash: String, nowMs: I64) -> RefreshPair ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let rec = match (*self.state).refreshTokens.Get(refreshHash) {
+			.Some(r) => r
+			.None => {
+				tcore.UnlockTram(lock)
+				return .Err(tcore.TramError.Unauthorized("INVALID_REFRESH", "tram: refresh token not recognized"))
+			}
+		}
+		// Replay detection: reusing a consumed refresh token immediately revokes the entire family!
+		if rec.consumed || rec.revoked || (*self.state).revokedFamilies.Has(rec.familyId) {
+			(*self.state).revokedFamilies.Set(rec.familyId, true)
+			(*self.state).verifiedCache.Clear()
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Unauthorized(
+				"REFRESH_REPLAY_REVOKED",
+				"tram: refresh token replay detected; session family revoked",
+			))
+		}
+		if nowMs >= rec.expiresAtMs {
+			(*self.state).refreshTokens.Set(refreshHash, RefreshRecord{
+				familyId: rec.familyId
+				principal: rec.principal
+				expiresAtMs: rec.expiresAtMs
+				consumed: true
+				revoked: true
+			})
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Unauthorized("REFRESH_EXPIRED", "tram: refresh token expired"))
+		}
+		// Atomically mark old token consumed before issuing replacement.
+		(*self.state).refreshTokens.Set(refreshHash, RefreshRecord{
+			familyId: rec.familyId
+			principal: rec.principal
+			expiresAtMs: rec.expiresAtMs
+			consumed: true
+			revoked: false
+		})
+		let accessTtlMs = (*self.state).accessTtlMs
+		let refreshTtlMs = (*self.state).refreshTtlMs
+		tcore.UnlockTram(lock)
+
+		let newAccess = try self.IssueAccess(rec.principal, time.Duration.FromMillis(accessTtlMs))
+		let rnd = match rand.Bytes(32) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(tcore.TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+		}
+		let rawRefresh = Base64UrlEncode(rnd.AsSlice())
+		tcore.ZeroizeBytes(rnd)
+		let newHash = HashRefreshToken(rawRefresh)
+		let newExpMs = nowMs.SaturatingAdd(refreshTtlMs)
+
+		tcore.LockTram(lock)
+		if (*self.state).revokedFamilies.Has(rec.familyId) {
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Unauthorized("SESSION_REVOKED", "tram: session family was revoked"))
+		}
+		(*self.state).refreshTokens.Set(newHash, RefreshRecord{
+			familyId: rec.familyId
+			principal: rec.principal
+			expiresAtMs: newExpMs
+			consumed: false
+			revoked: false
+		})
+		tcore.UnlockTram(lock)
+
+		.Ok(RefreshPair{
+			accessToken: newAccess
+			refreshToken: rawRefresh
+			refreshHash: newHash
+			familyId: rec.familyId
+			expiresAtMs: newExpMs
+		})
+	}
+
+	pub fun RevokeFamily(self, familyId: String) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).revokedFamilies.Set(familyId, true)
+		(*self.state).verifiedCache.Clear()
+		tcore.UnlockTram(lock)
+		.Ok(.())
+	}
+}
+
+fun PruneExpiredVerifiedCacheLocked(st: ^CodecState, nowMs: I64) {
+	let drop: List[String] = []
+	for k in (*st).verifiedCache.Keys() {
+		if let .Some(e) = (*st).verifiedCache.Get(k) {
+			if nowMs >= e.cacheExpMs || nowMs >= e.tokenExpMs {
+				drop.Push(k)
+			}
+		}
+	}
+	var i: I64 = 0
+	for i < drop.Len() {
+		_ = (*st).verifiedCache.Delete(drop[i])
+		i += 1
+	}
+	if (*st).verifiedCache.Len() >= (*st).maxCacheEntries {
+		(*st).verifiedCache.Clear()
+	}
+}
+
+/// Extracts a raw `Authorization: Bearer <token>` credential (case-insensitive `Bearer` scheme).
+pub fun ExtractBearerToken(headers: Map[String, String]) -> ?String {
+	let auth = match tcore.LookupHeaderCI(headers, "Authorization") {
+		.Some(v) => v.Trim()
+		.None => return .None
+	}
+	if auth.Len() <= 7 {
+		return .None
+	}
+	let prefix = auth.Slice(0, 7).ToAsciiLower()
+	if prefix != "bearer " {
+		return .None
+	}
+	let tok = auth.Slice(7, auth.Len()).Trim()
+	if tok.Len() == 0 {
+		return .None
+	}
+	.Some(tok)
+}
+
+/// Extracts a named cookie value from the `Cookie` request header.
+pub fun ExtractCookieValue(headers: Map[String, String], cookieName: String) -> ?String {
+	let raw = match tcore.LookupHeaderCI(headers, "Cookie") {
+		.Some(v) => v
+		.None => return .None
+	}
+	let parts = raw.Split(";")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let kv = parts[i].Trim()
+		let eqIdx = tcore.FindByteIndex(kv, b'=')
+		if eqIdx > 0 {
+			let name = kv.Slice(0, eqIdx).Trim()
+			if name == cookieName {
+				let val = kv.Slice(eqIdx + 1, kv.Len()).Trim()
+				return .Some(val)
+			}
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Formats a hardened `Set-Cookie` header for browser session cookies (`HttpOnly; SameSite=Lax|Strict; Secure`).
+pub fun FormatSessionCookie(name: String, value: String, maxAgeSec: I64, secure: Bool, strictSameSite: Bool) -> String {
+	let sb = StringBuilder.WithCapacity(128)
+	sb.Append(name)
+	sb.AppendByte(b'=')
+	sb.Append(value)
+	sb.Append("; Path=/; HttpOnly; Max-Age=")
+	sb.AppendI64(maxAgeSec)
+	sb.Append("; SameSite=")
+	sb.Append(if strictSameSite { "Strict" } else { "Lax" })
+	if secure {
+		sb.Append("; Secure")
+	}
+	sb.Build()
+}
+
+/// Validates browser CSRF defenses (`Sec-Fetch-Site` + constant-time double-submit `X-CSRF-Token` == cookie).
+pub fun VerifyBrowserCsrf(headers: Map[String, String], csrfCookieName: String) -> Unit ! tcore.TramError {
+	if let .Some(fetchSite) = tcore.LookupHeaderCI(headers, "Sec-Fetch-Site") {
+		let s = fetchSite.Trim().ToAsciiLower()
+		if s == "cross-site" {
+			return .Err(tcore.TramError.Forbidden("CSRF_CROSS_SITE", "tram: cross-site browser mutation rejected"))
+		}
+	}
+	let headerTok = match tcore.LookupHeaderCI(headers, "X-CSRF-Token") {
+		.Some(v) => v.Trim()
+		.None => return .Err(tcore.TramError.Forbidden("CSRF_MISSING", "tram: missing X-CSRF-Token header"))
+	}
+	let cookieTok = match ExtractCookieValue(headers, csrfCookieName) {
+		.Some(v) => v.Trim()
+		.None => return .Err(tcore.TramError.Forbidden("CSRF_MISSING", "tram: missing CSRF cookie"))
+	}
+	if headerTok.Len() < 16 || !tcore.ConstantTimeStrEq(headerTok, cookieTok) {
+		return .Err(tcore.TramError.Forbidden("CSRF_MISMATCH", "tram: CSRF token validation failed"))
+	}
+	.Ok(.())
+}
+
+/// Result of dual-track request authentication (`Authorization: Bearer` OR Browser `HttpOnly` Cookie + CSRF).
+pub struct AuthResult {
+	pub principal: tcore.Principal
+	pub track: AuthTrack
+}
+
+/// Authenticates a request via dual-track stateless auth:
+/// - Track A (App / MiniProgram / API): `Authorization: Bearer <AccessToken>` (no CSRF required)
+/// - Track B (Browser): `HttpOnly` session cookie + CSRF check on state-changing HTTP methods (`POST`/`PUT`/`PATCH`/`DELETE`)
+pub fun AuthenticateDualTrack(
+	codec: dyn SessionTokenCodec,
+	method: String,
+	headers: Map[String, String],
+	sessionCookieName: String,
+	csrfCookieName: String,
+) -> AuthResult ! tcore.TramError {
+	if let .Some(bearer) = ExtractBearerToken(headers) {
+		let principal = try codec.VerifyAccess(bearer)
+		return .Ok(AuthResult{ principal: principal; track: .BearerToken })
+	}
+	if let .Some(cookieTok) = ExtractCookieValue(headers, sessionCookieName) {
+		let m = method.ToAsciiUpper()
+		if m != "GET" && m != "HEAD" && m != "OPTIONS" {
+			try VerifyBrowserCsrf(headers, csrfCookieName)
+		}
+		let principal = try codec.VerifyAccess(cookieTok)
+		return .Ok(AuthResult{ principal: principal; track: .BrowserCookie })
+	}
+	.Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "tram: authentication credentials required"))
+}
+
+// ============================================================================
+// MiniProgram / App Short-Lived Single-Use WS/SSE TicketStore
+// ============================================================================
+
+struct TicketEntry {
+	principal: tcore.Principal
+	purpose: String
+	expiresAtMs: I64
+	consumed: Bool
+}
+
+struct TicketStoreState {
+	tickets: Map[String, TicketEntry]
+	maxEntries: I64
+	defaultTtlMs: I64
+}
+
+/// Thread-safe, single-use, short-lived ticket store for WeChat/Alipay MiniProgram WS & SSE handshakes
+/// where custom HTTP `Authorization` headers cannot be attached to `connectSocket`.
+pub struct TicketStore {
+	state: ^TicketStoreState
+	lock: tcore.TramLock
+}
+
+def TicketStore {
+	/// Creates a bounded `TicketStore` (default TTL clamped to `<= 30,000 ms`).
+	pub fun New(maxEntries: I64, defaultTtlMs: I64) -> TicketStore ! tcore.TramError {
+		if maxEntries <= 0 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_TICKET_CAP", "tram: TicketStore maxEntries must be positive"))
+		}
+		if defaultTtlMs <= 0 || defaultTtlMs > 30000 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_TICKET_TTL", "tram: WS/SSE ticket TTL must be in 1..30000 ms"))
+		}
+		let st = box TicketStoreState{
+			tickets: Map[String, TicketEntry].New()
+			maxEntries: maxEntries
+			defaultTtlMs: defaultTtlMs
+		}
+		.Ok(TicketStore{ state: st; lock: tcore.NewTramLock() })
+	}
+
+	/// Issues a random single-use ticket bound to `principal` and `purpose` (e.g. `"ws"` or `"sse"`).
+	pub fun IssueAt(self, principal: tcore.Principal, purpose: String, nowMs: I64) -> String ! tcore.TramError {
+		let rnd = match rand.Bytes(24) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(tcore.TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+		}
+		let ticket = Base64UrlEncode(rnd.AsSlice())
+		tcore.ZeroizeBytes(rnd)
+		let ticketHash = hash.Sha256Hex(("tram:ticket:" + ticket).Bytes())
+
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		if (*self.state).tickets.Len() >= (*self.state).maxEntries {
+			PruneExpiredTicketsLocked(self.state, nowMs)
+		}
+		if (*self.state).tickets.Len() >= (*self.state).maxEntries {
+			return .Err(tcore.TramError.TooManyRequests("tram: ticket store saturated", 1))
+		}
+		let expMs = nowMs.SaturatingAdd((*self.state).defaultTtlMs)
+		(*self.state).tickets.Set(ticketHash, TicketEntry{
+			principal: principal
+			purpose: purpose
+			expiresAtMs: expMs
+			consumed: false
+		})
+		.Ok(ticket)
+	}
+
+	/// Atomically consumes a ticket once; rejects expired, wrong-purpose, or replayed tickets.
+	pub fun ConsumeAt(self, ticket: String, expectedPurpose: String, nowMs: I64) -> tcore.Principal ! tcore.TramError {
+		if ticket.Len() == 0 {
+			return .Err(tcore.TramError.Unauthorized("INVALID_TICKET", "tram: empty ticket"))
+		}
+		let ticketHash = hash.Sha256Hex(("tram:ticket:" + ticket).Bytes())
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let entry = match (*self.state).tickets.Get(ticketHash) {
+			.Some(e) => e
+			.None => return .Err(tcore.TramError.Unauthorized("INVALID_TICKET", "tram: unknown or expired ticket"))
+		}
+		// Immediately delete so every ticket is strictly single-use.
+		_ = (*self.state).tickets.Delete(ticketHash)
+		if entry.consumed || nowMs >= entry.expiresAtMs {
+			return .Err(tcore.TramError.Unauthorized("TICKET_EXPIRED", "tram: ticket expired or already used"))
+		}
+		if entry.purpose != expectedPurpose {
+			return .Err(tcore.TramError.Unauthorized("TICKET_PURPOSE_MISMATCH", "tram: ticket purpose mismatch"))
+		}
+		.Ok(entry.principal)
+	}
+}
+
+fun PruneExpiredTicketsLocked(st: ^TicketStoreState, nowMs: I64) {
+	let expired: List[String] = []
+	for k in (*st).tickets.Keys() {
+		if let .Some(e) = (*st).tickets.Get(k) {
+			if e.consumed || nowMs >= e.expiresAtMs {
+				expired.Push(k)
+			}
+		}
+	}
+	var i: I64 = 0
+	for i < expired.Len() {
+		_ = (*st).tickets.Delete(expired[i])
+		i += 1
+	}
+}
+
+// ============================================================================
+// MLPS3 5-Fail Account + IP Dual Lockout Guard
+// ============================================================================
+
+struct FailRecord {
+	failures: I64
+	lockedUntilMs: I64
+}
+
+struct LockoutState {
+	maxFailures: I64
+	lockDurationMs: I64
+	maxKeys: I64
+	accounts: Map[String, FailRecord]
+	ips: Map[String, FailRecord]
+}
+
+/// Thread-safe MLPS3 brute-force lockout guard enforcing dual Account + IP failure caps (default 5 fails -> 15m lock).
+pub struct LoginLockoutGuard {
+	state: ^LockoutState
+	lock: tcore.TramLock
+}
+
+def LoginLockoutGuard {
+	/// Creates a lockout guard (`maxFailures = 5`, `lockDurationMs = 900_000` [15 min], bounded `maxKeys`).
+	pub fun New(maxFailures: I64, lockDurationMs: I64, maxKeys: I64) -> LoginLockoutGuard ! tcore.TramError {
+		if maxFailures <= 0 || lockDurationMs <= 0 || maxKeys <= 0 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_LOCKOUT", "tram: lockout parameters must be positive"))
+		}
+		let st = box LockoutState{
+			maxFailures: maxFailures
+			lockDurationMs: lockDurationMs
+			maxKeys: maxKeys
+			accounts: Map[String, FailRecord].New()
+			ips: Map[String, FailRecord].New()
+		}
+		.Ok(LoginLockoutGuard{ state: st; lock: tcore.NewTramLock() })
+	}
+
+	/// Checks whether either `accountKey` or `clientIp` is currently locked at `nowMs`.
+	pub fun CheckAllowedAt(self, accountKey: String, clientIp: String, nowMs: I64) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		if let .Some(ar) = (*self.state).accounts.Get(accountKey) {
+			if nowMs < ar.lockedUntilMs {
+				let remSec = (ar.lockedUntilMs.SaturatingSub(nowMs) + 999) / 1000
+				return .Err(tcore.TramError.TooManyRequests("tram: account temporarily locked after repeated failures", remSec))
+			}
+		}
+		if let .Some(ir) = (*self.state).ips.Get(clientIp) {
+			if nowMs < ir.lockedUntilMs {
+				let remSec = (ir.lockedUntilMs.SaturatingSub(nowMs) + 999) / 1000
+				return .Err(tcore.TramError.TooManyRequests("tram: client IP temporarily locked after repeated failures", remSec))
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Records an authentication failure for both `accountKey` and `clientIp`, returning `true` if lockout tripped.
+	pub fun RecordFailureAt(self, accountKey: String, clientIp: String, nowMs: I64) -> Bool {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let trippedAcc = BumpFailureMap(
+			(*self.state).accounts,
+			accountKey,
+			(*self.state).maxFailures,
+			(*self.state).lockDurationMs,
+			(*self.state).maxKeys,
+			nowMs,
+		)
+		let trippedIp = BumpFailureMap(
+			(*self.state).ips,
+			clientIp,
+			(*self.state).maxFailures,
+			(*self.state).lockDurationMs,
+			(*self.state).maxKeys,
+			nowMs,
+		)
+		trippedAcc || trippedIp
+	}
+
+	/// Clears failure counters for `accountKey` upon successful login.
+	pub fun RecordSuccess(self, accountKey: String) {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		_ = (*self.state).accounts.Delete(accountKey)
+		tcore.UnlockTram(lock)
+	}
+}
+
+fun BumpFailureMap(
+	m: Map[String, FailRecord],
+	key: String,
+	maxFailures: I64,
+	lockDurationMs: I64,
+	maxKeys: I64,
+	nowMs: I64,
+) -> Bool {
+	if !m.Has(key) && m.Len() >= maxKeys {
+		// Step 1: Evict expired lockout entries first to bound memory strictly.
+		let drop: List[String] = []
+		for k in m.Keys() {
+			if let .Some(r) = m.Get(k) {
+				if r.lockedUntilMs > 0 && nowMs >= r.lockedUntilMs {
+					drop.Push(k)
+				}
+			}
+		}
+		var i: I64 = 0
+		for i < drop.Len() {
+			_ = m.Delete(drop[i])
+			i += 1
+		}
+		// Step 2: If still full, evict ONLY unlocked entries (NEVER clear actively locked accounts/IPs!).
+		if m.Len() >= maxKeys {
+			var evictKey = ""
+			var minFails: I64 = 9223372036854775807
+			for k in m.Keys() {
+				if let .Some(r) = m.Get(k) {
+					let isActivelyLocked = r.lockedUntilMs > 0 && nowMs < r.lockedUntilMs
+					if !isActivelyLocked && r.failures < minFails {
+						minFails = r.failures
+						evictKey = k
+					}
+				}
+			}
+			if evictKey.Len() > 0 {
+				_ = m.Delete(evictKey)
+			} else {
+				// All slots are actively locked: preserve every active lockout intact (never m.Clear()!).
+				return false
+			}
+		}
+	}
+	var cur = match m.Get(key) {
+		.Some(r) => r
+		.None => FailRecord{ failures: 0; lockedUntilMs: 0 }
+	}
+	if cur.lockedUntilMs > 0 && nowMs >= cur.lockedUntilMs {
+		cur = FailRecord{ failures: 0; lockedUntilMs: 0 }
+	}
+	let nextFails = cur.failures + 1
+	var lockedUntil = cur.lockedUntilMs
+	var tripped = false
+	if nextFails >= maxFailures {
+		lockedUntil = nowMs.SaturatingAdd(lockDurationMs)
+		tripped = true
+	}
+	m.Set(key, FailRecord{ failures: nextFails; lockedUntilMs: lockedUntil })
+	tripped
+}

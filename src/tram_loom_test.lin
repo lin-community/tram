@@ -2,20 +2,21 @@
 
 @file:When(BuildTarget.IS_TEST && BuildTarget.Feature("views-loom"))
 
+import tram.web as tweb
 import dep_loom_ui as loom_ui
 import std.testing
 
 @Test
 fun TestLoomUiSafeHtmlAndAdminShell(t: ^testing.Test) {
-	let card = DefaultAdminMetricCard("Active Pools", "16", "+2")
+	let card = tweb.DefaultAdminMetricCard("Active Pools", "16", "+2")
 	let vnode = loom_ui.Div("panel", [card, loom_ui.P("note", "<script>xss()</script>")])
-	let safe = SafeHtml.FromVNode(vnode)
+	let safe = tweb.SafeHtml.FromVNode(vnode)
 	let html = safe.AsString()
 	t.Equal(html.Contains("Active Pools"), true, "loom-ui MetricCard rendered")
 	t.Equal(html.Contains("&lt;script&gt;xss()&lt;/script&gt;"), true, "loom-ui escaped untrusted text")
 	t.Equal(html.Contains("<script>"), false, "no raw script tag")
 
-	let page = RenderLoomAdminPage("Tram <Admin>", vnode)
+	let page = tweb.RenderLoomAdminPage("Tram <Admin>", vnode)
 	let full = page.AsString()
 	t.Equal(full.Contains("viewport-fit=cover"), true, "Mobile-First PWA viewport present")
 	t.Equal(full.Contains("Tram &lt;Admin&gt;"), true, "admin title escaped")

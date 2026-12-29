@@ -9,7 +9,9 @@
 - **零漂移内部文档生成（`tram docs gen [--check]`）**：第 10 个 CLI 命令，扫描 `app/modules/*/`、`db/migrations/*.up.sql` 与 `tram.toml` 确定性生成 4 份文档（含 Mermaid 依赖图的 `ARCHITECTURE.md`、`API_REFERENCE.md`、`DB_DICTIONARY.md`、`SECURITY_AND_AUDIT.md`），支持 CI `--check` 漂移检测。
 - **强迫症级静态护栏（`TRAM001`–`TRAM010`）**：`tram check --strict` 全覆盖写接口策略（`TRAM001`）、参数化 SQL（`TRAM002`）、跨模块隔离（`TRAM003`/`TRAM009`）、N+1 拦截（`TRAM004`）、8 项必过安全测试（`TRAM005`）、外置配置卫生（`TRAM006`）、严格分层（`TRAM007`）、模块 7+1 文件白名单与迁移配对正则（`TRAM008`）、禁止 Handler 裸返实体（`TRAM009`）及 `snake_case`/DTO/Policy/Repo/Service 命名与行数复杂度上限（`TRAM010`）。
 - **零黑魔法显式架构与 RFC 9457 统一错误**：全链路强类型错误（`-> T ! TramError`）、显式 `TramApp` 路由/Schema/错误码注册表、生产敏感信息自动剥离及面向 AI 的 `IntrospectJson()`。
-- **双轨无状态认证、合规基座与渐进裁剪**：浏览器 Cookie+CSRF / App & 小程序 Bearer+Refresh 旋转与重放吊销、短效单次 WS/SSE `TicketStore`、Argon2id + 5 次失败锁定、三员分立互斥、防篡改 `AuditChain`、`magic-mime` 流式上传安检、`loom-ui` `/_admin` 运维门户（联动 `/_docs`、`/openapi.json`、迁移、拓扑与 `install.lock` 状态卡片）及 `starter` / `pro` / `gov-pqc` 精准裁剪。
+- **6 层严格无环子包架构与渐进裁剪**：
+  - 按 Lin 原生目录即模块拆分为 6 层无环子包：`tram.core`、`tram.security`、`tram.data`、`tram.web`、`tram.install`、`tram.features`，根门面 `import tram` 保留 `VERSION` 与高频结构体/枚举/转发辅助函数；DIP Trait 直接按子包显式导入（如 `import tram.core as tcore`、`import tram.security as tsec`）。
+  - 双轨无状态认证、防篡改 `AuditChain`、`magic-mime` 流式上传安检、`loom-ui` `/_admin` 运维门户与 `starter` / `pro` / `gov-pqc` 编译期精准裁剪。
 
 ## 许可证
 

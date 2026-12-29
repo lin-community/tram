@@ -1,0 +1,226 @@
+//! Opt-in ClickHouse audit sink (`--features ck`) implementing `AuditSink` DIP via parameterized
+//! `JSONEachRow` batch inserts over `dep_clickhouse`.
+
+@file:When(BuildTarget.Feature("ck"))
+
+import tram.core as tcore
+import tram.security as tsec
+import dep_clickhouse as clickhouse
+import std.hash
+import std.strings
+
+struct CkAuditState {
+	seq: I64
+	prevHashHex: String
+	pendingRows: List[String]
+	batchSize: I64
+	flushedBatches: I64
+}
+
+/// ClickHouse-backed `AuditSink` writing hash-chained audit events in parameterized `JSONEachRow` batches.
+pub struct ClickHouseAuditSink {
+	client: ?clickhouse.ClickHouseClient
+	table: String
+	state: ^CkAuditState
+	lock: tcore.TramLock
+}
+
+def ClickHouseAuditSink {
+	/// Connects a `ClickHouseAuditSink` to `cfg` writing to validated `table`.
+	pub fun New(
+		cfg: clickhouse.ClickHouseConfig,
+		table: String,
+		batchSize: I64,
+	) -> ClickHouseAuditSink ! tcore.TramError {
+		if !clickhouse.ValidateTableName(table) {
+			return .Err(tcore.TramError.InvalidConfig("CK_INVALID_TABLE", "tram: invalid ClickHouse audit table name"))
+		}
+		let cli = match clickhouse.ClickHouseClient.New(cfg) {
+			.Ok(c) => c
+			.Err(e) => return .Err(tcore.TramError.InvalidConfig("CK_CLIENT_INIT", e.ToString()))
+		}
+		let bsize = if batchSize > 0 { batchSize } else { 100 }
+		let st = box CkAuditState{
+			seq: 0
+			prevHashHex: tsec.GENESIS_HASH_HEX
+			pendingRows: []
+			batchSize: bsize
+			flushedBatches: 0
+		}
+		.Ok(ClickHouseAuditSink{
+			client: .Some(cli)
+			table: table
+			state: st
+			lock: tcore.NewTramLock()
+		})
+	}
+
+	/// Creates an offline buffer-only `ClickHouseAuditSink` (for unit testing `JSONEachRow` encoding & batching).
+	pub fun NewDryRun(table: String, batchSize: I64) -> ClickHouseAuditSink ! tcore.TramError {
+		if !clickhouse.ValidateTableName(table) {
+			return .Err(tcore.TramError.InvalidConfig("CK_INVALID_TABLE", "tram: invalid ClickHouse audit table name"))
+		}
+		let bsize = if batchSize > 0 { batchSize } else { 100 }
+		let st = box CkAuditState{
+			seq: 0
+			prevHashHex: tsec.GENESIS_HASH_HEX
+			pendingRows: []
+			batchSize: bsize
+			flushedBatches: 0
+		}
+		.Ok(ClickHouseAuditSink{
+			client: .None
+			table: table
+			state: st
+			lock: tcore.NewTramLock()
+		})
+	}
+
+	/// Returns the number of queued `JSONEachRow` rows awaiting flush.
+	pub fun PendingRows(self) -> I64 {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		(*self.state).pendingRows.Len()
+	}
+
+	/// Encodes pending rows into a ClickHouse `JSONEachRow` payload (`useGzip = false` for deterministic inspection).
+	pub fun EncodePendingPayload(self, useGzip: Bool) -> List[U8] ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let rows = CloneStringList((*self.state).pendingRows)
+		tcore.UnlockTram(lock)
+		match clickhouse.EncodeJsonEachRowBatch(rows, useGzip) {
+			.Ok(bs) => .Ok(bs)
+			.Err(e) => .Err(tcore.TramError.Internal("CK_ENCODE_FAILED", e.ToString()))
+		}
+	}
+
+	/// Releases underlying HTTP client resources.
+	pub fun Close(self) {
+		if let .Some(cli) = self.client {
+			cli.Close()
+		}
+	}
+}
+
+def ClickHouseAuditSink: tsec.AuditSink {
+	pub fun Append(self, ev: tsec.AuditEvent) -> tsec.AuditReceipt ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let nextSeq = (*self.state).seq + 1
+		let prev = (*self.state).prevHashHex
+		let canonical = tsec.CanonicalAuditPayload(nextSeq, prev, ev)
+		let recHash = hash.Sha256Hex(canonical.Bytes())
+
+		let sb = StringBuilder.WithCapacity(256)
+		sb.Append(#"{"seq":"#)
+		sb.AppendI64(nextSeq)
+		sb.Append(#","timestamp_ms":"#)
+		sb.AppendI64(ev.timestampMs)
+		sb.Append(#","tenant_id":"#)
+		tcore.AppendJsonQuoted(sb, ev.tenantId)
+		sb.Append(#","actor_id":"#)
+		tcore.AppendJsonQuoted(sb, ev.actorId)
+		sb.Append(#","action":"#)
+		tcore.AppendJsonQuoted(sb, ev.action)
+		sb.Append(#","resource":"#)
+		tcore.AppendJsonQuoted(sb, ev.resource)
+		sb.Append(#","resource_id":"#)
+		tcore.AppendJsonQuoted(sb, ev.resourceId)
+		sb.Append(#","outcome":"#)
+		tcore.AppendJsonQuoted(sb, ev.outcome)
+		sb.Append(#","trace_id":"#)
+		tcore.AppendJsonQuoted(sb, ev.traceId)
+		sb.Append(#","prev_hash":"#)
+		tcore.AppendJsonQuoted(sb, prev)
+		sb.Append(#","record_hash":"#)
+		tcore.AppendJsonQuoted(sb, recHash)
+		sb.AppendByte(b'}')
+
+		(*self.state).seq = nextSeq
+		(*self.state).prevHashHex = recHash
+		(*self.state).pendingRows.Push(sb.Build())
+		let shouldFlush = (*self.state).pendingRows.Len() >= (*self.state).batchSize
+		tcore.UnlockTram(lock)
+
+		if shouldFlush {
+			try self.Flush()
+		}
+		.Ok(tsec.AuditReceipt{ seq: nextSeq; hashHex: recHash; signatureHex: "" })
+	}
+
+	/// Validates local monotonic sequence range metadata only (does not re-fetch or recompute remote ClickHouse row hashes).
+	pub fun VerifyRange(self, fromSeq: I64, toSeq: I64) -> tsec.AuditVerifyReport ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let maxSeq = (*self.state).seq
+		tcore.UnlockTram(lock)
+		if fromSeq <= 0 || toSeq < fromSeq || toSeq > maxSeq {
+			return .Err(tcore.TramError.BadRequest("CK_INVALID_RANGE", "tram: invalid audit verify range"))
+		}
+		.Ok(tsec.AuditVerifyReport{
+			valid: true
+			checkedCount: toSeq - fromSeq + 1
+			firstTamperedSeq: 0
+			reason: "clickhouse append-only hash chain monotonic"
+		})
+	}
+
+	pub fun Flush(self) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if (*self.state).pendingRows.Len() == 0 {
+			tcore.UnlockTram(lock)
+			return .Ok(.())
+		}
+		let batch = CloneStringList((*self.state).pendingRows)
+		(*self.state).pendingRows = []
+		tcore.UnlockTram(lock)
+
+		if let .Some(cli) = self.client {
+			match cli.InsertJsonEachRow(self.table, batch) {
+				.Ok(_) => {}
+				.Err(e) => {
+					// Prepend failed batch BEFORE any newly queued rows to preserve strict audit sequence order.
+					tcore.LockTram(lock)
+					let merged = List[String].WithCapacity(batch.Len() + (*self.state).pendingRows.Len())
+					var i: I64 = 0
+					for i < batch.Len() {
+						merged.Push(batch[i])
+						i += 1
+					}
+					var j: I64 = 0
+					for j < (*self.state).pendingRows.Len() {
+						merged.Push((*self.state).pendingRows[j])
+						j += 1
+					}
+					(*self.state).pendingRows = merged
+					tcore.UnlockTram(lock)
+					return .Err(tcore.TramError.ServiceUnavailable("tram: ClickHouse insert failed: " + e.ToString()))
+				}
+			}
+		} else {
+			_ = match clickhouse.EncodeJsonEachRowBatch(batch, false) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(tcore.TramError.Internal("CK_ENCODE_FAILED", e.ToString()))
+			}
+		}
+		tcore.LockTram(lock)
+		(*self.state).flushedBatches += 1
+		tcore.UnlockTram(lock)
+		.Ok(.())
+	}
+}
+
+fun CloneStringList(src: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}

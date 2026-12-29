@@ -2,6 +2,10 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import tram.web as tweb
 import db
 import grove.log
 import magic_mime
@@ -17,12 +21,12 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 	defer {
 		profile.Close()
 	}
-	let audit = AuditChain.New(profile, "k1")
-	let localStore = LocalObjectStorage.New("https://cdn.example.com", profile, "k1", .Some(audit))
-	let registry = StorageRegistry.New("local", localStore)
+	let audit = tsec.AuditChain.New(profile, "k1")
+	let localStore = tdata.LocalObjectStorage.New("https://cdn.example.com", profile, "k1", .Some(audit))
+	let registry = tdata.StorageRegistry.New("local", localStore)
 
 	// Configure two isolated buckets: public-avatars (Public) and private-docs (Private).
-	match registry.RegisterBucket(BucketRule{
+	match registry.RegisterBucket(tdata.BucketRule{
 		bucket: "public-avatars"
 		visibility: .Public
 		maxBytes: 1048576
@@ -33,7 +37,7 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
 	}
-	match registry.RegisterBucket(BucketRule{
+	match registry.RegisterBucket(tdata.BucketRule{
 		bucket: "private-docs"
 		visibility: .Private
 		maxBytes: 2097152
@@ -81,7 +85,7 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 	// Multi-bucket isolation: looking up in wrong bucket fails!
 	match localStore.GetObject("public-avatars", meta.key, "tenant-a") {
 		.Ok(_) => t.Fail("cross-bucket read must fail")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.NotFound, "bucket isolation enforced")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.NotFound, "bucket isolation enforced")
 	}
 
 	// Tenant ACL denial on Private object!
@@ -115,12 +119,12 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 		29,
 	) {
 		.Ok(_) => t.Fail("polyglot upload must be blocked")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "polyglot rejected")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unprocessable, "polyglot rejected")
 	}
 
 	// Signed download URL verification: valid, expired, tampered!
 	let expSec: I64 = 1700000300
-	let signedUrl = match SignLocalDownloadUrl(profile, "k1", "https://cdn.example.com", "private-docs", meta.key, expSec) {
+	let signedUrl = match tdata.SignLocalDownloadUrl(profile, "k1", "https://cdn.example.com", "private-docs", meta.key, expSec) {
 		.Ok(u) => u
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -128,20 +132,20 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 		}
 	}
 	let sigMarker = "&sig="
-	let sigPos = FindSubstr(signedUrl, sigMarker, 0)
+	let sigPos = tcore.FindSubstr(signedUrl, sigMarker, 0)
 	t.Equal(sigPos > 0, true, "signed URL includes sig query param")
 	let sigHex = signedUrl.Slice(sigPos + sigMarker.Len(), signedUrl.Len())
 
-	match VerifyLocalDownloadUrl(profile, "k1", "private-docs", meta.key, expSec, sigHex, 1700000100) {
+	match tdata.VerifyLocalDownloadUrl(profile, "k1", "private-docs", meta.key, expSec, sigHex, 1700000100) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("valid signed URL should verify: " + e.ToString())
 	}
-	match VerifyLocalDownloadUrl(profile, "k1", "private-docs", meta.key, expSec, sigHex, 1700000300) {
+	match tdata.VerifyLocalDownloadUrl(profile, "k1", "private-docs", meta.key, expSec, sigHex, 1700000300) {
 		.Ok(_) => t.Fail("expired signed URL must be rejected")
 		.Err(e) => t.Equal(e.code, "SIGNED_URL_EXPIRED", "expired signed URL rejected")
 	}
 	let flippedPrefix = if sigHex.StartsWith("00") { "ff" } else { "00" }
-	match VerifyLocalDownloadUrl(
+	match tdata.VerifyLocalDownloadUrl(
 		profile,
 		"k1",
 		"private-docs",
@@ -155,7 +159,7 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 	}
 
 	// RFC 5987 attachment disposition & nosniff headers.
-	let dlHdrs = LocalDownloadHeaders("application/pdf", "my \"report\"\r\n.pdf", meta.sha256Hex)
+	let dlHdrs = tdata.LocalDownloadHeaders("application/pdf", "my \"report\"\r\n.pdf", meta.sha256Hex)
 	t.Equal(dlHdrs.Get("X-Content-Type-Options") ?? "", "nosniff", "nosniff set on download")
 	let disp = dlHdrs.Get("Content-Disposition") ?? ""
 	t.Equal(disp.StartsWith("attachment; filename="), true, "attachment Content-Disposition set")
@@ -163,7 +167,7 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 	t.Equal(disp.Contains("\r"), false, "CR neutralized in Content-Disposition")
 
 	// S3StorageConfig (RustFS / MinIO path-style vs virtual-host style).
-	let rustfs = S3StorageConfig{
+	let rustfs = tdata.S3StorageConfig{
 		endpoint: "https://rustfs.internal:9000/"
 		region: "cn-east-1"
 		bucket: "app-files"
@@ -175,7 +179,7 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 		.Ok(u) => t.Equal(u, "https://rustfs.internal:9000/app-files/tenant/file.png", "RustFS/MinIO path-style URL")
 		.Err(e) => t.Fail(e.ToString())
 	}
-	let r2 = S3StorageConfig{
+	let r2 = tdata.S3StorageConfig{
 		endpoint: "https://s3.example.com"
 		region: "auto"
 		bucket: "app-files"
@@ -191,14 +195,14 @@ fun TestAddendum_ObjectStorageGovernanceAclSignedUrlsAndS3Config(t: ^testing.Tes
 
 @Test
 fun TestAddendum_SansIoDispatchRequestAndDispatchJson(t: ^testing.Test) {
-	let app = match TramApp.New(TramConfig.Default()) {
+	let app = match tweb.TramApp.New(tcore.TramConfig.Default()) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	_ = app.RegisterRoute(RouteMeta{
+	_ = app.RegisterRoute(tweb.RouteMeta{
 		method: "GET"
 		path: "/api/v1/echo"
 		moduleName: "echo"
@@ -207,7 +211,7 @@ fun TestAddendum_SansIoDispatchRequestAndDispatchJson(t: ^testing.Test) {
 		isPublic: true
 	}) { ctx, _body =>
 		let body = #"{"trace_id":""# + ctx.TraceId() + #"","platform":""# + ctx.ClientMeta().platform.ToString() + "\"}"
-		.Ok(TramResponse{
+		.Ok(tweb.TramResponse{
 			status: 200
 			contentType: "application/json"
 			headers: Map[String, String].New()
@@ -239,15 +243,15 @@ fun TestAddendum_SansIoDispatchRequestAndDispatchJson(t: ^testing.Test) {
 @Test
 fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
 	// Default tenant & system actor constants + UUIDv7 validity.
-	var meta = NewRecordMeta("", "", 1700000000000)
+	var meta = tcore.NewRecordMeta("", "", 1700000000000)
 	t.Equal(uuid.IsValid(meta.id), true, "RecordMeta.id is valid RFC 9562 UUID")
 	match uuid.Parse(meta.id) {
 		.Ok(u) => t.Equal(u.Version(), 7, "RecordMeta.id is UUIDv7")
 		.Err(e) => t.Fail(e)
 	}
-	t.Equal(meta.tenantId, DEFAULT_TENANT_ID, "empty tenant defaults to DEFAULT_TENANT_ID")
-	t.Equal(meta.createdBy, SYSTEM_ACTOR_ID, "empty actor defaults to SYSTEM_ACTOR_ID")
-	t.Equal(meta.updatedBy, SYSTEM_ACTOR_ID, "updatedBy defaults to SYSTEM_ACTOR_ID")
+	t.Equal(meta.tenantId, tcore.DEFAULT_TENANT_ID, "empty tenant defaults to DEFAULT_TENANT_ID")
+	t.Equal(meta.createdBy, tcore.SYSTEM_ACTOR_ID, "empty actor defaults to SYSTEM_ACTOR_ID")
+	t.Equal(meta.updatedBy, tcore.SYSTEM_ACTOR_ID, "updatedBy defaults to SYSTEM_ACTOR_ID")
 	t.Equal(meta.deletedAt, 0, "active record has deletedAt == 0")
 	t.Equal(meta.version, 1, "initial optimistic lock version == 1")
 	t.Equal(meta.IsDeleted(), false, "active record IsDeleted == false")
@@ -267,27 +271,27 @@ fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
 	t.Equal(meta.version, 3, "MarkDeleted increments version to 3")
 
 	// AppendOnlyMeta (4 columns).
-	let ao = NewAppendOnlyMeta("", "", 1700000000000)
+	let ao = tcore.NewAppendOnlyMeta("", "", 1700000000000)
 	t.Equal(uuid.IsValid(ao.id), true, "AppendOnlyMeta.id is valid UUIDv7")
-	t.Equal(ao.tenantId, DEFAULT_TENANT_ID, "AppendOnlyMeta default tenant")
-	t.Equal(ao.createdBy, SYSTEM_ACTOR_ID, "AppendOnlyMeta default actor")
+	t.Equal(ao.tenantId, tcore.DEFAULT_TENANT_ID, "AppendOnlyMeta default tenant")
+	t.Equal(ao.createdBy, tcore.SYSTEM_ACTOR_ID, "AppendOnlyMeta default actor")
 
 	// All 4 dialects DDL generation.
-	let pgSql = BaseColumnsSql(.Postgres)
+	let pgSql = tcore.BaseColumnsSql(.Postgres)
 	t.Equal(pgSql.Contains("id UUID PRIMARY KEY"), true, "Postgres uses UUID PK")
 	t.Equal(pgSql.Contains("deleted_at BIGINT NOT NULL DEFAULT 0"), true, "Postgres non-NULL deleted_at=0")
 	t.Equal(pgSql.Contains("version BIGINT NOT NULL DEFAULT 1"), true, "Postgres optimistic lock version")
 
-	let mysqlSql = BaseColumnsSql(.MySql)
+	let mysqlSql = tcore.BaseColumnsSql(.MySql)
 	t.Equal(mysqlSql.Contains("id CHAR(36) PRIMARY KEY"), true, "MySQL uses CHAR(36) PK")
 
-	let lindbSql = BaseColumnsSql(.LinDb)
+	let lindbSql = tcore.BaseColumnsSql(.LinDb)
 	t.Equal(lindbSql.Contains("id TEXT PRIMARY KEY"), true, "LinDb uses TEXT PK")
 
-	let sqliteSql = BaseColumnsSql(.Sqlite)
+	let sqliteSql = tcore.BaseColumnsSql(.Sqlite)
 	t.Equal(sqliteSql.Contains("deleted_at INTEGER NOT NULL DEFAULT 0"), true, "Sqlite uses INTEGER deleted_at=0")
 
-	let optSql = OptionalColumnsSql(.Postgres, OptionalColumnFlags{
+	let optSql = tcore.OptionalColumnsSql(.Postgres, tcore.OptionalColumnFlags{
 		withRemark: true
 		withStatus: true
 		withSort: true
@@ -296,7 +300,7 @@ fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
 	t.Equal(optSql.Contains("remark VARCHAR(500)"), true, "@WithRemark generated")
 	t.Equal(optSql.Contains("ext_json JSONB"), true, "@WithExt JSONB generated")
 
-	match BaseIndexesSql(.Postgres, "orders") {
+	match tcore.BaseIndexesSql(.Postgres, "orders") {
 		.Ok(sql) => t.Equal(
 			sql.Contains("CONCURRENTLY") && sql.Contains("idx_orders_tenant_active"),
 			true,
@@ -304,7 +308,7 @@ fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
 		)
 		.Err(e) => t.Fail(e.ToString())
 	}
-	match UniqueActiveIndexSql("users", "email") {
+	match tcore.UniqueActiveIndexSql("users", "email") {
 		.Ok(sql) => t.Equal(
 			sql.Contains("uk_users_tenant_email") && sql.Contains("(tenant_id, email, deleted_at)"),
 			true,
@@ -314,11 +318,11 @@ fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
 	}
 
 	// Reject SQL injection in table/column identifiers!
-	match BaseIndexesSql(.Postgres, "orders; DROP TABLE users") {
+	match tcore.BaseIndexesSql(.Postgres, "orders; DROP TABLE users") {
 		.Ok(_) => t.Fail("unsafe table name must be rejected")
 		.Err(e) => t.Equal(e.code, "INVALID_SQL_IDENT", "SQLi table name rejected")
 	}
-	match UniqueActiveIndexSql("users", "../evil") {
+	match tcore.UniqueActiveIndexSql("users", "../evil") {
 		.Ok(_) => t.Fail("unsafe column name must be rejected")
 		.Err(e) => t.Equal(e.code, "INVALID_SQL_IDENT", "SQLi column name rejected")
 	}
@@ -327,32 +331,32 @@ fun TestAddendum_RecordMetaAppendOnlyAndFourDialectDdl(t: ^testing.Test) {
 @Test
 fun TestAddendum_FourChannelLoggingRedactionAndCrlfNeutralization(t: ^testing.Test) {
 	// 1. Secret auto-redaction firewall (case-insensitive).
-	t.Equal(RedactField("password", "s3cr3t"), "[REDACTED]", "password redacted")
-	t.Equal(RedactField("Authorization", "Bearer abc.def"), "[REDACTED]", "Authorization redacted")
-	t.Equal(RedactField("Set-Cookie", "sid=123"), "[REDACTED]", "Set-Cookie redacted")
-	t.Equal(RedactField("totp_code", "123456"), "[REDACTED]", "totp_code redacted")
-	t.Equal(RedactField("dek", "deadbeef"), "[REDACTED]", "dek redacted")
-	t.Equal(RedactField("order_id", "ord_42"), "ord_42", "non-secret field preserved")
+	t.Equal(tcore.RedactField("password", "s3cr3t"), "[REDACTED]", "password redacted")
+	t.Equal(tcore.RedactField("Authorization", "Bearer abc.def"), "[REDACTED]", "Authorization redacted")
+	t.Equal(tcore.RedactField("Set-Cookie", "sid=123"), "[REDACTED]", "Set-Cookie redacted")
+	t.Equal(tcore.RedactField("totp_code", "123456"), "[REDACTED]", "totp_code redacted")
+	t.Equal(tcore.RedactField("dek", "deadbeef"), "[REDACTED]", "dek redacted")
+	t.Equal(tcore.RedactField("order_id", "ord_42"), "ord_42", "non-secret field preserved")
 
 	// 2. PII masking helpers.
-	t.Equal(MaskPhone("13800138000"), "138****8000", "MaskPhone masks middle digits")
-	t.Equal(MaskEmail("alice@example.com"), "a***@example.com", "MaskEmail preserves domain")
-	t.Equal(MaskIdCard("110101199001011234"), "110***********1234", "MaskIdCard masks middle digits")
+	t.Equal(tcore.MaskPhone("13800138000"), "138****8000", "MaskPhone masks middle digits")
+	t.Equal(tcore.MaskEmail("alice@example.com"), "a***@example.com", "MaskEmail preserves domain")
+	t.Equal(tcore.MaskIdCard("110101199001011234"), "110***********1234", "MaskIdCard masks middle digits")
 
 	// 3. CRLF log injection neutralization.
-	let injected = SanitizeLogValue("ok\r\n{\"channel\":\"audit\",\"fake\":true}")
+	let injected = tcore.SanitizeLogValue("ok\r\n{\"channel\":\"audit\",\"fake\":true}")
 	t.Equal(injected.Contains("\r"), false, "CR stripped/escaped")
 	t.Equal(injected.Contains("\n"), false, "LF stripped/escaped")
 
 	// 4. TramLogger emits valid single-line NDJSON across access, app, and sql channels.
-	let logger = match TramLogger.NewCaptured(LogConfig.Default()) {
+	let logger = match tcore.TramLogger.NewCaptured(tcore.LogConfig.Default()) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let ctx = MakeTestCtx(DEFAULT_TENANT_ID, ["member"], "mp-weixin", "2.0.1")
+	let ctx = MakeTestCtx(tcore.DEFAULT_TENANT_ID, ["member"], "mp-weixin", "2.0.1")
 	let fields = Map[String, String].New()
 	fields.Set("password", "SuperSecret123!")
 	fields.Set("note", "line1\nline2")
@@ -365,7 +369,7 @@ fun TestAddendum_FourChannelLoggingRedactionAndCrlfNeutralization(t: ^testing.Te
 		.Err(e) => t.Fail("app NDJSON must parse as valid RFC 8259 JSON: " + e.ToString())
 	}
 
-	let accessLine = logger.LogAccess(AccessLogEntry{
+	let accessLine = logger.LogAccess(tcore.AccessLogEntry{
 		traceId: ctx.TraceId()
 		tenantId: ctx.TenantId()
 		subjectId: "usr_01"
@@ -383,7 +387,7 @@ fun TestAddendum_FourChannelLoggingRedactionAndCrlfNeutralization(t: ^testing.Te
 		.Err(e) => t.Fail("access NDJSON must parse as valid JSON: " + e.ToString())
 	}
 
-	let sqlLine = logger.LogSlowSql(SlowSqlLogEntry{
+	let sqlLine = logger.LogSlowSql(tcore.SlowSqlLogEntry{
 		traceId: ctx.TraceId()
 		tenantId: ctx.TenantId()
 		sqlTemplate: "SELECT * FROM users WHERE password_hash = 'top_secret_val' AND id = $1"
@@ -449,7 +453,7 @@ fun TestAddendum_FourChannelLoggingRedactionAndCrlfNeutralization(t: ^testing.Te
 @Test
 fun TestBounceRegressions_LockoutFloodAndSlotHijackBlocked(t: ^testing.Test) {
 	// 1. Lockout flood attack: flooding maxKeys fake accounts MUST NEVER evict an actively locked account/IP!
-	let lockout = match LoginLockoutGuard.New(3, 600000, 4) {
+	let lockout = match tsec.LoginLockoutGuard.New(3, 600000, 4) {
 		.Ok(g) => g
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -467,11 +471,11 @@ fun TestBounceRegressions_LockoutFloodAndSlotHijackBlocked(t: ^testing.Test) {
 	}
 	match lockout.CheckAllowedAt("victim", "192.0.2.1", 5000) {
 		.Ok(_) => t.Fail("actively locked account must NEVER be cleared by maxKeys flood")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "locked account survived flood intact")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.TooManyRequests, "locked account survived flood intact")
 	}
 	match lockout.CheckAllowedAt("other_user", "203.0.113.99", 5000) {
 		.Ok(_) => t.Fail("actively locked IP must NEVER be cleared by maxKeys flood")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "locked IP survived flood intact")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.TooManyRequests, "locked IP survived flood intact")
 	}
 }
 
@@ -480,10 +484,10 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 	// 1. Outbox RunInTx rollback MUST NOT leak phantom jobs!
 	let mock = db.MockDriver.New(.Postgres)
 	let database = mock.Database()
-	let outbox = TransactionalOutbox.New(100, 1000)
+	let outbox = tdata.TransactionalOutbox.New(100, 1000)
 	let rollbackRes = outbox.RunInTx(database) { tx, stage =>
-		_ = try stage.StageInTx(tx, JobEnvelope{ topic: "orders.cancel"; tenantId: "t1"; payloadJson: "{}" })
-		.Err(TramError.Conflict("BIZ_ABORT", "simulated rollback"))
+		_ = try stage.StageInTx(tx, tdata.JobEnvelope{ topic: "orders.cancel"; tenantId: "t1"; payloadJson: "{}" })
+		.Err(tcore.TramError.Conflict("BIZ_ABORT", "simulated rollback"))
 	}
 	match rollbackRes {
 		.Ok(_) => t.Fail("expected rolled-back RunInTx to return error")
@@ -493,7 +497,7 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 
 	// Committed RunInTx publishes cleanly.
 	match outbox.RunInTx(database, (tx, stage) => {
-		_ = try stage.StageInTx(tx, JobEnvelope{ topic: "orders.paid"; tenantId: "t1"; payloadJson: "{}" })
+		_ = try stage.StageInTx(tx, tdata.JobEnvelope{ topic: "orders.paid"; tenantId: "t1"; payloadJson: "{}" })
 		.Ok(.())
 	}) {
 		.Ok(_) => {}
@@ -503,7 +507,7 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 
 	// 2. CapLogRecord UTF-8 CJK boundary safety (never slices mid-3-byte CJK character).
 	let cjkPayload = #"{"msg":"中文日志截断测试中文日志截断测试中文日志截断测试中文日志截断测试中文日志截断测试中文日志截断测试"}"#
-	let capped = CapLogRecord(cjkPayload, 70)
+	let capped = tcore.CapLogRecord(cjkPayload, 70)
 	t.Equal(capped.Bytes().Len() <= 70, true, "capped CJK log respects maxBytes")
 	// Verify valid UTF-8 byte sequence (no orphaned lead byte at truncation point).
 	let bs = capped.Bytes()
@@ -533,11 +537,11 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 	defer {
 		profile.Close()
 	}
-	let batched = AuditChain.NewBatched(profile, "k1", 4)
+	let batched = tsec.AuditChain.NewBatched(profile, "k1", 4)
 	let ctx = MakeTestCtx("t1", ["member"], "web", "1.0.0")
 	var n: I64 = 0
 	for n < 6 {
-		_ = batched.Append(AuditEvent.FromContext(ctx, "item.write", "items", "id_" + n.ToString(), "allow", "ok_" + n.ToString()))
+		_ = batched.Append(tsec.AuditEvent.FromContext(ctx, "item.write", "items", "id_" + n.ToString(), "allow", "ok_" + n.ToString()))
 		n += 1
 	}
 	t.Equal(batched.BatchSealCount(), 1, "first 4 entries auto-sealed 1 Merkle batch")
@@ -561,7 +565,7 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 
 	// 4. Short-TTL verified-token cache invalidated strictly on expiry and RevokeFamily!
 	let clockMs = box 1700000000000
-	let codec = match StatelessTokenCodec.NewWithClock(profile, "k1", "tram-cache", 900, 604800, .Some(=> *clockMs)) {
+	let codec = match tsec.StatelessTokenCodec.NewWithClock(profile, "k1", "tram-cache", 900, 604800, .Some(=> *clockMs)) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -569,7 +573,7 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 		}
 	}
 	let tok = match codec.IssueAccess(
-		Principal{
+		tcore.Principal{
 			subjectId: "u1"
 			tenantId: "t1"
 			roles: ["member"]
@@ -597,6 +601,6 @@ fun TestPhase1_OutboxRollbackUtf8CapBatchedMerkleAndTokenCache(t: ^testing.Test)
 	_ = codec.RevokeFamily("fam_1")
 	match codec.VerifyAccess(tok) {
 		.Ok(_) => t.Fail("revoked family token must fail even if previously cached")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "RevokeFamily invalidates cache")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unauthorized, "RevokeFamily invalidates cache")
 	}
 }

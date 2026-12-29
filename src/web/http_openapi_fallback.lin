@@ -1,0 +1,205 @@
+//! Minimal OpenAPI 3.1.0 JSON fallback when `openapi` feature (`dep_openapi`) is disabled.
+
+@file:When(!BuildTarget.Feature("openapi"))
+
+import tram.core as tcore
+import std.strings
+
+/// Builds a deterministic OpenAPI 3.1.0 JSON document without `dep_openapi`.
+pub fun BuildOpenApiJson(appName: String, version: String, routes: List[RouteMeta]) -> String ! tcore.TramError {
+	BuildOpenApiJsonFull(appName, version, routes, [], DefaultErrorCodes())
+}
+
+/// Builds a deterministic OpenAPI 3.1.0 JSON document with full `components.schemas` (`ProblemDetail` + registered DTOs),
+/// `securitySchemes` (`bearerAuth` + `cookieAuth`), `requestBody`, `responses`, `security`, and examples.
+pub fun BuildOpenApiJsonFull(
+	appName: String,
+	version: String,
+	routes: List[RouteMeta],
+	schemas: List[ApiSchemaSpec],
+	errorCodes: List[ErrorCodeSpec],
+) -> String ! tcore.TramError {
+	let sb = StringBuilder.WithCapacity(1024 + routes.Len() * 256 + schemas.Len() * 192)
+	sb.Append(#"{"openapi":"3.1.0","info":{"title":"#)
+	tcore.AppendJsonQuoted(sb, appName)
+	sb.Append(#","version":"#)
+	tcore.AppendJsonQuoted(sb, version)
+	sb.Append(#"},"paths":{"#)
+
+	// Group routes by path so multiple methods on the same path serialize validly under one key.
+	let pathOrder: List[String] = []
+	let byPath = Map[String, List[RouteMeta]].New()
+	var i: I64 = 0
+	for i < routes.Len() {
+		let r = routes[i]
+		match byPath.Get(r.path) {
+			.Some(lst) => lst.Push(r)
+			.None => {
+				pathOrder.Push(r.path)
+				let lst: List[RouteMeta] = [r]
+				byPath.Set(r.path, lst)
+			}
+		}
+		i += 1
+	}
+
+	var pi: I64 = 0
+	for pi < pathOrder.Len() {
+		if pi > 0 {
+			sb.AppendByte(b',')
+		}
+		let p = pathOrder[pi]
+		tcore.AppendJsonQuoted(sb, p)
+		sb.Append(":{")
+		if let .Some(ops) = byPath.Get(p) {
+			var oi: I64 = 0
+			for oi < ops.Len() {
+				if oi > 0 {
+					sb.AppendByte(b',')
+				}
+				let r = ops[oi]
+				tcore.AppendJsonQuoted(sb, r.method.ToAsciiLower())
+				sb.Append(#":{"operationId":"#)
+				tcore.AppendJsonQuoted(sb, r.handlerName)
+				sb.Append(#","summary":"#)
+				tcore.AppendJsonQuoted(sb, r.summary)
+				sb.Append(#","tags":["#)
+				tcore.AppendJsonQuoted(sb, if r.moduleName.Len() > 0 {
+					r.moduleName
+				} else {
+					"core"
+				})
+				sb.AppendByte(b']')
+				if r.deprecated {
+					sb.Append(#","deprecated":true"#)
+				}
+				if !r.isPublic {
+					sb.Append(#","security":[{"bearerAuth":["#)
+					var si: I64 = 0
+					for si < r.authScopes.Len() {
+						if si > 0 {
+							sb.AppendByte(b',')
+						}
+						tcore.AppendJsonQuoted(sb, r.authScopes[si])
+						si += 1
+					}
+					sb.Append(#"]},{"cookieAuth":[]}]"#)
+				}
+				if r.requestSchema.Len() > 0 {
+					sb.Append(##","requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/"##)
+					sb.Append(r.requestSchema)
+					sb.Append("\"}")
+					if r.exampleRequestJson.Trim().Len() > 0 {
+						sb.Append(#","example":"#)
+						sb.Append(r.exampleRequestJson.Trim())
+					}
+					sb.Append("}}}")
+				}
+				sb.Append(#","responses":{"200":{"description":"Success""#)
+				if r.responseSchema.Len() > 0 {
+					sb.Append(##","content":{"application/json":{"schema":{"$ref":"#/components/schemas/"##)
+					sb.Append(r.responseSchema)
+					sb.Append("\"}")
+					if r.exampleResponseJson.Trim().Len() > 0 {
+						sb.Append(#","example":"#)
+						sb.Append(r.exampleResponseJson.Trim())
+					}
+					sb.Append("}}")
+				}
+				sb.Append(##"},"400":{"description":"Bad Request","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetail"}}}},"422":{"description":"Validation Failed","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetail"}}}},"500":{"description":"Internal Server Error","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetail"}}}}"##)
+				if !r.isPublic {
+					sb.Append(##","401":{"description":"Unauthorized","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetail"}}}},"403":{"description":"Forbidden","content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetail"}}}}"##)
+				}
+				sb.Append("}}")
+				oi += 1
+			}
+		}
+		sb.AppendByte(b'}')
+		pi += 1
+	}
+
+	sb.Append(#"},"components":{"securitySchemes":{"bearerAuth":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},"cookieAuth":{"type":"apiKey","in":"cookie","name":"tram_session"}},"schemas":{"FieldError":{"type":"object","properties":{"field":{"type":"string"},"code":{"type":"string"},"message":{"type":"string"}},"required":["field","code","message"]},"ProblemDetail":{"type":"object","description":"RFC 9457 application/problem+json error response","properties":{"type":{"type":"string","format":"uri"},"title":{"type":"string"},"status":{"type":"integer"},"detail":{"type":"string"},"instance":{"type":"string"},"trace_id":{"type":"string","format":"uuid"},"code":{"type":"string","enum":"#)
+	sb.AppendByte(b'[')
+	let effCodes = if errorCodes.Len() > 0 {
+		errorCodes
+	} else {
+		DefaultErrorCodes()
+	}
+	var ci: I64 = 0
+	for ci < effCodes.Len() {
+		if ci > 0 {
+			sb.AppendByte(b',')
+		}
+		tcore.AppendJsonQuoted(sb, effCodes[ci].code)
+		ci += 1
+	}
+	sb.Append(##"]},"errors":{"type":"array","items":{"$ref":"#/components/schemas/FieldError"}}},"required":["type","title","status","detail","trace_id","code"]}"##)
+
+	let emitted = Map[String, Bool].New()
+	emitted.Set("FieldError", true)
+	emitted.Set("ProblemDetail", true)
+	var si: I64 = 0
+	for si < schemas.Len() {
+		let sc = schemas[si]
+		if sc.name.Len() > 0 && !emitted.Has(sc.name) {
+			emitted.Set(sc.name, true)
+			sb.AppendByte(b',')
+			tcore.AppendJsonQuoted(sb, sc.name)
+			sb.Append(":{")
+			sb.Append(#""type":"object""#)
+			if sc.description.Len() > 0 {
+				sb.Append(#","description":"#)
+				tcore.AppendJsonQuoted(sb, sc.description)
+			}
+			sb.Append(#","properties":{"#)
+			var fi: I64 = 0
+			for fi < sc.fields.Len() {
+				if fi > 0 {
+					sb.AppendByte(b',')
+				}
+				let f = sc.fields[fi]
+				tcore.AppendJsonQuoted(sb, f.name)
+				sb.Append(#":{"type":"#)
+				tcore.AppendJsonQuoted(sb, if f.fieldType.Len() > 0 {
+					f.fieldType
+				} else {
+					"string"
+				})
+				if f.format.Len() > 0 {
+					sb.Append(#","format":"#)
+					tcore.AppendJsonQuoted(sb, f.format)
+				}
+				if f.description.Len() > 0 {
+					sb.Append(#","description":"#)
+					tcore.AppendJsonQuoted(sb, f.description)
+				}
+				sb.AppendByte(b'}')
+				fi += 1
+			}
+			sb.Append("}}")
+		}
+		si += 1
+	}
+
+	// Emit auto-stubs for route-referenced schemas not explicitly registered.
+	var ri: I64 = 0
+	for ri < routes.Len() {
+		let r = routes[ri]
+		if r.requestSchema.Len() > 0 && !emitted.Has(r.requestSchema) {
+			emitted.Set(r.requestSchema, true)
+			sb.AppendByte(b',')
+			tcore.AppendJsonQuoted(sb, r.requestSchema)
+			sb.Append(#":{"type":"object","properties":{}}"#)
+		}
+		if r.responseSchema.Len() > 0 && !emitted.Has(r.responseSchema) {
+			emitted.Set(r.responseSchema, true)
+			sb.AppendByte(b',')
+			tcore.AppendJsonQuoted(sb, r.responseSchema)
+			sb.Append(#":{"type":"object","properties":{}}"#)
+		}
+		ri += 1
+	}
+
+	sb.Append("}}}")
+	.Ok(sb.Build())
+}

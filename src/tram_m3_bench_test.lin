@@ -2,11 +2,13 @@
 
 @file:When(BuildTarget.IS_TEST && BuildTarget.Feature("gm-tlcp") && BuildTarget.Feature("pqc-hybrid"))
 
+import tram.security as tsec
+import tram.features as tfeat
 import std.testing
 
 @Bench
 fun BenchTramGmSm4Envelope(b: ^testing.Bench) {
-	let gmProf = match GmTlcpProfile.FromMasterSecret("gm-b1", "bench-gm-master-secret-0123456789") {
+	let gmProf = match tfeat.GmTlcpProfile.FromMasterSecret("gm-b1", "bench-gm-master-secret-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
@@ -30,7 +32,7 @@ fun BenchTramGmSm4Envelope(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramPqcHybridEnvelope(b: ^testing.Bench) {
-	let pqcProf = match PqcHybridProfile.FromMasterSecret("pqc-b1", "bench-pqc-master-secret-0123456789") {
+	let pqcProf = match tfeat.PqcHybridProfile.FromMasterSecret("pqc-b1", "bench-pqc-master-secret-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
@@ -54,15 +56,15 @@ fun BenchTramPqcHybridEnvelope(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramPqcAuditBatchMlDsa65(b: ^testing.Bench) {
-	let pqcProf = match PqcHybridProfile.FromMasterSecret("pqc-b2", "bench-pqc-audit-secret-0123456789") {
+	let pqcProf = match tfeat.PqcHybridProfile.FromMasterSecret("pqc-b2", "bench-pqc-audit-secret-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
 	defer {
 		pqcProf.Close()
 	}
-	let chain = AuditChain.NewBatched(pqcProf, "pqc-b2", 64)
-	let ev = AuditEvent{
+	let chain = tsec.AuditChain.NewBatched(pqcProf, "pqc-b2", 64)
+	let ev = tsec.AuditEvent{
 		tenantId: "t_pqc"
 		actorId: "u_aud"
 		action: "orders.approve"

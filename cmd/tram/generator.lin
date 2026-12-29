@@ -157,18 +157,18 @@ fun EmitVerticalSliceFiles(
 	try WriteFileChecked(projectDir, modDir + "/schema.lin", schemaSb.Build())
 
 	// 3. policy.lin
-	let policySrc = "//! Default-deny RBAC/ABAC & tenant-scope policy for `" + modName + "`.\n\n" +
-		"import tram\n\n" + "pub struct " + entity +
-		"Policy {\n\tengine: tram.PolicyEngine\n}\n\n" + "def " + entity + "Policy {\n" +
-		"\tpub fun New(engine: tram.PolicyEngine) -> " + entity + "Policy {\n\t\t" + entity +
-		"Policy{ engine: engine }\n\t}\n" +
-		"\tpub fun CanCreate(self, ctx: dyn tram.RequestContext) -> Unit ! tram.TramError {\n" +
-		"\t\ttry self.engine.Authorize(ctx, \"" + modName + #"", "create")\#n"# + (if tenantScoped {
-		"\t\t_ = try tram.RequireTenantId(ctx)\n"
+	let policySrc = "//! Default-deny RBAC/ABAC & tenant-scope policy for `" + modName + "`.\n\n" + """
+		import tram
+		import tram.core as tcore
+		import tram.security as tsec
+
+
+		""" + "pub struct " + entity + "Policy {\n\tengine: tram.PolicyEngine\n}\n\n" + "def " + entity + "Policy {\n" + "\tpub fun New(engine: tram.PolicyEngine) -> " + entity + "Policy {\n\t\t" + entity + "Policy{ engine: engine }\n\t}\n" + "\tpub fun CanCreate(self, ctx: dyn tcore.RequestContext) -> Unit ! tram.TramError {\n" + "\t\ttry self.engine.Authorize(ctx, \"" + modName + #"", "create")\#n"# + (if tenantScoped {
+		"\t\t_ = try tsec.RequireTenantId(ctx)\n"
 	} else {
 		""
-	}) + "\t\t.Ok(.())\n\t}\n" + "\tpub fun CanRead(self, ctx: dyn tram.RequestContext, recordTenantId: String) -> Unit ! tram.TramError {\n" + "\t\ttry self.engine.Authorize(ctx, \"" + modName + #"", "read")\#n"# + (if tenantScoped {
-		"\t\ttry tram.AssertRecordTenant(ctx, recordTenantId)\n"
+	}) + "\t\t.Ok(.())\n\t}\n" + "\tpub fun CanRead(self, ctx: dyn tcore.RequestContext, recordTenantId: String) -> Unit ! tram.TramError {\n" + "\t\ttry self.engine.Authorize(ctx, \"" + modName + #"", "read")\#n"# + (if tenantScoped {
+		"\t\ttry tsec.AssertRecordTenant(ctx, recordTenantId)\n"
 	} else {
 		"\t\t_ = recordTenantId\n"
 	}) + "\t\t.Ok(.())\n\t}\n}\n"
@@ -176,32 +176,30 @@ fun EmitVerticalSliceFiles(
 
 	// 4. repo.lin
 	let repoSrc = "//! Parameterized `sql_builder` repository for `" + modName +
-		"` (`deleted_at = 0` & optimistic lock `version`).\n\n" +
-		"import db\nimport sql_builder\nimport tram\n\n" + "pub struct " + entity +
-		"Repo {\n\tdatabase: db.Database\n}\n\n" + "def " + entity + "Repo {\n" +
-		"\tpub fun New(database: db.Database) -> " + entity + "Repo {\n\t\t" + entity +
-		"Repo{ database: database }\n\t}\n" +
-		"\tpub fun BuildActiveListQuery(self, ctx: dyn tram.RequestContext, limit: I64) -> sql_builder.BuiltSql ! tram.TramError {\n" + (if tenantScoped && softDelete {
-		"\t\tlet cond = try tram.TenantActiveCond(ctx)\n"
+		"` (`deleted_at = 0` & optimistic lock `version`).\n\n" + """
+		import db
+		import sql_builder
+		import tram
+		import tram.core as tcore
+		import tram.security as tsec
+
+
+		""" + "pub struct " + entity + "Repo {\n\tdatabase: db.Database\n}\n\n" + "def " + entity + "Repo {\n" + "\tpub fun New(database: db.Database) -> " + entity + "Repo {\n\t\t" + entity + "Repo{ database: database }\n\t}\n" + "\tpub fun BuildActiveListQuery(self, ctx: dyn tcore.RequestContext, limit: I64) -> sql_builder.BuiltSql ! tram.TramError {\n" + (if tenantScoped && softDelete {
+		"\t\tlet cond = try tsec.TenantActiveCond(ctx)\n"
 	} else {
-		"\t\tlet cond = tram.SoftDeleteCond(\"deleted_at\")\n"
+		"\t\tlet cond = tsec.SoftDeleteCond(\"deleted_at\")\n"
 	}) + "\t\tlet clamped = tram.ClampCursorLimit(limit, 20, 100)\n" + "\t\tmatch sql_builder.SelectBuilder.New().From(\"" + modName + #"").Columns(["id", "tenant_id", "version"]).Where(cond).Limit(clamped).Build(self.database.Dialect().ToSqlBuilder()) {\#n"# + "\t\t\t.Ok(b) => .Ok(b)\n" + "\t\t\t.Err(e) => .Err(tram.TramError.Database(\"SQL_BUILD_FAILED\", e.ToString()))\n" + "\t\t}\n\t}\n}\n"
 	try WriteFileChecked(projectDir, modDir + "/repo.lin", repoSrc)
 
 	// 5. service.lin
-	let serviceSrc = "//! Application service for `" + modName +
-		"` (transaction boundary + policy + audit).\n\n" + "import std.time\nimport tram\n\n" +
-		"pub struct " + entity + "Service {\n\tpolicy: " + entity +
-		"Policy\n\taudit: dyn tram.AuditSink\n}\n\n" + "def " + entity + "Service {\n" +
-		"\tpub fun New(policy: " + entity + "Policy, audit: dyn tram.AuditSink) -> " + entity +
-		"Service {\n" + "\t\t" + entity + "Service{ policy: policy; audit: audit }\n\t}\n" +
-		"\tpub fun PrepareMeta(self, ctx: dyn tram.RequestContext) -> tram.RecordMeta ! tram.TramError {\n" +
-		"\t\ttry self.policy.CanCreate(ctx)\n" + "\t\tlet tid = try tram.RequireTenantId(ctx)\n" +
-		"\t\tlet aid = match ctx.Actor() { .Some(p) => p.subjectId; .None => tram.SYSTEM_ACTOR_ID }\n" +
-		"\t\tlet meta = tram.NewRecordMeta(tid, aid, time.SystemTime.Now().UnixMillis())\n" +
-		"\t\t_ = try self.audit.Append(tram.AuditEvent.FromContext(ctx, \"" + modName +
-		#".create", ""# + modName + #"", meta.id, "allow", "created"))\#n"# +
-		"\t\t.Ok(meta)\n\t}\n}\n"
+	let serviceSrc = "//! Application service for `" + modName + "` (transaction boundary + policy + audit).\n\n" + """
+		import std.time
+		import tram
+		import tram.core as tcore
+		import tram.security as tsec
+
+
+		""" + "pub struct " + entity + "Service {\n\tpolicy: " + entity + "Policy\n\taudit: dyn tsec.AuditSink\n}\n\n" + "def " + entity + "Service {\n" + "\tpub fun New(policy: " + entity + "Policy, audit: dyn tsec.AuditSink) -> " + entity + "Service {\n" + "\t\t" + entity + "Service{ policy: policy; audit: audit }\n\t}\n" + "\tpub fun PrepareMeta(self, ctx: dyn tcore.RequestContext) -> tram.RecordMeta ! tram.TramError {\n" + "\t\ttry self.policy.CanCreate(ctx)\n" + "\t\tlet tid = try tsec.RequireTenantId(ctx)\n" + "\t\tlet aid = match ctx.Actor() { .Some(p) => p.subjectId; .None => tram.SYSTEM_ACTOR_ID }\n" + "\t\tlet meta = tram.NewRecordMeta(tid, aid, time.SystemTime.Now().UnixMillis())\n" + "\t\t_ = try self.audit.Append(tram.AuditEvent.FromContext(ctx, \"" + modName + #".create", ""# + modName + #"", meta.id, "allow", "created"))\#n"# + "\t\t.Ok(meta)\n\t}\n}\n"
 	try WriteFileChecked(projectDir, modDir + "/service.lin", serviceSrc)
 
 	// 6. handler.lin (STRICT TRAM007/TRAM009/TRAM010: calls service only, returns DTOs only, registers OpenAPI schemas!)
@@ -255,20 +253,20 @@ fun EmitVerticalSliceFiles(
 
 	// 8. <mod>_test.lin — ALL 8 mandatory MLPS3 / security regressions (TRAM005)!
 	let testSrc = "//! 8 mandatory MLPS3 & security regression tests for `" + modName + "` (TRAM005).\n\n" +
-		"@file:When(BuildTarget.IS_TEST)\n\n" +
-		"import std.testing\nimport std.time\nimport tram\n\n" +
-		"@Test\nfun TestAuthnRequired(t: ^testing.Test) {\n" +
-		"\tlet p = match tram.StandardProfile.FromMasterSecret(\"k1\", \"test-secret-0123456789abcdef\") { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" +
-		"\tdefer { p.Close() }\n" +
-		"\tlet c = match tram.StatelessTokenCodec.New(p, \"k1\", \"app\", 900, 604800) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" +
-		"\tmatch tram.AuthenticateDualTrack(c, \"POST\", Map[String, String].New(), \"tram_session\", \"tram_csrf\") {\n" +
-		"\t\t.Ok(_) => t.Fail(\"unauthenticated request must fail\")\n" + """
+		"@file:When(BuildTarget.IS_TEST)\n\n" + """
+		import std.testing
+		import std.time
+		import tram
+		import tram.security as tsec
+
+
+		""" + "@Test\nfun TestAuthnRequired(t: ^testing.Test) {\n" + "\tlet p = match tram.StandardProfile.FromMasterSecret(\"k1\", \"test-secret-0123456789abcdef\") { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tdefer { p.Close() }\n" + "\tlet c = match tram.StatelessTokenCodec.New(p, \"k1\", \"app\", 900, 604800) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tmatch tsec.AuthenticateDualTrack(c, \"POST\", Map[String, String].New(), \"tram_session\", \"tram_csrf\") {\n" + "\t\t.Ok(_) => t.Fail(\"unauthenticated request must fail\")\n" + """
 				.Err(e) => t.Equal(e.kind, tram.TramErrorKind.Unauthorized, "401 Unauthorized")
 			}
 		}
 
 
-		""" + "@Test\nfun TestTenantIdorBlocked(t: ^testing.Test) {\n" + "\tlet r = match tram.TrustedProxyResolver.FromCidrs([\"127.0.0.1/32\"]) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tlet ctx = tram.TramRequestContext.New(\"127.0.0.1\", Map[String, String].New(), r, time.Duration.FromSeconds(5))\n" + "\tctx.SetActor(tram.Principal{ subjectId: \"u1\"; tenantId: \"tenant_a\"; roles: [\"member\"]; authMethods: [\"pwd\"]; sessionId: \"s1\" })\n" + "\tmatch tram.AssertRecordTenant(ctx, \"tenant_b\") {\n" + "\t\t.Ok(_) => t.Fail(\"cross-tenant access must return 404\")\n" + """
+		""" + "@Test\nfun TestTenantIdorBlocked(t: ^testing.Test) {\n" + "\tlet r = match tram.TrustedProxyResolver.FromCidrs([\"127.0.0.1/32\"]) { .Ok(x) => x; .Err(e) => panic e.ToString() }\n" + "\tlet ctx = tram.TramRequestContext.New(\"127.0.0.1\", Map[String, String].New(), r, time.Duration.FromSeconds(5))\n" + "\tctx.SetActor(tram.Principal{ subjectId: \"u1\"; tenantId: \"tenant_a\"; roles: [\"member\"]; authMethods: [\"pwd\"]; sessionId: \"s1\" })\n" + "\tmatch tsec.AssertRecordTenant(ctx, \"tenant_b\") {\n" + "\t\t.Ok(_) => t.Fail(\"cross-tenant access must return 404\")\n" + """
 				.Err(e) => t.Equal(e.kind, tram.TramErrorKind.NotFound, "404 NotFound hides existence")
 			}
 		}

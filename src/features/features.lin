@@ -1,0 +1,8 @@
+//! Opt-in feature adapters for `tram` (`pro`, `gov-pqc`, `micro`).
+//!
+//! Each `feat_*.lin` file is guarded by `@file:When(BuildTarget.Feature(...))` so disabled features emit zero bytes.
+
+/// Returns `true` when the `tram.features` module is linked.
+pub fun FeaturesModuleActive() -> Bool {
+	true
+}

@@ -1,0 +1,416 @@
+//! Cryptographic profile DIP (`CryptoProfile`, `StandardProfile`, `EnvelopeCipher`, `HsmSigner`, `HsmKeyWrap`).
+
+import tram.core as tcore
+import std.crypto
+import std.hash
+import std.rand
+import std.strings
+
+/// Authenticated encrypted envelope with key rotation identifier (`kid`).
+pub struct EnvelopeCipher {
+	pub kid: String
+	pub alg: String
+	pub nonce: List[U8]
+	pub ciphertext: List[U8]
+}
+
+/// 6. CryptoProfile DIP trait (Spec 86 §2.2).
+///
+/// Unified interface for `Standard` (Ed25519 / AES-256-GCM / SHA-256 & BLAKE3),
+/// `GmTlcp` (SM2/SM3/SM4), and `PqcHybrid` (ML-KEM-768 / ML-DSA-65).
+pub trait CryptoProfile {
+	pub fun ProfileName(self) -> String
+	pub fun Hash(self, data: Slice[U8]) -> List[U8]
+	pub fun SealEnvelope(
+		self,
+		keyId: String,
+		plaintext: Slice[U8],
+		aad: Slice[U8],
+	) -> EnvelopeCipher ! tcore.TramError
+	pub fun OpenEnvelope(self, cipher: EnvelopeCipher, aad: Slice[U8]) -> List[U8] ! tcore.TramError
+	pub fun Sign(self, keyId: String, msg: Slice[U8]) -> List[U8] ! tcore.TramError
+	pub fun Verify(self, keyId: String, msg: Slice[U8], sig: Slice[U8]) -> Bool ! tcore.TramError
+}
+
+/// Hardware Security Module signing DIP slot reserved for future L4 SDF / PKCS#11 drivers.
+pub trait HsmSigner {
+	pub fun KeyLabel(self) -> String
+	pub fun SignDigest(self, keyId: String, digest: Slice[U8]) -> List[U8] ! tcore.TramError
+	pub fun VerifyDigest(self, keyId: String, digest: Slice[U8], sig: Slice[U8]) -> Bool ! tcore.TramError
+}
+
+/// Hardware Security Module key-wrapping DIP slot reserved for future L4 SDF / PKCS#11 drivers.
+pub trait HsmKeyWrap {
+	pub fun WrapKey(self, kekId: String, dek: Slice[U8]) -> List[U8] ! tcore.TramError
+	pub fun UnwrapKey(self, kekId: String, wrapped: Slice[U8]) -> List[U8] ! tcore.TramError
+}
+
+struct KeyEntry {
+	kek32: List[U8]
+	edSeed32: List[U8]
+	edPub32: Array[U8, 32]
+}
+
+struct StandardProfileState {
+	keys: Map[String, KeyEntry]
+	activeKid: String
+	useFastHash: Bool
+	closed: Bool
+}
+
+/// Production `Standard` cryptographic profile:
+/// - Envelope encryption: AES-256-GCM with 96-bit CSPRNG nonce + AAD + `kid` rotation
+/// - Digital signatures: Ed25519 (`std.crypto.Ed25519Sign` / `Ed25519Verify`)
+/// - Hashing: BLAKE3 (when `audit` feature enabled) or SHA-256 (`HashSha256` also available)
+/// - Explicit secret key zeroization on `Close()`
+pub struct StandardProfile {
+	state: ^StandardProfileState
+	lock: tcore.TramLock
+}
+
+fun ListToArray32(src: List[U8]) -> Array[U8, 32] ! tcore.TramError {
+	if src.Len() != 32 {
+		return .Err(tcore.TramError.Crypto("INVALID_KEY_LEN", "tram: expected 32-byte key material"))
+	}
+	var arr: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		arr[i] = src[i]
+		i += 1
+	}
+	.Ok(arr)
+}
+
+fun SliceToArray64(src: Slice[U8]) -> Array[U8, 64] ! tcore.TramError {
+	if src.Len() != 64 {
+		return .Err(tcore.TramError.Crypto("INVALID_SIG_LEN", "tram: expected 64-byte Ed25519 signature"))
+	}
+	var arr: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 64 {
+		arr[i] = src[i]
+		i += 1
+	}
+	.Ok(arr)
+}
+
+def StandardProfile {
+	/// Creates a `StandardProfile` initialized with one primary key (`kid`, 32-byte AES key, 32-byte Ed25519 seed).
+	pub fun New(kid: String, aesKey32: Slice[U8], edSeed32: Slice[U8]) -> StandardProfile ! tcore.TramError {
+		if kid.Trim().Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig("EMPTY_KID", "tram: key id must not be empty"))
+		}
+		if aesKey32.Len() != 32 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_AES_KEY", "tram: AES-256-GCM key must be exactly 32 bytes"))
+		}
+		if edSeed32.Len() != 32 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_ED_SEED", "tram: Ed25519 seed must be exactly 32 bytes"))
+		}
+		let seedList = tcore.CloneSlice(edSeed32)
+		let seedArr = try ListToArray32(seedList)
+		let pubArr = crypto.Ed25519PublicKey(seedArr)
+		let entry = KeyEntry{
+			kek32: tcore.CloneSlice(aesKey32)
+			edSeed32: seedList
+			edPub32: pubArr
+		}
+		let keys = Map[String, KeyEntry].New()
+		keys.Set(kid, entry)
+		let st = box StandardProfileState{
+			keys: keys
+			activeKid: kid
+			useFastHash: true
+			closed: false
+		}
+		.Ok(StandardProfile{ state: st; lock: tcore.NewTramLock() })
+	}
+
+	/// Derives a deterministic `StandardProfile` from a master secret string (for dev/test or KDF bootstrap).
+	pub fun FromMasterSecret(kid: String, masterSecret: String) -> StandardProfile ! tcore.TramError {
+		if masterSecret.Bytes().Len() < 16 {
+			return .Err(tcore.TramError.InvalidConfig("WEAK_MASTER_SECRET", "tram: master secret must be >= 16 bytes"))
+		}
+		let aesArr = hash.Sha256(("tram:aes256:" + kid + ":" + masterSecret).Bytes())
+		let edArr = hash.Sha256(("tram:ed25519:" + kid + ":" + masterSecret).Bytes())
+		let aesList = List[U8].WithCapacity(32)
+		let edList = List[U8].WithCapacity(32)
+		var i: I64 = 0
+		for i < 32 {
+			aesList.Push(aesArr[i])
+			edList.Push(edArr[i])
+			i += 1
+		}
+		let res = StandardProfile.New(kid, aesList.AsSlice(), edList.AsSlice())
+		tcore.ZeroizeBytes(aesList)
+		tcore.ZeroizeBytes(edList)
+		res
+	}
+
+	/// Registers a rotated key version (`kid`) and optionally promotes it as the active key.
+	pub fun AddKey(
+		self,
+		kid: String,
+		aesKey32: Slice[U8],
+		edSeed32: Slice[U8],
+		makeActive: Bool,
+	) -> Unit ! tcore.TramError {
+		if kid.Trim().Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig("EMPTY_KID", "tram: key id must not be empty"))
+		}
+		if aesKey32.Len() != 32 || edSeed32.Len() != 32 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_KEY_LEN", "tram: keys must be 32 bytes"))
+		}
+		let seedList = tcore.CloneSlice(edSeed32)
+		let seedArr = try ListToArray32(seedList)
+		let pubArr = crypto.Ed25519PublicKey(seedArr)
+		let entry = KeyEntry{
+			kek32: tcore.CloneSlice(aesKey32)
+			edSeed32: seedList
+			edPub32: pubArr
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		if (*self.state).closed {
+			tcore.ZeroizeBytes(entry.kek32)
+			tcore.ZeroizeBytes(entry.edSeed32)
+			return .Err(tcore.TramError.Crypto("PROFILE_CLOSED", "tram: crypto profile is closed"))
+		}
+		(*self.state).keys.Set(kid, entry)
+		if makeActive {
+			(*self.state).activeKid = kid
+		}
+		.Ok(.())
+	}
+
+	/// Returns the currently active key identifier (`kid`).
+	pub fun ActiveKid(self) -> String {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let kid = (*self.state).activeKid
+		tcore.UnlockTram(lock)
+		kid
+	}
+
+	/// Computes standard SHA-256 digest (32 bytes) regardless of active hash feature.
+	pub fun HashSha256(self, data: Slice[U8]) -> List[U8] {
+		let arr = hash.Sha256(data)
+		let out = List[U8].WithCapacity(32)
+		var i: I64 = 0
+		for i < 32 {
+			out.Push(arr[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns the 32-byte Ed25519 public key for `kid` (or active key when `kid == ""`).
+	pub fun PublicKeyBytes(self, kid: String) -> List[U8] ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let target = if kid.Len() > 0 {
+			kid
+		} else {
+			(*self.state).activeKid
+		}
+		let entry = match (*self.state).keys.Get(target) {
+			.Some(e) => e
+			.None => return .Err(tcore.TramError.Crypto("UNKNOWN_KID", "tram: unknown key id: " + target))
+		}
+		let out = List[U8].WithCapacity(32)
+		var i: I64 = 0
+		for i < 32 {
+			out.Push(entry.edPub32[i])
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Explicitly zeroizes all stored key material and marks the profile closed (idempotent).
+	pub fun Close(self) {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if (*self.state).closed {
+			tcore.UnlockTram(lock)
+			return
+		}
+		(*self.state).closed = true
+		for k in (*self.state).keys.Keys() {
+			if let .Some(entry) = (*self.state).keys.Get(k) {
+				tcore.ZeroizeBytes(entry.kek32)
+				tcore.ZeroizeBytes(entry.edSeed32)
+			}
+		}
+		(*self.state).keys.Clear()
+		tcore.UnlockTram(lock)
+	}
+}
+
+def StandardProfile: CryptoProfile {
+	pub fun ProfileName(self) -> String {
+		"standard(" + FastHashAlgName() + "+AES-256-GCM+Ed25519)"
+	}
+
+	pub fun Hash(self, data: Slice[U8]) -> List[U8] {
+		FastHash32(data)
+	}
+
+	pub fun SealEnvelope(
+		self,
+		keyId: String,
+		plaintext: Slice[U8],
+		aad: Slice[U8],
+	) -> EnvelopeCipher ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if (*self.state).closed {
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Crypto("PROFILE_CLOSED", "tram: crypto profile is closed"))
+		}
+		let kid = if keyId.Len() > 0 {
+			keyId
+		} else {
+			(*self.state).activeKid
+		}
+		let keyCopy = match (*self.state).keys.Get(kid) {
+			.Some(e) => tcore.CloneSlice(e.kek32.AsSlice())
+			.None => {
+				tcore.UnlockTram(lock)
+				return .Err(tcore.TramError.Crypto("UNKNOWN_KID", "tram: unknown key id: " + kid))
+			}
+		}
+		tcore.UnlockTram(lock)
+		defer {
+			tcore.ZeroizeBytes(keyCopy)
+		}
+
+		let nonce = match rand.Bytes(12) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(tcore.TramError.Crypto("CSPRNG_FAILED", "tram: nonce generation failed: " + e.ToString()))
+		}
+		var gcm = match crypto.AesGcm.New256(keyCopy.AsSlice()) {
+			.Ok(g) => g
+			.Err(e) => return .Err(tcore.TramError.Crypto("AES_INIT_FAILED", "tram: AES-256-GCM init failed: " + e.ToString()))
+		}
+		defer {
+			gcm.Zeroize()
+		}
+		let ct = match gcm.Seal(nonce.AsSlice(), plaintext, aad) {
+			.Ok(c) => c
+			.Err(e) => return .Err(tcore.TramError.Crypto("SEAL_FAILED", "tram: AES-256-GCM seal failed: " + e.ToString()))
+		}
+		.Ok(EnvelopeCipher{
+			kid: kid
+			alg: "AES-256-GCM"
+			nonce: nonce
+			ciphertext: ct
+		})
+	}
+
+	pub fun OpenEnvelope(self, cipher: EnvelopeCipher, aad: Slice[U8]) -> List[U8] ! tcore.TramError {
+		if cipher.nonce.Len() != 12 {
+			return .Err(tcore.TramError.Crypto("INVALID_NONCE", "tram: AES-256-GCM nonce must be 12 bytes"))
+		}
+		if cipher.ciphertext.Len() < 16 {
+			return .Err(tcore.TramError.Crypto("INVALID_CIPHERTEXT", "tram: AES-256-GCM ciphertext too short"))
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if (*self.state).closed {
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Crypto("PROFILE_CLOSED", "tram: crypto profile is closed"))
+		}
+		let keyCopy = match (*self.state).keys.Get(cipher.kid) {
+			.Some(e) => tcore.CloneSlice(e.kek32.AsSlice())
+			.None => {
+				tcore.UnlockTram(lock)
+				return .Err(tcore.TramError.Crypto("UNKNOWN_KID", "tram: unknown key id: " + cipher.kid))
+			}
+		}
+		tcore.UnlockTram(lock)
+		defer {
+			tcore.ZeroizeBytes(keyCopy)
+		}
+
+		var gcm = match crypto.AesGcm.New256(keyCopy.AsSlice()) {
+			.Ok(g) => g
+			.Err(e) => return .Err(tcore.TramError.Crypto("AES_INIT_FAILED", "tram: AES-256-GCM init failed: " + e.ToString()))
+		}
+		defer {
+			gcm.Zeroize()
+		}
+		match gcm.Open(cipher.nonce.AsSlice(), cipher.ciphertext.AsSlice(), aad) {
+			.Ok(pt) => .Ok(pt)
+			.Err(_) => .Err(tcore.TramError.Crypto("OPEN_FAILED", "tram: envelope authentication failed"))
+		}
+	}
+
+	pub fun Sign(self, keyId: String, msg: Slice[U8]) -> List[U8] ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if (*self.state).closed {
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Crypto("PROFILE_CLOSED", "tram: crypto profile is closed"))
+		}
+		let kid = if keyId.Len() > 0 {
+			keyId
+		} else {
+			(*self.state).activeKid
+		}
+		let entry = match (*self.state).keys.Get(kid) {
+			.Some(e) => e
+			.None => {
+				tcore.UnlockTram(lock)
+				return .Err(tcore.TramError.Crypto("UNKNOWN_KID", "tram: unknown key id: " + kid))
+			}
+		}
+		let seedCopy = tcore.CloneSlice(entry.edSeed32.AsSlice())
+		let pubArr = entry.edPub32
+		tcore.UnlockTram(lock)
+		defer {
+			tcore.ZeroizeBytes(seedCopy)
+		}
+
+		let seedArr = try ListToArray32(seedCopy)
+		let sigArr = crypto.Ed25519SignWithPublicKey(seedArr, pubArr, msg)
+		let out = List[U8].WithCapacity(64)
+		var i: I64 = 0
+		for i < 64 {
+			out.Push(sigArr[i])
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	pub fun Verify(self, keyId: String, msg: Slice[U8], sig: Slice[U8]) -> Bool ! tcore.TramError {
+		let sigArr = match SliceToArray64(sig) {
+			.Ok(a) => a
+			.Err(_) => return .Ok(false)
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		if (*self.state).closed {
+			tcore.UnlockTram(lock)
+			return .Err(tcore.TramError.Crypto("PROFILE_CLOSED", "tram: crypto profile is closed"))
+		}
+		let kid = if keyId.Len() > 0 {
+			keyId
+		} else {
+			(*self.state).activeKid
+		}
+		let pubArr = match (*self.state).keys.Get(kid) {
+			.Some(e) => e.edPub32
+			.None => {
+				tcore.UnlockTram(lock)
+				return .Err(tcore.TramError.Crypto("UNKNOWN_KID", "tram: unknown key id: " + kid))
+			}
+		}
+		tcore.UnlockTram(lock)
+		.Ok(crypto.Ed25519Verify(pubArr, msg, sigArr))
+	}
+}

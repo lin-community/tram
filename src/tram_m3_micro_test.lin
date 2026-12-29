@@ -2,6 +2,10 @@
 
 @file:When(BuildTarget.IS_TEST && BuildTarget.Feature("micro"))
 
+import tram.core as tcore
+import tram.security as tsec
+import tram.web as tweb
+import tram.features as tfeat
 import dep_etcd as etcd
 import dep_grpc as grpc
 import dep_nacos as nacos
@@ -10,28 +14,28 @@ import std.testing
 
 @Test
 fun TestM3_MicroGrpcZeroRewriteAdapterAndDiscovery(t: ^testing.Test) {
-	let cfg = TramConfig.Default()
-	let app = match TramApp.New(cfg) {
+	let cfg = tcore.TramConfig.Default()
+	let app = match tweb.TramApp.New(cfg) {
 		.Ok(a) => a
 		.Err(e) => panic e.ToString()
 	}
-	let profile = match StandardProfile.FromMasterSecret("micro-k1", "micro-test-secret-0123456789abcdef") {
+	let profile = match tsec.StandardProfile.FromMasterSecret("micro-k1", "micro-test-secret-0123456789abcdef") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
 	defer {
 		profile.Close()
 	}
-	let codec = match StatelessTokenCodec.New(profile, "micro-k1", "tram-micro", 900, 604800) {
+	let codec = match tsec.StatelessTokenCodec.New(profile, "micro-k1", "tram-micro", 900, 604800) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
-	let policy = PolicyEngine.New(true)
+	let policy = tsec.PolicyEngine.New(true)
 	policy.Grant("member", "orders", "create", false)
 
 	// Register a normal modular-monolith vertical-slice handler on TramApp — ZERO gRPC-specific code inside handler!
 	match app.RegisterRoute(
-		RouteMeta{
+		tweb.RouteMeta{
 			method: "POST"
 			path: "/api/v1/orders"
 			moduleName: "orders"
@@ -40,11 +44,11 @@ fun TestM3_MicroGrpcZeroRewriteAdapterAndDiscovery(t: ^testing.Test) {
 		},
 		(ctx, body) => {
 			try policy.Authorize(ctx, "orders", "create")
-			let tid = try RequireTenantId(ctx)
-			.Ok(TramResponse{
+			let tid = try tsec.RequireTenantId(ctx)
+			.Ok(tweb.TramResponse{
 				status: 201
 				contentType: "application/json"
-				headers: DefaultSecurityHeaders("", false)
+				headers: tweb.DefaultSecurityHeaders("", false)
 				body: #"{"tenant_id":""# + tid + #"","trace_id":""# + ctx.TraceId() + #"","echo":"# + body + "}"
 			})
 		},
@@ -53,12 +57,12 @@ fun TestM3_MicroGrpcZeroRewriteAdapterAndDiscovery(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 
-	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+	let resolver = match tcore.TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
 		.Ok(r) => r
 		.Err(e) => panic e.ToString()
 	}
-	let grpcAdapter = TramGrpcAdapter.New(app, resolver, .Some(codec))
-	match grpcAdapter.BindMethod(GrpcRouteBinding{
+	let grpcAdapter = tfeat.TramGrpcAdapter.New(app, resolver, .Some(codec))
+	match grpcAdapter.BindMethod(tfeat.GrpcRouteBinding{
 		grpcPath: "/orders.OrderService/CreateOrder"
 		httpMethod: "POST"
 		httpPath: "/api/v1/orders"
@@ -70,14 +74,14 @@ fun TestM3_MicroGrpcZeroRewriteAdapterAndDiscovery(t: ^testing.Test) {
 	// 1. Unauthenticated gRPC call MUST return GrpcStatus.Unauthenticated!
 	let unauthReq = grpc.GrpcRequest.Unary(
 		"/orders.OrderService/CreateOrder",
-		CloneSlice(#"{"amount":100}"#.Bytes()),
+		tcore.CloneSlice(#"{"amount":100}"#.Bytes()),
 		grpc.Metadata.New(),
 	)
 	let unauthResp = grpcAdapter.HandleUnary(unauthReq, "127.0.0.1")
 	t.Equal(unauthResp.status == .Unauthenticated, true, "unauthenticated gRPC returns Unauthenticated")
 
 	// 2. Authenticated Bearer gRPC call propagates authorization, tenant_id, and trace_id cleanly!
-	let pair = match codec.IssuePair(Principal{
+	let pair = match codec.IssuePair(tcore.Principal{
 		subjectId: "alice"
 		tenantId: "tenant_micro"
 		roles: ["member"]
@@ -90,7 +94,11 @@ fun TestM3_MicroGrpcZeroRewriteAdapterAndDiscovery(t: ^testing.Test) {
 	var md = grpc.Metadata.New()
 	md.Set("authorization", "Bearer " + pair.accessToken)
 	md.Set("x-trace-id", "tr_grpc_001")
-	let okReq = grpc.GrpcRequest.Unary("/orders.OrderService/CreateOrder", CloneSlice(#"{"amount":250}"#.Bytes()), md)
+	let okReq = grpc.GrpcRequest.Unary(
+		"/orders.OrderService/CreateOrder",
+		tcore.CloneSlice(#"{"amount":250}"#.Bytes()),
+		md,
+	)
 	let okResp = grpcAdapter.HandleUnary(okReq, "127.0.0.1")
 	t.Equal(okResp.status == .Ok, true, "authenticated gRPC returns Ok")
 	let respBody = String.FromBytes(okResp.payload.AsSlice())
@@ -99,34 +107,34 @@ fun TestM3_MicroGrpcZeroRewriteAdapterAndDiscovery(t: ^testing.Test) {
 	t.Equal(okResp.trailers.Get("x-trace-id") ?? "", "tr_grpc_001", "gRPC trailer includes x-trace-id")
 
 	// 3. Wire framing helper + unmapped method -> Unimplemented
-	let framed = TramGrpcAdapter.EncodeWireMessage(okResp.payload)
+	let framed = tfeat.TramGrpcAdapter.EncodeWireMessage(okResp.payload)
 	t.Equal(framed.Len(), okResp.payload.Len() + 5, "5-byte gRPC frame prefix")
 	let unmapped = grpcAdapter.HandleUnary(grpc.GrpcRequest.Unary("/unknown/Rpc", [], grpc.Metadata.New()), "127.0.0.1")
 	t.Equal(unmapped.status == .Unimplemented, true, "unmapped gRPC method returns Unimplemented")
 
 	// 4. ServiceDiscoveryConfig (Nacos + etcd) validation + smart-socket frame guard
-	let nacosCfg = ServiceDiscoveryConfig.Nacos(nacos.NacosConfig{ baseUrl: "http://127.0.0.1:8848" })
+	let nacosCfg = tfeat.ServiceDiscoveryConfig.Nacos(nacos.NacosConfig{ baseUrl: "http://127.0.0.1:8848" })
 	t.Equal(nacosCfg.ProviderName(), "nacos", "nacos provider name")
 	match nacosCfg.Validate() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("valid nacos config failed: " + e.ToString())
 	}
-	let badNacos = ServiceDiscoveryConfig.Nacos(nacos.NacosConfig{ baseUrl: "" })
+	let badNacos = tfeat.ServiceDiscoveryConfig.Nacos(nacos.NacosConfig{ baseUrl: "" })
 	match badNacos.Validate() {
 		.Ok(_) => t.Fail("empty nacos url must fail")
 		.Err(e) => t.Equal(e.code, "NACOS_EMPTY_URL", "empty nacos url rejected")
 	}
-	let etcdCfg = ServiceDiscoveryConfig.Etcd(etcd.EtcdConfig.ForEndpoint("http://127.0.0.1:2379"))
+	let etcdCfg = tfeat.ServiceDiscoveryConfig.Etcd(etcd.EtcdConfig.ForEndpoint("http://127.0.0.1:2379"))
 	t.Equal(etcdCfg.ProviderName(), "etcd", "etcd provider name")
 	match etcdCfg.Validate() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("valid etcd config failed: " + e.ToString())
 	}
-	match NewMicroLengthFieldProtocol(65536) {
+	match tfeat.NewMicroLengthFieldProtocol(65536) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("valid smart-socket protocol failed: " + e.ToString())
 	}
-	match NewMicroLengthFieldProtocol(10000000) {
+	match tfeat.NewMicroLengthFieldProtocol(10000000) {
 		.Ok(_) => t.Fail("oversized smart-socket frame cap must fail")
 		.Err(e) => t.Equal(e.code, "MICRO_INVALID_FRAME_CAP", "oversized frame cap rejected")
 	}

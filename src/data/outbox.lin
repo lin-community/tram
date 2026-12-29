@@ -1,0 +1,510 @@
+//! Transactional Outbox & `JobQueue` DIP (`EnqueueInTx`, lease polling, exponential backoff, `_tram_outbox_dlq`, graceful drain).
+
+import tram.core as tcore
+import core.math
+import db
+import std.strings
+import std.time
+import uuid
+
+/// Job payload submitted to `JobQueue` or written atomically inside `db.Tx` via `EnqueueInTx`.
+pub struct JobEnvelope {
+	pub topic: String
+	pub tenantId: String
+	pub payloadJson: String
+	pub idempotencyKey: String = ""
+	pub maxAttempts: I64 = 5
+	pub delayMs: I64 = 0
+}
+
+/// Persisted outbox job state.
+pub struct OutboxRecord {
+	pub id: String
+	pub topic: String
+	pub tenantId: String
+	pub payloadJson: String
+	pub attempts: I64
+	pub maxAttempts: I64
+	pub availableAtMs: I64
+	pub leasedUntilMs: I64
+	pub acked: Bool
+	pub lastError: String
+}
+
+/// Dead-letter queue entry moved to `_tram_outbox_dlq` after exhausting `maxAttempts`.
+pub struct DeadLetterRecord {
+	pub id: String
+	pub topic: String
+	pub tenantId: String
+	pub payloadJson: String
+	pub attempts: I64
+	pub reason: String
+	pub failedAtMs: I64
+}
+
+/// 8. JobQueue DIP trait (Spec 86 §2.2).
+pub trait JobQueue {
+	pub fun EnqueueInTx(self, tx: db.Tx, job: JobEnvelope) -> String ! tcore.TramError
+	pub fun Enqueue(self, job: JobEnvelope) -> String ! tcore.TramError
+	pub fun Ack(self, jobId: String) -> Unit ! tcore.TramError
+	pub fun Nack(self, jobId: String, reason: String, retryAfter: time.Duration) -> Unit ! tcore.TramError
+}
+
+/// Canonical SQL DDL for `_tram_outbox` and `_tram_outbox_dlq` tables.
+pub fun OutboxTableDdl() -> String {
+	"CREATE TABLE IF NOT EXISTS _tram_outbox (id TEXT PRIMARY KEY, topic TEXT NOT NULL, tenant_id TEXT NOT NULL, payload_json TEXT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0, max_attempts BIGINT NOT NULL DEFAULT 5, available_at_ms BIGINT NOT NULL, leased_until_ms BIGINT NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '')"
+}
+
+/// Canonical SQL DDL for `_tram_outbox_dlq`.
+pub fun OutboxDlqTableDdl() -> String {
+	"CREATE TABLE IF NOT EXISTS _tram_outbox_dlq (id TEXT PRIMARY KEY, topic TEXT NOT NULL, tenant_id TEXT NOT NULL, payload_json TEXT NOT NULL, attempts BIGINT NOT NULL, reason TEXT NOT NULL, failed_at_ms BIGINT NOT NULL)"
+}
+
+struct OutboxState {
+	jobs: List[OutboxRecord]
+	dlq: List[DeadLetterRecord]
+	draining: Bool
+	inFlightLeases: I64
+	baseBackoffMs: I64
+	maxBackoffMs: I64
+	clockMsFn: ?(() -> I64)
+}
+
+/// Thread-safe Transactional Outbox implementing `JobQueue` with SQL tx recording, lease polling,
+/// exponential backoff, dead-letter queue (`_tram_outbox_dlq`), and graceful shutdown drain.
+pub struct TransactionalOutbox {
+	state: ^OutboxState
+	lock: tcore.TramLock
+}
+
+/// Computes bounded exponential backoff in milliseconds (`baseMs * 2^(attempts-1)`, capped at `maxMs`).
+pub fun ComputeOutboxBackoffMs(attempts: I64, baseMs: I64, maxMs: I64) -> I64 {
+	let b = if baseMs > 0 { baseMs } else { 500 }
+	let cap = if maxMs >= b { maxMs } else { b }
+	var shift = attempts - 1
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 20 {
+		shift = 20
+	}
+	var delay = b
+	var i: I64 = 0
+	for i < shift {
+		delay = delay.SaturatingMul(2)
+		if delay >= cap {
+			return cap
+		}
+		i += 1
+	}
+	if delay > cap {
+		return cap
+	}
+	delay
+}
+
+def TransactionalOutbox {
+	/// Creates a `TransactionalOutbox` with configurable exponential retry backoff bounds.
+	pub fun New(baseBackoffMs: I64, maxBackoffMs: I64) -> TransactionalOutbox {
+		let b = if baseBackoffMs > 0 {
+			baseBackoffMs
+		} else {
+			500
+		}
+		let m = if maxBackoffMs >= b {
+			maxBackoffMs
+		} else {
+			60000
+		}
+		let st = box OutboxState{
+			jobs: []
+			dlq: []
+			draining: false
+			inFlightLeases: 0
+			baseBackoffMs: b
+			maxBackoffMs: m
+			clockMsFn: .None
+		}
+		TransactionalOutbox{ state: st; lock: tcore.NewTramLock() }
+	}
+
+	fun NowMs(self) -> I64 {
+		match (*self.state).clockMsFn {
+			.Some(fn) => fn()
+			.None => time.SystemTime.Now().UnixMillis()
+		}
+	}
+
+	/// Polls up to `batchSize` ready jobs whose `availableAtMs <= nowMs` and lease has expired,
+	/// granting a `leaseMs` lease to the calling worker.
+	pub fun PollLeaseAt(self, batchSize: I64, leaseMs: I64, nowMs: I64) -> List[OutboxRecord] {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let out: List[OutboxRecord] = []
+		if (*self.state).draining || batchSize <= 0 {
+			return out
+		}
+		let effLease = if leaseMs > 0 { leaseMs } else { 30000 }
+		var i: I64 = 0
+		for i < (*self.state).jobs.Len() && out.Len() < batchSize {
+			let rec = (*self.state).jobs[i]
+			if !rec.acked && rec.availableAtMs <= nowMs && rec.leasedUntilMs <= nowMs {
+				let leased = OutboxRecord{
+					id: rec.id
+					topic: rec.topic
+					tenantId: rec.tenantId
+					payloadJson: rec.payloadJson
+					attempts: rec.attempts + 1
+					maxAttempts: rec.maxAttempts
+					availableAtMs: rec.availableAtMs
+					leasedUntilMs: nowMs.SaturatingAdd(effLease)
+					acked: false
+					lastError: rec.lastError
+				}
+				(*self.state).jobs.Set(i, leased)
+				(*self.state).inFlightLeases += 1
+				out.Push(leased)
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Marks the outbox draining so no new leases are handed out; returns count of still in-flight leases.
+	pub fun BeginDrain(self) -> I64 {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).draining = true
+		let inflight = (*self.state).inFlightLeases
+		tcore.UnlockTram(lock)
+		inflight
+	}
+
+	/// Returns pending (un-acked) job count.
+	pub fun PendingCount(self) -> I64 {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		var n: I64 = 0
+		var i: I64 = 0
+		for i < (*self.state).jobs.Len() {
+			if !(*self.state).jobs[i].acked {
+				n += 1
+			}
+			i += 1
+		}
+		n
+	}
+
+	/// Returns a snapshot of dead-lettered jobs in `_tram_outbox_dlq`.
+	pub fun DeadLetters(self) -> List[DeadLetterRecord] {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let src = (*self.state).dlq
+		let out = List[DeadLetterRecord].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Fails a leased job at explicit `nowMs`, scheduling exponential backoff or moving to `_tram_outbox_dlq`.
+	pub fun NackAt(self, jobId: String, reason: String, retryAfterMs: I64, nowMs: I64) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let st = self.state
+		var i: I64 = 0
+		for i < (*st).jobs.Len() {
+			let rec = (*st).jobs[i]
+			if rec.id == jobId && !rec.acked {
+				if (*st).inFlightLeases > 0 {
+					(*st).inFlightLeases -= 1
+				}
+				if rec.attempts >= rec.maxAttempts {
+					// Move to _tram_outbox_dlq and mark original row retired.
+					(*st).dlq.Push(DeadLetterRecord{
+						id: rec.id
+						topic: rec.topic
+						tenantId: rec.tenantId
+						payloadJson: rec.payloadJson
+						attempts: rec.attempts
+						reason: reason
+						failedAtMs: nowMs
+					})
+					(*st).jobs.Set(i, OutboxRecord{
+						id: rec.id
+						topic: rec.topic
+						tenantId: rec.tenantId
+						payloadJson: rec.payloadJson
+						attempts: rec.attempts
+						maxAttempts: rec.maxAttempts
+						availableAtMs: rec.availableAtMs
+						leasedUntilMs: 0
+						acked: true
+						lastError: reason
+					})
+					return .Ok(.())
+				}
+				let backoff = if retryAfterMs > 0 {
+					retryAfterMs
+				} else {
+					ComputeOutboxBackoffMs(rec.attempts, (*st).baseBackoffMs, (*st).maxBackoffMs)
+				}
+				(*st).jobs.Set(i, OutboxRecord{
+					id: rec.id
+					topic: rec.topic
+					tenantId: rec.tenantId
+					payloadJson: rec.payloadJson
+					attempts: rec.attempts
+					maxAttempts: rec.maxAttempts
+					availableAtMs: nowMs.SaturatingAdd(backoff)
+					leasedUntilMs: 0
+					acked: false
+					lastError: reason
+				})
+				return .Ok(.())
+			}
+			i += 1
+		}
+		.Err(tcore.TramError.NotFound("JOB_NOT_FOUND", "tram: outbox job not found: " + jobId))
+	}
+
+	/// Creates a transaction-local outbox staging buffer whose jobs become visible ONLY on `CommitStaged()`.
+	///
+	/// If the surrounding SQL transaction rolls back or panics, call `DiscardStaged()` (handled automatically
+	/// by `RunInTx`) so rolled-back transactions NEVER leak phantom jobs into the in-memory mirror.
+	pub fun BeginTxStage(self) -> OutboxTxStage {
+		OutboxTxStage{ outbox: self; staged: box []; finalized: box false }
+	}
+
+	/// Runs `fn` inside `database.WithTx` with an `OutboxTxStage`; publishes staged outbox jobs
+	/// ONLY after `WithTx` commits cleanly, and discards staged jobs on error or panic.
+	pub fun RunInTx(
+		self,
+		database: db.Database,
+		fn: (db.Tx, OutboxTxStage) -> Unit ! tcore.TramError,
+	) -> Unit ! tcore.TramError {
+		let stage = self.BeginTxStage()
+		let errBox: ^?tcore.TramError = box .None
+		let dbRes = database.WithTx { tx =>
+			match fn(tx, stage) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => {
+					*errBox = .Some(e)
+					.Err(db.DbError.Query(e.ToString()))
+				}
+			}
+		}
+		match dbRes {
+			.Ok(_) => {
+				stage.CommitStaged()
+				.Ok(.())
+			}
+			.Err(dbErr) => {
+				stage.DiscardStaged()
+				if let .Some(origErr) = *errBox {
+					return .Err(origErr)
+				}
+				.Err(tcore.TramError.Database("OUTBOX_TX_FAILED", dbErr.ToString()))
+			}
+		}
+	}
+}
+
+/// Transaction-local outbox staging handle ensuring rolled-back SQL transactions never publish phantom jobs.
+pub struct OutboxTxStage {
+	outbox: TransactionalOutbox
+	staged: ^List[OutboxRecord]
+	finalized: ^Bool
+}
+
+def OutboxTxStage {
+	/// Executes the parameterized `INSERT INTO _tram_outbox` inside `tx` and stages the mirror record until commit.
+	pub fun StageInTx(self, tx: db.Tx, job: JobEnvelope) -> String ! tcore.TramError {
+		if *self.finalized {
+			return .Err(tcore.TramError.Conflict("OUTBOX_STAGE_FINALIZED", "tram: outbox tx stage already finalized"))
+		}
+		if job.topic.Trim().Len() == 0 {
+			return .Err(tcore.TramError.BadRequest("EMPTY_TOPIC", "tram: outbox job topic must not be empty"))
+		}
+		let id = uuid.NewV7().ToString()
+		let nowMs = self.outbox.NowMs()
+		let availMs = nowMs.SaturatingAdd(if job.delayMs > 0 { job.delayMs } else { 0 })
+		let maxAtt = if job.maxAttempts > 0 {
+			job.maxAttempts
+		} else {
+			5
+		}
+		let sql = "INSERT INTO _tram_outbox (id, topic, tenant_id, payload_json, attempts, max_attempts, available_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+		let params: List[db.DbValue] = [
+			.Text(id), .Text(job.topic), .Text(job.tenantId), .Text(job.payloadJson), .Int(0),
+			.Int(maxAtt), .Int(availMs),
+		]
+		if let .Err(e) = tx.Exec(sql, params) {
+			return .Err(tcore.TramError.Database("OUTBOX_TX_INSERT_FAILED", "tram: outbox tx enqueue failed: " + e.ToString()))
+		}
+		(*self.staged).Push(OutboxRecord{
+			id: id
+			topic: job.topic
+			tenantId: job.tenantId
+			payloadJson: job.payloadJson
+			attempts: 0
+			maxAttempts: maxAtt
+			availableAtMs: availMs
+			leasedUntilMs: 0
+			acked: false
+			lastError: ""
+		})
+		.Ok(id)
+	}
+
+	/// Publishes all staged outbox jobs into the active queue after the SQL transaction commits (idempotent).
+	pub fun CommitStaged(self) {
+		if *self.finalized {
+			return
+		}
+		*self.finalized = true
+		let items = *self.staged
+		if items.Len() == 0 {
+			return
+		}
+		let lock = self.outbox.lock
+		tcore.LockTram(lock)
+		var i: I64 = 0
+		for i < items.Len() {
+			(*self.outbox.state).jobs.Push(items[i])
+			i += 1
+		}
+		tcore.UnlockTram(lock)
+		(*self.staged).Clear()
+	}
+
+	/// Discards all staged outbox jobs after SQL rollback or error (idempotent).
+	pub fun DiscardStaged(self) {
+		*self.finalized = true
+		(*self.staged).Clear()
+	}
+}
+
+def TransactionalOutbox: JobQueue {
+	pub fun EnqueueInTx(self, tx: db.Tx, job: JobEnvelope) -> String ! tcore.TramError {
+		if job.topic.Trim().Len() == 0 {
+			return .Err(tcore.TramError.BadRequest("EMPTY_TOPIC", "tram: outbox job topic must not be empty"))
+		}
+		let id = uuid.NewV7().ToString()
+		let nowMs = self.NowMs()
+		let availMs = nowMs.SaturatingAdd(if job.delayMs > 0 { job.delayMs } else { 0 })
+		let maxAtt = if job.maxAttempts > 0 {
+			job.maxAttempts
+		} else {
+			5
+		}
+
+		// Execute parameterized INSERT inside the caller's active transaction so business write + outbox commit atomically!
+		let sql = "INSERT INTO _tram_outbox (id, topic, tenant_id, payload_json, attempts, max_attempts, available_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+		let params: List[db.DbValue] = [
+			.Text(id), .Text(job.topic), .Text(job.tenantId), .Text(job.payloadJson), .Int(0),
+			.Int(maxAtt), .Int(availMs),
+		]
+		if let .Err(e) = tx.Exec(sql, params) {
+			return .Err(tcore.TramError.Database("OUTBOX_TX_INSERT_FAILED", "tram: outbox tx enqueue failed: " + e.ToString()))
+		}
+
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).jobs.Push(OutboxRecord{
+			id: id
+			topic: job.topic
+			tenantId: job.tenantId
+			payloadJson: job.payloadJson
+			attempts: 0
+			maxAttempts: maxAtt
+			availableAtMs: availMs
+			leasedUntilMs: 0
+			acked: false
+			lastError: ""
+		})
+		tcore.UnlockTram(lock)
+		.Ok(id)
+	}
+
+	pub fun Enqueue(self, job: JobEnvelope) -> String ! tcore.TramError {
+		if job.topic.Trim().Len() == 0 {
+			return .Err(tcore.TramError.BadRequest("EMPTY_TOPIC", "tram: outbox job topic must not be empty"))
+		}
+		let id = uuid.NewV7().ToString()
+		let nowMs = self.NowMs()
+		let availMs = nowMs.SaturatingAdd(if job.delayMs > 0 { job.delayMs } else { 0 })
+		let maxAtt = if job.maxAttempts > 0 {
+			job.maxAttempts
+		} else {
+			5
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).jobs.Push(OutboxRecord{
+			id: id
+			topic: job.topic
+			tenantId: job.tenantId
+			payloadJson: job.payloadJson
+			attempts: 0
+			maxAttempts: maxAtt
+			availableAtMs: availMs
+			leasedUntilMs: 0
+			acked: false
+			lastError: ""
+		})
+		tcore.UnlockTram(lock)
+		.Ok(id)
+	}
+
+	pub fun Ack(self, jobId: String) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let st = self.state
+		var i: I64 = 0
+		for i < (*st).jobs.Len() {
+			let rec = (*st).jobs[i]
+			if rec.id == jobId && !rec.acked {
+				if (*st).inFlightLeases > 0 {
+					(*st).inFlightLeases -= 1
+				}
+				(*st).jobs.Set(i, OutboxRecord{
+					id: rec.id
+					topic: rec.topic
+					tenantId: rec.tenantId
+					payloadJson: rec.payloadJson
+					attempts: rec.attempts
+					maxAttempts: rec.maxAttempts
+					availableAtMs: rec.availableAtMs
+					leasedUntilMs: 0
+					acked: true
+					lastError: ""
+				})
+				return .Ok(.())
+			}
+			i += 1
+		}
+		.Err(tcore.TramError.NotFound("JOB_NOT_FOUND", "tram: outbox job not found: " + jobId))
+	}
+
+	pub fun Nack(self, jobId: String, reason: String, retryAfter: time.Duration) -> Unit ! tcore.TramError {
+		self.NackAt(jobId, reason, retryAfter.AsMillis(), self.NowMs())
+	}
+}

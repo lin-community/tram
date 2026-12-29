@@ -1,0 +1,234 @@
+//! Opt-in MCP JSON-RPC 2.0 server bridge (`--features mcp`) using `dep_mcp`.
+//!
+//! Every `tools/call` invocation passes fail-closed through:
+//! `SessionTokenCodec` -> `RateLimitStore` -> `PolicyEngine` -> `RequireTenantId` -> `McpToolAdapter` -> `AuditSink`.
+
+@file:When(BuildTarget.Feature("mcp"))
+
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import dep_mcp as mcp
+import std.json
+import std.strings
+import std.time
+
+struct McpBridgeState {
+	tools: Map[String, dyn tcore.McpToolAdapter]
+	toolOrder: List[String]
+	rateLimitPerMin: I64
+}
+
+/// Governance-enforced MCP JSON-RPC 2.0 bridge wrapping `mcp.McpServer` and `McpToolAdapter` plugins.
+pub struct TramMcpBridge {
+	serverName: String
+	serverVersion: String
+	codec: dyn tsec.SessionTokenCodec
+	rateLimiter: dyn tdata.RateLimitStore
+	policy: tsec.PolicyEngine
+	audit: dyn tsec.AuditSink
+	state: ^McpBridgeState
+	lock: tcore.TramLock
+}
+
+def TramMcpBridge {
+	/// Creates a fail-closed `TramMcpBridge` backed by auth codec, rate limiter, RBAC policy, and audit chain.
+	pub fun New(
+		serverName: String,
+		serverVersion: String,
+		codec: dyn tsec.SessionTokenCodec,
+		rateLimiter: dyn tdata.RateLimitStore,
+		policy: tsec.PolicyEngine,
+		audit: dyn tsec.AuditSink,
+		rateLimitPerMin: I64,
+	) -> TramMcpBridge {
+		let limit = if rateLimitPerMin > 0 {
+			rateLimitPerMin
+		} else {
+			60
+		}
+		let st = box McpBridgeState{
+			tools: Map[String, dyn tcore.McpToolAdapter].New()
+			toolOrder: []
+			rateLimitPerMin: limit
+		}
+		TramMcpBridge{
+			serverName: serverName
+			serverVersion: serverVersion
+			codec: codec
+			rateLimiter: rateLimiter
+			policy: policy
+			audit: audit
+			state: st
+			lock: tcore.NewTramLock()
+		}
+	}
+
+	/// Registers a governed `McpToolAdapter`.
+	pub fun RegisterTool(self, adapter: dyn tcore.McpToolAdapter) -> Unit ! tcore.TramError {
+		let name = adapter.ToolName().Trim()
+		if name.Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig("MCP_EMPTY_TOOL_NAME", "tram: MCP tool name must not be empty"))
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		if (*self.state).tools.Has(name) {
+			return .Err(tcore.TramError.Conflict("MCP_DUPLICATE_TOOL", "tram: duplicate MCP tool registration: " + name))
+		}
+		(*self.state).tools.Set(name, adapter)
+		(*self.state).toolOrder.Push(name)
+		.Ok(.())
+	}
+
+	/// Handles a single JSON-RPC 2.0 MCP request (`initialize`, `tools/list`, `tools/call`)
+	/// enforcing Bearer token authentication, rate limiting, RBAC policy, tenant isolation, and audit logging.
+	pub fun HandleJsonRpc(self, ctx: tcore.TramRequestContext, rawJsonRpc: String) -> String {
+		let limits = mcp.McpLimits.Default()
+		let doc = match mcp.ParseDocument(rawJsonRpc, limits) {
+			.Ok(d) => d
+			.Err(e) => return mcp.EncodeErrorResponse(.None, e, false)
+		}
+		// Extract single message from parsed document.
+		let parsed = match json.Parse(rawJsonRpc) {
+			.Ok(v) => v
+			.Err(_) => return mcp.EncodeErrorWithData(.None, -32700, "invalid JSON-RPC payload", .None)
+		}
+		_ = doc
+		let msg = mcp.ParseJsonRpcMessageValue(parsed)
+		let idOpt = msg.id
+		let id = match idOpt {
+			.Some(x) => x
+			.None => mcp.JsonRpcId.Int(0)
+		}
+
+		if msg.method == "initialize" {
+			let resMap = Map[String, json.Value].New()
+			resMap.Set("protocolVersion", json.Value.Str("2025-03-26"))
+			let infoMap = Map[String, json.Value].New()
+			infoMap.Set("name", json.Value.Str(self.serverName))
+			infoMap.Set("version", json.Value.Str(self.serverVersion))
+			resMap.Set("serverInfo", json.Value.Obj(infoMap))
+			return mcp.EncodeResultResponse(id, json.Value.Obj(resMap))
+		}
+
+		// Step 1: Fail-closed Bearer token verification through `SessionTokenCodec`.
+		let authHdr = ctx.Header("Authorization") ?? ""
+		if !authHdr.StartsWith("Bearer ") {
+			return mcp.EncodeErrorWithData(idOpt, -32001, "unauthorized: Bearer token required", .None)
+		}
+		let token = authHdr.Slice(7, authHdr.Len()).Trim()
+		let principal = match self.codec.VerifyAccess(token) {
+			.Ok(p) => p
+			.Err(e) => {
+				_ = self.audit.Append(tsec.AuditEvent.FromContext(ctx, "mcp.authn", "mcp", msg.method, "deny", e.message))
+				return mcp.EncodeErrorWithData(idOpt, -32001, "unauthorized: " + e.code, .None)
+			}
+		}
+		ctx.SetActor(principal)
+
+		// Step 2: Require explicit tenant scope.
+		let tenantId = match tsec.RequireTenantId(ctx) {
+			.Ok(tid) => tid
+			.Err(_) => return mcp.EncodeErrorWithData(idOpt, -32003, "forbidden: missing tenant_id", .None)
+		}
+
+		// Step 3: Per-tenant + per-subject rate limit.
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let limitPerMin = (*self.state).rateLimitPerMin
+		tcore.UnlockTram(lock)
+		let rlBucket = "mcp:" + tenantId + ":" + principal.subjectId
+		match self.rateLimiter.Allow(rlBucket, limitPerMin, time.Duration.FromSeconds(60)) {
+			.Ok(dec) => {
+				if !dec.allowed {
+					_ = self.audit.Append(tsec.AuditEvent.FromContext(ctx, "mcp.ratelimit", "mcp", msg.method, "deny", "rate limited"))
+					return mcp.EncodeErrorWithData(idOpt, -32029, "rate limit exceeded", .None)
+				}
+			}
+			.Err(_) => return mcp.EncodeErrorWithData(idOpt, -32603, "rate limiter unavailable", .None)
+		}
+
+		if msg.method == "tools/list" {
+			let items: List[json.Value] = []
+			tcore.LockTram(lock)
+			var i: I64 = 0
+			for i < (*self.state).toolOrder.Len() {
+				let tname = (*self.state).toolOrder[i]
+				if let .Some(ad) = (*self.state).tools.Get(tname) {
+					let entry = Map[String, json.Value].New()
+					entry.Set("name", json.Value.Str(ad.ToolName()))
+					entry.Set("requiredScope", json.Value.Str(ad.RequiredScope()))
+					if let .Ok(schemaVal) = json.Parse(ad.InputSchemaJson()) {
+						entry.Set("inputSchema", schemaVal)
+					} else {
+						entry.Set("inputSchema", json.Value.Obj(Map[String, json.Value].New()))
+					}
+					items.Push(json.Value.Obj(entry))
+				}
+				i += 1
+			}
+			tcore.UnlockTram(lock)
+			let out = Map[String, json.Value].New()
+			out.Set("tools", json.Value.Arr(items))
+			return mcp.EncodeResultResponse(id, json.Value.Obj(out))
+		}
+
+		if msg.method == "tools/call" {
+			let paramsVal = match msg.params {
+				.Some(p) => p
+				.None => return mcp.EncodeErrorWithData(idOpt, -32602, "missing params", .None)
+			}
+			let toolName = match paramsVal.Get("name") {
+				.Some(.Str(s)) => s.Trim()
+				_ => return mcp.EncodeErrorWithData(idOpt, -32602, "missing tool name", .None)
+			}
+			let argsVal = match paramsVal.Get("arguments") {
+				.Some(a) => a
+				.None => json.Value.Obj(Map[String, json.Value].New())
+			}
+
+			tcore.LockTram(lock)
+			let toolOpt = (*self.state).tools.Get(toolName)
+			tcore.UnlockTram(lock)
+			let adapter = match toolOpt {
+				.Some(a) => a
+				.None => return mcp.EncodeErrorWithData(idOpt, -32601, "unknown tool: " + toolName, .None)
+			}
+
+			// Step 4: PolicyEngine default-deny authorization on `(resource="mcp", action=tool.RequiredScope())`.
+			match self.policy.Authorize(ctx, "mcp", adapter.RequiredScope()) {
+				.Ok(_) => {}
+				.Err(e) => {
+					_ = self.audit.Append(tsec.AuditEvent.FromContext(ctx, "mcp.tools.call", "mcp", toolName, "deny", e.code))
+					return mcp.EncodeErrorWithData(idOpt, -32003, "forbidden: " + e.code, .None)
+				}
+			}
+
+			// Step 5: Execute tenant-scoped adapter & record tamper-evident audit trail.
+			match adapter.Execute(ctx, argsVal) {
+				.Ok(resVal) => {
+					_ = self.audit.Append(tsec.AuditEvent.FromContext(ctx, "mcp.tools.call", "mcp", toolName, "allow", "ok"))
+					let resObj = Map[String, json.Value].New()
+					let contentArr: List[json.Value] = []
+					let textBlock = Map[String, json.Value].New()
+					textBlock.Set("type", json.Value.Str("text"))
+					textBlock.Set("text", json.Value.Str(resVal.Stringify()))
+					contentArr.Push(json.Value.Obj(textBlock))
+					resObj.Set("content", json.Value.Arr(contentArr))
+					resObj.Set("structuredContent", resVal)
+					resObj.Set("isError", json.Value.Bool(false))
+					return mcp.EncodeResultResponse(id, json.Value.Obj(resObj))
+				}
+				.Err(e) => {
+					_ = self.audit.Append(tsec.AuditEvent.FromContext(ctx, "mcp.tools.call", "mcp", toolName, "error", e.code))
+					return mcp.EncodeErrorWithData(idOpt, -32000, "tool failed: " + e.code, .None)
+				}
+			}
+		}
+
+		mcp.EncodeErrorWithData(idOpt, -32601, "method not found: " + msg.method, .None)
+	}
+}

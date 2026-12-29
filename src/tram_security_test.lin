@@ -2,9 +2,12 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import tram.web as tweb
 import sql_builder
 import std.testing
-import std.time
 
 @Test
 fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
@@ -13,14 +16,14 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 		profile.Close()
 	}
 	let clockMs = box 1700000000000
-	let codec = match StatelessTokenCodec.NewWithClock(profile, "k1", "tram-test", 900, 604800, .Some(=> *clockMs)) {
+	let codec = match tsec.StatelessTokenCodec.NewWithClock(profile, "k1", "tram-test", 900, 604800, .Some(=> *clockMs)) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let principal = Principal{
+	let principal = tcore.Principal{
 		subjectId: "u_100"
 		tenantId: "t_alpha"
 		roles: ["member"]
@@ -29,9 +32,9 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 	}
 
 	// 1. Missing credentials -> 401 Unauthorized.
-	match AuthenticateDualTrack(codec, "GET", Map[String, String].New(), "tram_session", "tram_csrf") {
+	match tsec.AuthenticateDualTrack(codec, "GET", Map[String, String].New(), "tram_session", "tram_csrf") {
 		.Ok(_) => t.Fail("missing credentials must fail with 401")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "missing creds -> Unauthorized")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unauthorized, "missing creds -> Unauthorized")
 	}
 
 	// 2. Forged/tampered access token -> 401 Unauthorized.
@@ -44,17 +47,17 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 	}
 	let forgedHdrs = Map[String, String].New()
 	forgedHdrs.Set("Authorization", "Bearer " + pair.accessToken + "X")
-	match AuthenticateDualTrack(codec, "POST", forgedHdrs, "tram_session", "tram_csrf") {
+	match tsec.AuthenticateDualTrack(codec, "POST", forgedHdrs, "tram_session", "tram_csrf") {
 		.Ok(_) => t.Fail("tampered bearer token must be rejected")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "tampered token -> Unauthorized")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unauthorized, "tampered token -> Unauthorized")
 	}
 
 	// 3. Valid Bearer track (App / MiniProgram) succeeds on POST without CSRF.
 	let bearerHdrs = Map[String, String].New()
 	bearerHdrs.Set("Authorization", "Bearer " + pair.accessToken)
-	match AuthenticateDualTrack(codec, "POST", bearerHdrs, "tram_session", "tram_csrf") {
+	match tsec.AuthenticateDualTrack(codec, "POST", bearerHdrs, "tram_session", "tram_csrf") {
 		.Ok(ar) => {
-			t.Equal(ar.track, AuthTrack.BearerToken, "Bearer track detected")
+			t.Equal(ar.track, tsec.AuthTrack.BearerToken, "Bearer track detected")
 			t.Equal(ar.principal.subjectId, "u_100", "subject verified")
 			t.Equal(ar.principal.tenantId, "t_alpha", "tenant verified")
 		}
@@ -64,22 +67,22 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 	// 4. Browser Cookie track: GET allowed without CSRF; POST without CSRF rejected (403); POST with valid CSRF allowed; cross-site blocked!
 	let cookieHdrs = Map[String, String].New()
 	cookieHdrs.Set("Cookie", "tram_session=" + pair.accessToken + "; tram_csrf=csrf_token_0123456789abcdef")
-	match AuthenticateDualTrack(codec, "GET", cookieHdrs, "tram_session", "tram_csrf") {
-		.Ok(ar) => t.Equal(ar.track, AuthTrack.BrowserCookie, "Browser cookie GET allowed")
+	match tsec.AuthenticateDualTrack(codec, "GET", cookieHdrs, "tram_session", "tram_csrf") {
+		.Ok(ar) => t.Equal(ar.track, tsec.AuthTrack.BrowserCookie, "Browser cookie GET allowed")
 		.Err(e) => t.Fail("cookie GET failed: " + e.ToString())
 	}
-	match AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
+	match tsec.AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
 		.Ok(_) => t.Fail("cookie POST without X-CSRF-Token must fail")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Forbidden, "missing CSRF -> 403 Forbidden")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Forbidden, "missing CSRF -> 403 Forbidden")
 	}
 	cookieHdrs.Set("X-CSRF-Token", "csrf_token_0123456789abcdef")
 	cookieHdrs.Set("Sec-Fetch-Site", "same-origin")
-	match AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
-		.Ok(ar) => t.Equal(ar.track, AuthTrack.BrowserCookie, "Browser cookie POST with CSRF allowed")
+	match tsec.AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
+		.Ok(ar) => t.Equal(ar.track, tsec.AuthTrack.BrowserCookie, "Browser cookie POST with CSRF allowed")
 		.Err(e) => t.Fail("cookie POST with CSRF failed: " + e.ToString())
 	}
 	cookieHdrs.Set("Sec-Fetch-Site", "cross-site")
-	match AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
+	match tsec.AuthenticateDualTrack(codec, "POST", cookieHdrs, "tram_session", "tram_csrf") {
 		.Ok(_) => t.Fail("cross-site browser mutation must be rejected")
 		.Err(e) => t.Equal(e.code, "CSRF_CROSS_SITE", "Sec-Fetch-Site cross-site rejected")
 	}
@@ -100,7 +103,7 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 	// Even the newly rotated token in the compromised family MUST now be rejected!
 	match codec.RotateRefresh(rotated.refreshHash, *clockMs + 3000) {
 		.Ok(_) => t.Fail("compromised family token must be rejected after replay")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "family revocation enforced")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unauthorized, "family revocation enforced")
 	}
 
 	// 6. Expired access token -> 401 TOKEN_EXPIRED.
@@ -111,7 +114,7 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 	}
 
 	// 7. MiniProgram WS/SSE single-use short-lived TicketStore.
-	let ts = match TicketStore.New(64, 15000) {
+	let ts = match tsec.TicketStore.New(64, 15000) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -144,7 +147,7 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 	}
 	match ts.ConsumeAt(ticket, "ws", 5001) {
 		.Ok(_) => t.Fail("reused WS ticket must be rejected")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unauthorized, "single-use ticket enforced")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unauthorized, "single-use ticket enforced")
 	}
 }
 
@@ -152,22 +155,22 @@ fun TestSecurity01_AuthnDualTrackRefreshReplayAndWsTicket(t: ^testing.Test) {
 fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
 	// 1. @TenantScoped cross-tenant IDOR blocked.
 	let ctxA = MakeTestCtx("tenant_a", ["member"], "web", "1.0.0")
-	match AssertRecordTenant(ctxA, "tenant_a") {
+	match tsec.AssertRecordTenant(ctxA, "tenant_a") {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("same tenant should pass: " + e.ToString())
 	}
-	match AssertRecordTenant(ctxA, "tenant_b") {
+	match tsec.AssertRecordTenant(ctxA, "tenant_b") {
 		.Ok(_) => t.Fail("cross-tenant IDOR must be blocked")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.NotFound, "cross-tenant IDOR returns 404 zero-leak")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.NotFound, "cross-tenant IDOR returns 404 zero-leak")
 	}
 	let noTenant = MakeTestCtx("", [], "web", "1.0.0")
-	match RequireTenantId(noTenant) {
+	match tsec.RequireTenantId(noTenant) {
 		.Ok(_) => t.Fail("missing tenant must be rejected")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.PolicyDenied, "missing tenant -> PolicyDenied")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.PolicyDenied, "missing tenant -> PolicyDenied")
 	}
 
 	// 2. Default-deny PolicyEngine + Three-Officer mutual exclusion.
-	let engine = PolicyEngine.New(true)
+	let engine = tsec.PolicyEngine.New(true)
 	engine.Grant("member", "orders", "create", false)
 	engine.Grant("secadmin", "keys", "rotate", true)
 
@@ -177,7 +180,7 @@ fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
 	}
 	match engine.Authorize(ctxA, "orders", "delete") {
 		.Ok(_) => t.Fail("ungranted action must be default-denied")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.PolicyDenied, "default-deny enforced")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.PolicyDenied, "default-deny enforced")
 	}
 
 	// Combining sysadmin + secadmin MUST be rejected!
@@ -187,38 +190,38 @@ fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.code, "MLPS3_THREE_OFFICER_CONFLICT", "Three-Officer mutual exclusion enforced")
 	}
 	// Auditor can read audit logs, NEVER mutate audit logs!
-	let auditor = Principal{
+	let auditor = tcore.Principal{
 		subjectId: "aud_1"
 		tenantId: "t1"
 		roles: ["auditor"]
 		authMethods: ["totp"]
 		sessionId: "s"
 	}
-	match AuthorizeThreeOfficerAction(auditor, "audit_read") {
+	match tsec.AuthorizeThreeOfficerAction(auditor, "audit_read") {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("auditor audit_read should pass: " + e.ToString())
 	}
-	match AuthorizeThreeOfficerAction(auditor, "audit_mutate") {
+	match tsec.AuthorizeThreeOfficerAction(auditor, "audit_mutate") {
 		.Ok(_) => t.Fail("audit_mutate must ALWAYS be denied")
 		.Err(e) => t.Equal(e.code, "AUDIT_IMMUTABLE", "WORM audit immutability enforced")
 	}
 
 	// 3. TRAM001: unprotected POST route without policyName rejected at registration time!
-	let app = match TramApp.New(TramConfig.Default()) {
+	let app = match tweb.TramApp.New(tcore.TramConfig.Default()) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let dummyHandler: TramHandler = (_c, _b) => .Ok(TramResponse{
+	let dummyHandler: tweb.TramHandler = (_c, _b) => .Ok(tweb.TramResponse{
 		status: 200
 		contentType: "application/json"
 		headers: Map[String, String].New()
 		body: "{}"
 	})
 	match app.RegisterRoute(
-		RouteMeta{
+		tweb.RouteMeta{
 			method: "POST"
 			path: "/api/v1/naked"
 			moduleName: "x"
@@ -232,7 +235,7 @@ fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
 	}
 
 	// 4. @TenantScoped + @SoftDelete parameterized SQL condition neutralizes SQL injection.
-	let cond = match TenantActiveCond(ctxA) {
+	let cond = match tsec.TenantActiveCond(ctxA) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -263,7 +266,7 @@ fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
 @Test
 fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAuditTamper(t: ^testing.Test) {
 	// 1. RFC 9457 prod leak stripping.
-	let dbErr = TramError.Database(
+	let dbErr = tcore.TramError.Database(
 		"DB_ERR",
 		"SQLSTATE 42601 syntax error at or near SELECT * FROM _tram_users on 10.0.1.9",
 	)
@@ -275,20 +278,20 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	t.Equal(jsonBody.Contains(#""trace_id":"trc_1""#), true, "trace_id included")
 
 	// Even 4xx error accidentally containing SQL/secret is stripped in prod!
-	let leaky400 = TramError.BadRequest("BAD_FILTER", "failed query postgres://admin:secret@10.0.0.5/db")
+	let leaky400 = tcore.TramError.BadRequest("BAD_FILTER", "failed query postgres://admin:secret@10.0.0.5/db")
 	let pd400 = leaky400.ToProblemDetail("/api/v1/orders", "trc_2", true)
 	t.Equal(pd400.detail.Contains("postgres://"), false, "DSN stripped from 4xx in prod")
 
 	// 2. Idempotency-Key: 24h replay, 409 mismatch, 409 in-flight Retry-After: 1.
-	let idem = match IdempotencyStore.New(86400000, 1024) {
+	let idem = match tdata.IdempotencyStore.New(86400000, 1024) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let fp1 = IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":100}"#.Bytes())
-	let fp2 = IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":999}"#.Bytes())
+	let fp1 = tdata.IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":100}"#.Bytes())
+	let fp2 = tdata.IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":999}"#.Bytes())
 	let key = "idem_order_0123456789"
 	match idem.BeginAt("t1", key, fp1, 1000) {
 		.Ok(.Proceed) => {}
@@ -298,7 +301,7 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	match idem.BeginAt("t1", key, fp1, 1001) {
 		.Ok(_) => t.Fail("in-flight duplicate must return 409")
 		.Err(e) => {
-			t.Equal(e.kind, TramErrorKind.Conflict, "in-flight -> 409")
+			t.Equal(e.kind, tcore.TramErrorKind.Conflict, "in-flight -> 409")
 			t.Equal(e.retryAfterSec, 1, "Retry-After: 1")
 		}
 	}
@@ -323,7 +326,7 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	envMap.Set("TRAM__AUTH__JWT_SECRET", "K9#mP2$vL8@nQ4!xR7&wT5^yB3*cF6+zA1")
 	let cliMap = Map[String, String].New()
 	cliMap.Set("server.port", "9443")
-	let loaded = match TramConfig.Load(.Some(#"[app]\#nname = "demo"\#nenv = "prod"\#n[server]\#nport = 8081\#n"#), envMap, cliMap) {
+	let loaded = match tcore.TramConfig.Load(.Some(#"[app]\#nname = "demo"\#nenv = "prod"\#n[server]\#nport = 8081\#n"#), envMap, cliMap) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("config load failed: " + e.ToString())
@@ -339,20 +342,20 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	t.Equal(loaded.RedactedSummary().Contains("K9#mP2"), false, "RedactedSummary never leaks jwtSecret")
 
 	// Embedded tram.toml rejected with TRAM006!
-	let badEmbedded = TramConfig{ embeddedConfigDetected: true; jwtSecret: loaded.jwtSecret }
+	let badEmbedded = tcore.TramConfig{ embeddedConfigDetected: true; jwtSecret: loaded.jwtSecret }
 	match badEmbedded.ValidateProd() {
 		.Ok(_) => t.Fail("embedded tram.toml must be rejected")
 		.Err(e) => t.Equal(e.code, "TRAM006", "embedded config -> TRAM006")
 	}
 	// Weak secret rejected!
-	let badWeak = TramConfig{ jwtSecret: "dev-secret-123456789012345678901234567890" }
+	let badWeak = tcore.TramConfig{ jwtSecret: "dev-secret-123456789012345678901234567890" }
 	match badWeak.ValidateProd() {
 		.Ok(_) => t.Fail("weak secret must fail ValidateProd")
 		.Err(e) => t.Equal(e.code, "WEAK_SECRET", "weak secret rejected")
 	}
 
 	// 4. Password policy (Argon2id with fast test memory) + 5-fail account/IP dual lockout.
-	let pp = PasswordPolicy{
+	let pp = tsec.PasswordPolicy{
 		argon2MemoryKiB: 1024 as U32
 		argon2Iterations: 1 as U32
 		argon2Parallelism: 1 as U32
@@ -377,7 +380,7 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 		.Err(e) => t.Fail(e.ToString())
 	}
 
-	let lockout = match LoginLockoutGuard.New(5, 900000, 1024) {
+	let lockout = match tsec.LoginLockoutGuard.New(5, 900000, 1024) {
 		.Ok(g) => g
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -391,11 +394,11 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	}
 	match lockout.CheckAllowedAt("alice", "198.51.100.1", 11000) {
 		.Ok(_) => t.Fail("account must be locked after 5 failures")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "account locked -> 429")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.TooManyRequests, "account locked -> 429")
 	}
 	match lockout.CheckAllowedAt("bob", "203.0.113.5", 11000) {
 		.Ok(_) => t.Fail("client IP must be locked after 5 failures")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "IP locked -> 429")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.TooManyRequests, "IP locked -> 429")
 	}
 
 	// 5. CryptoProfile AES-256-GCM envelope + kid rotation + AAD tamper detection + AuditChain 1-byte tamper detection!
@@ -413,7 +416,7 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	// Wrong AAD must fail authentication!
 	match profile.OpenEnvelope(cipher, "tenant_b".Bytes()) {
 		.Ok(_) => t.Fail("wrong AAD must fail OpenEnvelope")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Crypto, "wrong AAD rejected")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Crypto, "wrong AAD rejected")
 	}
 	match profile.OpenEnvelope(cipher, "tenant_a".Bytes()) {
 		.Ok(pt) => t.Equal(String.FromBytes(pt.AsSlice()), "sensitive-pii-ssn", "envelope decrypted cleanly")
@@ -421,11 +424,11 @@ fun TestSecurity03_Rfc9457ProdSanitizationIdempotencyConfigLockoutCryptoAndAudit
 	}
 
 	// AuditChain 1-byte tamper detection!
-	let chain = AuditChain.New(profile, "k1")
+	let chain = tsec.AuditChain.New(profile, "k1")
 	let ctx = MakeTestCtx("tenant_a", ["member"], "ios", "4.0.0")
-	_ = chain.Append(AuditEvent.FromContext(ctx, "user.login", "auth", "u1", "allow", "ok-1"))
-	_ = chain.Append(AuditEvent.FromContext(ctx, "order.pay", "orders", "o9", "allow", "ok-2"))
-	_ = chain.Append(AuditEvent.FromContext(ctx, "order.ship", "orders", "o9", "allow", "ok-3"))
+	_ = chain.Append(tsec.AuditEvent.FromContext(ctx, "user.login", "auth", "u1", "allow", "ok-1"))
+	_ = chain.Append(tsec.AuditEvent.FromContext(ctx, "order.pay", "orders", "o9", "allow", "ok-2"))
+	_ = chain.Append(tsec.AuditEvent.FromContext(ctx, "order.ship", "orders", "o9", "allow", "ok-3"))
 	t.Equal(chain.TamperDetailForTest(2, "ok-X"), true, "simulated 1-byte tamper on seq 2")
 	match chain.VerifyRange(1, 3) {
 		.Ok(rep) => {

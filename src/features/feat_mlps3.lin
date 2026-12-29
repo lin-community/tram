@@ -1,0 +1,640 @@
+//! Opt-in MLPS3 (GB/T 22239-2019) compliance primitives (`--features mlps3`):
+//! - `Mlps3TotpGuard`: TOTP verification with encrypted seeds (`CryptoProfile`), constant-time compare, and anti-replay window tracking
+//! - `Mlps3PasskeyGuard`: WebAuthn/Passkey single-use challenge lifecycle, Origin/RP-ID verification, monotonic sign-count, and deterministic CBOR codec
+//! - `WormAuditArchiver`: `auditor`-only WORM archival of verified `AuditChain` batches into `ObjectStorage` with mandatory `retainDays >= 180`
+
+@file:When(BuildTarget.Feature("mlps3"))
+
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import core.math
+import dep_auth_extra as auth_extra
+import dep_cbor as cbor
+import dep_webauthn as webauthn
+import std.hash
+import std.strings
+import uuid
+
+/// Minimum MLPS3 audit log retention period in days (GB/T 22239-2019: 6 months = 180 days).
+pub const MLPS3_MIN_WORM_RETENTION_DAYS: I64 = 180
+
+struct TotpGuardState {
+	lastAcceptedStep: Map[String, I64]
+	maxTrackedUsers: I64
+}
+
+/// TOTP MFA guard enforcing encrypted TOTP seeds via `CryptoProfile`, constant-time code comparison,
+/// and strict per-subject monotonic time-step replay prevention.
+pub struct Mlps3TotpGuard {
+	profile: dyn tsec.CryptoProfile
+	keyId: String
+	issuer: String
+	periodSec: I64
+	digits: I64
+	window: I64
+	state: ^TotpGuardState
+	lock: tcore.TramLock
+}
+
+/// Enrolled TOTP artifact holding the AEAD-sealed seed and `otpauth://` provisioning URI.
+pub struct TotpEnrollment {
+	pub sealedSecret: tsec.EnvelopeCipher
+	pub otpAuthUri: String
+}
+
+def Mlps3TotpGuard {
+	/// Creates an `Mlps3TotpGuard` (defaults: `periodSec = 30`, `digits = 6`, `window = 1`, `maxTrackedUsers = 65536`).
+	pub fun New(
+		profile: dyn tsec.CryptoProfile,
+		keyId: String,
+		issuer: String,
+		periodSec: I64,
+		digits: I64,
+		window: I64,
+	) -> Mlps3TotpGuard ! tcore.TramError {
+		if keyId.Trim().Len() == 0 || issuer.Trim().Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig("TOTP_INVALID_CONFIG", "tram: TOTP keyId and issuer must not be empty"))
+		}
+		let effPeriod = if periodSec > 0 && periodSec <= 300 {
+			periodSec
+		} else {
+			30
+		}
+		let effDigits = if digits == 6 || digits == 7 || digits == 8 {
+			digits
+		} else {
+			6
+		}
+		let effWindow = if window >= 0 && window <= 2 {
+			window
+		} else {
+			1
+		}
+		let st = box TotpGuardState{ lastAcceptedStep: Map[String, I64].New(); maxTrackedUsers: 65536 }
+		.Ok(Mlps3TotpGuard{
+			profile: profile
+			keyId: keyId.Trim()
+			issuer: issuer.Trim()
+			periodSec: effPeriod
+			digits: effDigits
+			window: effWindow
+			state: st
+			lock: tcore.NewTramLock()
+		})
+	}
+
+	/// Encrypts `rawSecret` under `CryptoProfile` bound to `subjectId` AAD and formats an `otpauth://totp/...` URI.
+	pub fun EnrollSecret(
+		self,
+		subjectId: String,
+		accountName: String,
+		rawSecret: Slice[U8],
+	) -> TotpEnrollment ! tcore.TramError {
+		if subjectId.Trim().Len() == 0 || rawSecret.Len() < 16 {
+			return .Err(tcore.TramError.BadRequest("TOTP_INVALID_SECRET", "tram: TOTP subjectId required and secret >= 16 bytes"))
+		}
+		let aad = ("tram:totp:" + subjectId).Bytes()
+		let sealed = try self.profile.SealEnvelope(self.keyId, rawSecret, aad)
+		let uri = match auth_extra.FormatOtpAuthUri(auth_extra.OtpAuthParams{
+			issuer: self.issuer
+			account: if accountName.Len() > 0 {
+				accountName
+			} else {
+				subjectId
+			}
+			secret: tcore.CloneSlice(rawSecret)
+			digits: self.digits
+			period: self.periodSec
+			alg: .Sha1
+		}) {
+			.Ok(u) => u
+			.Err(e) => return .Err(tcore.TramError.BadRequest("TOTP_URI_FAILED", e.ToString()))
+		}
+		.Ok(TotpEnrollment{ sealedSecret: sealed; otpAuthUri: uri })
+	}
+
+	/// Verifies `code` at `unixSec` using constant-time comparison and rejects replayed codes in the same or older step.
+	pub fun VerifyCodeAt(
+		self,
+		subjectId: String,
+		sealedSecret: tsec.EnvelopeCipher,
+		code: String,
+		unixSec: I64,
+	) -> Unit ! tcore.TramError {
+		if subjectId.Trim().Len() == 0 || unixSec < 0 {
+			return .Err(tcore.TramError.Unauthorized("TOTP_INVALID_INPUT", "tram: invalid TOTP verification input"))
+		}
+		let aad = ("tram:totp:" + subjectId).Bytes()
+		let secret = try self.profile.OpenEnvelope(sealedSecret, aad)
+		defer {
+			tcore.ZeroizeBytes(secret)
+		}
+
+		let baseStep = unixSec / self.periodSec
+		var matchedStep: I64 = -1
+		var offset: I64 = -self.window
+		for offset <= self.window {
+			let step = baseStep + offset
+			if step >= 0 {
+				if let .Ok(expected) = auth_extra.TotpAt(secret.AsSlice(), step * self.periodSec, self.periodSec, self.digits, .Sha1) {
+					if auth_extra.ConstantTimeEqualString(expected, code) {
+						matchedStep = step
+						break
+					}
+				}
+			}
+			offset += 1
+		}
+		if matchedStep < 0 {
+			return .Err(tcore.TramError.Unauthorized("TOTP_INVALID_CODE", "tram: invalid TOTP code"))
+		}
+
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		if let .Some(prevStep) = (*self.state).lastAcceptedStep.Get(subjectId) {
+			if matchedStep <= prevStep {
+				return .Err(tcore.TramError.Unauthorized("TOTP_REPLAY_DETECTED", "tram: TOTP code already used in this time window"))
+			}
+		}
+		if (*self.state).lastAcceptedStep.Len() >= (*self.state).maxTrackedUsers &&
+				!(*self.state).lastAcceptedStep.Has(subjectId) {
+			// Evict oldest expired steps only (steps strictly older than `baseStep - window - 1`).
+			let cutoff = baseStep - self.window - 1
+			let staleKeys: List[String] = []
+			for k in (*self.state).lastAcceptedStep.Keys() {
+				if let .Some(st) = (*self.state).lastAcceptedStep.Get(k) {
+					if st < cutoff {
+						staleKeys.Push(k)
+					}
+				}
+			}
+			var si: I64 = 0
+			for si < staleKeys.Len() {
+				_ = (*self.state).lastAcceptedStep.Delete(staleKeys[si])
+				si += 1
+			}
+			if (*self.state).lastAcceptedStep.Len() >= (*self.state).maxTrackedUsers {
+				return .Err(tcore.TramError.TooManyRequests("tram: TOTP replay table saturated", 30))
+			}
+		}
+		(*self.state).lastAcceptedStep.Set(subjectId, matchedStep)
+		.Ok(.())
+	}
+}
+
+struct PasskeyChallengeEntry {
+	subjectId: String
+	purpose: String
+	expiresAtMs: I64
+}
+
+struct PasskeyGuardState {
+	challenges: Map[String, PasskeyChallengeEntry]
+	maxChallenges: I64
+}
+
+/// WebAuthn / Passkey lifecycle guard enforcing single-use expiring challenges, strict Origin/RP-ID verification,
+/// monotonic sign-count enforcement, and deterministic CBOR credential serialization.
+pub struct Mlps3PasskeyGuard {
+	cfg: webauthn.WebAuthnConfig
+	state: ^PasskeyGuardState
+	lock: tcore.TramLock
+}
+
+def Mlps3PasskeyGuard {
+	/// Creates an `Mlps3PasskeyGuard` with strict RP-ID and expected origin allowlist.
+	pub fun New(cfg: webauthn.WebAuthnConfig) -> Mlps3PasskeyGuard ! tcore.TramError {
+		if cfg.rpId.Trim().Len() == 0 || cfg.expectedOrigins.Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig(
+				"PASSKEY_INVALID_CONFIG",
+				"tram: WebAuthn rpId and expectedOrigins are required",
+			))
+		}
+		let st = box PasskeyGuardState{
+			challenges: Map[String, PasskeyChallengeEntry].New()
+			maxChallenges: 4096
+		}
+		.Ok(Mlps3PasskeyGuard{ cfg: cfg; state: st; lock: tcore.NewTramLock() })
+	}
+
+	/// Issues a single-use CSPRNG WebAuthn challenge bound to `(subjectId, purpose)` (`purpose`: `"register"` or `"login"`).
+	pub fun BeginChallengeAt(
+		self,
+		subjectId: String,
+		purpose: String,
+		ttlMs: I64,
+		nowMs: I64,
+	) -> String ! tcore.TramError {
+		if subjectId.Trim().Len() == 0 {
+			return .Err(tcore.TramError.BadRequest("PASSKEY_EMPTY_SUBJECT", "tram: subjectId required"))
+		}
+		if purpose != "register" && purpose != "login" {
+			return .Err(tcore.TramError.BadRequest("PASSKEY_INVALID_PURPOSE", "tram: passkey purpose must be 'register' or 'login'"))
+		}
+		let effTtl = if ttlMs > 0 && ttlMs <= 300000 {
+			ttlMs
+		} else {
+			120000
+		}
+		let ch = match webauthn.GenerateChallenge() {
+			.Ok(c) => c
+			.Err(e) => return .Err(tcore.TramError.Crypto("PASSKEY_CHALLENGE_FAILED", e.ToString()))
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		if (*self.state).challenges.Len() >= (*self.state).maxChallenges {
+			PruneExpiredPasskeyChallengesLocked(self.state, nowMs)
+		}
+		if (*self.state).challenges.Len() >= (*self.state).maxChallenges {
+			return .Err(tcore.TramError.TooManyRequests("tram: passkey challenge table saturated", 1))
+		}
+		(*self.state).challenges.Set(ch, PasskeyChallengeEntry{
+			subjectId: subjectId
+			purpose: purpose
+			expiresAtMs: nowMs.SaturatingAdd(effTtl)
+		})
+		.Ok(ch)
+	}
+
+	/// Atomically consumes `challenge` and verifies `clientDataJson` (type, challenge, origin) via `dep_webauthn`.
+	pub fun VerifyClientDataAndConsumeAt(
+		self,
+		subjectId: String,
+		purpose: String,
+		challenge: String,
+		clientDataJson: String,
+		nowMs: I64,
+	) -> Unit ! tcore.TramError {
+		try self.ConsumeChallengeAt(subjectId, purpose, challenge, nowMs)
+		let expectedType = if purpose == "register" {
+			"webauthn.create"
+		} else {
+			"webauthn.get"
+		}
+		match webauthn.VerifyClientData(clientDataJson, expectedType, challenge, self.cfg.expectedOrigins) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(tcore.TramError.Unauthorized("PASSKEY_CLIENTDATA_INVALID", e.ToString()))
+		}
+	}
+
+	/// Verifies a full WebAuthn assertion (single-use challenge + Origin + RP-ID + signature + monotonic sign-count)
+	/// and returns the updated `StoredCredential`.
+	pub fun FinishAssertionAt(
+		self,
+		subjectId: String,
+		cred: webauthn.StoredCredential,
+		challenge: String,
+		clientDataJson: String,
+		authData: Slice[U8],
+		signature: Slice[U8],
+		nowMs: I64,
+	) -> webauthn.StoredCredential ! tcore.TramError {
+		try self.ConsumeChallengeAt(subjectId, "login", challenge, nowMs)
+		let newCount = match webauthn.FinishAssertion(self.cfg, challenge, cred, clientDataJson, authData, signature) {
+			.Ok(c) => c
+			.Err(e) => return .Err(tcore.TramError.Unauthorized("PASSKEY_ASSERTION_FAILED", e.ToString()))
+		}
+		// Enforce monotonic signCount when authenticator reports non-zero counters (clone detection).
+		if (cred.signCount > 0u32 || newCount > 0u32) && newCount <= cred.signCount {
+			return .Err(tcore.TramError.Unauthorized("PASSKEY_CLONE_DETECTED", "tram: passkey signCount failed to advance"))
+		}
+		.Ok(webauthn.StoredCredential{
+			credentialId: cred.credentialId
+			publicKeyCose: cred.publicKeyCose
+			signCount: newCount
+			alg: cred.alg
+		})
+	}
+
+	/// Encodes a `StoredCredential` deterministically via `dep_cbor` for compact DB/KMS persistence.
+	pub fun EncodeCredentialCbor(cred: webauthn.StoredCredential) -> List[U8] ! tcore.TramError {
+		let algVal = if cred.alg >= 0 {
+			cbor.CborValue.Unsigned(cred.alg as U64)
+		} else {
+			cbor.CborValue.NegInt(cred.alg)
+		}
+		let entries: List[cbor.CborMapEntry] = [
+			cbor.CborMapEntry{
+				key: cbor.CborValue.Text("id")
+				val: cbor.CborValue.Bytes(cred.credentialId)
+			},
+			cbor.CborMapEntry{
+				key: cbor.CborValue.Text("pk")
+				val: cbor.CborValue.Bytes(cred.publicKeyCose)
+			},
+			cbor.CborMapEntry{
+				key: cbor.CborValue.Text("cnt")
+				val: cbor.CborValue.Unsigned(cred.signCount as U64)
+			},
+			cbor.CborMapEntry{ key: cbor.CborValue.Text("alg"); val: algVal },
+		]
+		match cbor.EncodeDeterministic(cbor.CborValue.Map(entries)) {
+			.Ok(bs) => .Ok(bs)
+			.Err(e) => .Err(tcore.TramError.Internal("PASSKEY_CBOR_ENCODE", e.ToString()))
+		}
+	}
+
+	/// Decodes a deterministic CBOR credential blob back into `webauthn.StoredCredential`.
+	pub fun DecodeCredentialCbor(raw: Slice[U8]) -> webauthn.StoredCredential ! tcore.TramError {
+		let val = match cbor.DecodeWithOptions(raw, cbor.DecodeOptions.Deterministic()) {
+			.Ok(v) => v
+			.Err(e) => return .Err(tcore.TramError.BadRequest("PASSKEY_CBOR_DECODE", e.ToString()))
+		}
+		match val {
+			.Map(entries) => {
+				var cid: List[U8] = []
+				var pk: List[U8] = []
+				var cnt: U32 = 0u32
+				var alg: I64 = 0
+				var i: I64 = 0
+				for i < entries.Len() {
+					let ent = entries[i]
+					match ent.key {
+						.Text(k) => {
+							if k == "id" {
+								if let .Bytes(b) = ent.val {
+									cid = b
+								}
+							} else if k == "pk" {
+								if let .Bytes(b) = ent.val {
+									pk = b
+								}
+							} else if k == "cnt" {
+								if let .Unsigned(u) = ent.val {
+									if u > 4294967295u64 {
+										return .Err(tcore.TramError.BadRequest(
+											"PASSKEY_CBOR_OVERFLOW",
+											"tram: passkey signCount exceeds U32",
+										))
+									}
+									cnt = u as U32
+								}
+							} else if k == "alg" {
+								match ent.val {
+									.Unsigned(u) => {
+										alg = u as I64
+									}
+									.NegInt(n) => {
+										alg = n
+									}
+									_ => {}
+								}
+							}
+						}
+						_ => {}
+					}
+					i += 1
+				}
+				if cid.Len() == 0 || pk.Len() == 0 {
+					return .Err(tcore.TramError.BadRequest("PASSKEY_CBOR_INCOMPLETE", "tram: incomplete passkey CBOR record"))
+				}
+				.Ok(webauthn.StoredCredential{
+					credentialId: cid
+					publicKeyCose: pk
+					signCount: cnt
+					alg: alg
+				})
+			}
+			_ => .Err(tcore.TramError.BadRequest("PASSKEY_CBOR_TYPE", "tram: expected CBOR map"))
+		}
+	}
+
+	fun ConsumeChallengeAt(
+		self,
+		subjectId: String,
+		purpose: String,
+		challenge: String,
+		nowMs: I64,
+	) -> Unit ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let ent = match (*self.state).challenges.Get(challenge) {
+			.Some(e) => e
+			.None => return .Err(tcore.TramError.Unauthorized(
+				"PASSKEY_CHALLENGE_UNKNOWN",
+				"tram: passkey challenge unknown or already consumed",
+			))
+		}
+		// Always delete immediately (single-use even on mismatch!).
+		_ = (*self.state).challenges.Delete(challenge)
+		if nowMs >= ent.expiresAtMs {
+			return .Err(tcore.TramError.Unauthorized("PASSKEY_CHALLENGE_EXPIRED", "tram: passkey challenge expired"))
+		}
+		if ent.subjectId != subjectId || ent.purpose != purpose {
+			return .Err(tcore.TramError.Unauthorized("PASSKEY_CHALLENGE_MISMATCH", "tram: passkey challenge binding mismatch"))
+		}
+		.Ok(.())
+	}
+}
+
+fun PruneExpiredPasskeyChallengesLocked(st: ^PasskeyGuardState, nowMs: I64) {
+	let expired: List[String] = []
+	for k in (*st).challenges.Keys() {
+		if let .Some(v) = (*st).challenges.Get(k) {
+			if nowMs >= v.expiresAtMs {
+				expired.Push(k)
+			}
+		}
+	}
+	var i: I64 = 0
+	for i < expired.Len() {
+		_ = (*st).challenges.Delete(expired[i])
+		i += 1
+	}
+}
+
+/// Receipt returned after archiving a verified `AuditChain` batch to WORM object storage.
+pub struct WormArchiveReceipt {
+	pub key: String
+	pub sha256Hex: String
+	pub retainDays: I64
+	pub retentionMode: String
+	pub fromSeq: I64
+	pub toSeq: I64
+	pub manifestJson: String
+}
+
+/// MLPS3 WORM (Write-Once-Read-Many) audit batch archiver enforcing `retainDays >= 180`
+/// and strict `auditor`-only read/write separation (three-officer separation).
+pub struct WormAuditArchiver {
+	storage: dyn tdata.ObjectStorage
+	bucket: String
+	retainDays: I64
+}
+
+def WormAuditArchiver {
+	/// Constructs a `WormAuditArchiver`. Hard-rejects `retainDays < 180` per MLPS3 (GB/T 22239-2019).
+	pub fun New(
+		storage: dyn tdata.ObjectStorage,
+		bucket: String,
+		retainDays: I64,
+	) -> WormAuditArchiver ! tcore.TramError {
+		if retainDays < MLPS3_MIN_WORM_RETENTION_DAYS {
+			return .Err(tcore.TramError.InvalidConfig(
+				"MLPS3_WORM_RETENTION_TOO_SHORT",
+				"tram: MLPS3 requires WORM audit retention >= 180 days",
+			))
+		}
+		let cleanBucket = if bucket.Trim().Len() > 0 {
+			bucket.Trim()
+		} else {
+			"audit-worm"
+		}
+		if !tdata.IsSafeStorageSegment(cleanBucket) {
+			return .Err(tcore.TramError.InvalidConfig("WORM_INVALID_BUCKET", "tram: invalid WORM bucket name"))
+		}
+		.Ok(WormAuditArchiver{ storage: storage; bucket: cleanBucket; retainDays: retainDays })
+	}
+
+	/// Verifies `chain` across `[fromSeq..toSeq]`, builds a SHA-256 COMPLIANCE WORM manifest,
+	/// and archives it under `<bucket>/<tenant>/audit-worm/<YYYY>/<MM>/<DD>/<uuidv7>.json` (`auditor`-only!).
+	pub fun ArchiveBatch(
+		self,
+		ctx: dyn tcore.RequestContext,
+		chain: tsec.AuditChain,
+		fromSeq: I64,
+		toSeq: I64,
+		year: I64,
+		month: I64,
+		day: I64,
+	) -> WormArchiveReceipt ! tcore.TramError {
+		try AssertAuditorOnly(ctx)
+		if year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31 {
+			return .Err(tcore.TramError.BadRequest("WORM_INVALID_DATE", "tram: invalid archive calendar date"))
+		}
+		let tid = try tsec.RequireTenantId(ctx)
+		try chain.Flush()
+		let rep = try chain.VerifyRange(fromSeq, toSeq)
+		if !rep.valid {
+			return .Err(tcore.TramError.AuditTampered("tram: refusing to archive tampered audit range: " + rep.reason))
+		}
+
+		let sb = StringBuilder.WithCapacity(512)
+		sb.Append(#"{"retention_mode":"COMPLIANCE","retain_days":"#)
+		sb.AppendI64(self.retainDays)
+		sb.Append(#","tenant_id":"#)
+		tcore.AppendJsonQuoted(sb, tid)
+		sb.Append(#","from_seq":"#)
+		sb.AppendI64(fromSeq)
+		sb.Append(#","to_seq":"#)
+		sb.AppendI64(toSeq)
+		sb.Append(#","checked_count":"#)
+		sb.AppendI64(rep.checkedCount)
+		sb.Append(#","records":["#)
+		var emitted: I64 = 0
+		var seq = fromSeq
+		for seq <= toSeq {
+			if let .Some(rec) = chain.Get(seq) {
+				if emitted > 0 {
+					sb.AppendByte(b',')
+				}
+				sb.Append(#"{"seq":"#)
+				sb.AppendI64(rec.seq)
+				sb.Append(#","hash":"#)
+				tcore.AppendJsonQuoted(sb, rec.hashHex)
+				sb.Append(#","sig":"#)
+				tcore.AppendJsonQuoted(sb, rec.signatureHex)
+				sb.Append(#","action":"#)
+				tcore.AppendJsonQuoted(sb, rec.event.action)
+				sb.AppendByte(b'}')
+				emitted += 1
+			}
+			seq += 1
+		}
+		sb.Append("]}")
+		let manifestJson = sb.Build()
+		let bytes = manifestJson.Bytes()
+		let digest = hash.Sha256Hex(bytes)
+
+		let key = self.bucket + "/" + tid + "/audit-worm/" + WormPad4(year) + "/" + WormPad2(month) +
+			"/" + WormPad2(day) + "/" + uuid.NewV7().ToString() + ".json"
+		try tdata.ValidateObjectKeyPath(key)
+		let meta = tdata.ObjectMeta{
+			bucket: self.bucket
+			key: key
+			tenantId: tid
+			bizDomain: "audit-worm"
+			contentType: "application/json"
+			sizeBytes: bytes.Len()
+			sha256Hex: digest
+			visibility: .Private
+			originalFilename: "audit_batch.json"
+			createdAtMs: 0
+		}
+		let stored = try self.storage.PutObject(meta, bytes)
+		.Ok(WormArchiveReceipt{
+			key: stored.key
+			sha256Hex: stored.sha256Hex
+			retainDays: self.retainDays
+			retentionMode: "COMPLIANCE"
+			fromSeq: fromSeq
+			toSeq: toSeq
+			manifestJson: manifestJson
+		})
+	}
+
+	/// Reads an archived WORM audit batch (`auditor`-only; rejects `sysadmin`/`secadmin`/`member` with `403`).
+	pub fun ReadArchive(self, ctx: dyn tcore.RequestContext, key: String) -> tdata.ObjectData ! tcore.TramError {
+		try AssertAuditorOnly(ctx)
+		try tdata.ValidateObjectKeyPath(key)
+		let tid = try tsec.RequireTenantId(ctx)
+		self.storage.GetObject(self.bucket, key, tid)
+	}
+}
+
+fun AssertAuditorOnly(ctx: dyn tcore.RequestContext) -> Unit ! tcore.TramError {
+	let actor = match ctx.Actor() {
+		.Some(p) => p
+		.None => return .Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "tram: auditor authentication required"))
+	}
+	try tsec.AssertThreeOfficerSeparation(actor.roles)
+	if !actor.HasRole("auditor") {
+		return .Err(tcore.TramError.PolicyDenied("MLPS3_AUDITOR_ONLY", "tram: WORM audit archive requires 'auditor' role"))
+	}
+	.Ok(.())
+}
+
+fun WormPad2(v: I64) -> String {
+	let n = if v < 0 {
+		0
+	} else if v > 99 {
+		99
+	} else {
+		v
+	}
+	if n < 10 {
+		return "0" + n.ToString()
+	}
+	n.ToString()
+}
+
+fun WormPad4(v: I64) -> String {
+	let n = if v < 0 {
+		0
+	} else if v > 9999 {
+		9999
+	} else {
+		v
+	}
+	let s = n.ToString()
+	if s.Len() == 1 {
+		return "000" + s
+	}
+	if s.Len() == 2 {
+		return "00" + s
+	}
+	if s.Len() == 3 {
+		return "0" + s
+	}
+	s
+}

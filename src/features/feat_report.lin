@@ -1,0 +1,111 @@
+//! Opt-in report export helpers (`--features report`) powered by `dep_xlsx`, `dep_pdf_gen`, and `dep_chart`.
+//!
+//! Neutralizes spreadsheet CSV/Excel formula injection (`=`, `+`, `-`, `@` leading characters)
+//! when exporting untrusted string columns to `.xlsx`.
+
+@file:When(BuildTarget.Feature("report"))
+
+import tram.core as tcore
+import dep_chart as chart
+import dep_pdf_gen as pdf_gen
+import dep_xlsx as xlsx
+import std.strings
+
+/// Sanitizes an untrusted cell string against OWASP spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+pub fun SanitizeSpreadsheetCell(raw: String) -> String {
+	if raw.Len() == 0 {
+		return ""
+	}
+	let b = raw.ByteAt(0)
+	if b == b'=' || b == b'+' || b == b'-' || b == b'@' || b == b'\t' || b == b'\r' {
+		return "'" + raw
+	}
+	raw
+}
+
+/// Exports a tabular report (`headers` + `rows`) into an OOXML `.xlsx` byte payload with formula-injection neutralization.
+pub fun ExportTableXlsx(
+	sheetName: String,
+	headers: List[String],
+	rows: List[List[String]],
+) -> List[U8] ! tcore.TramError {
+	let name = if sheetName.Trim().Len() > 0 {
+		sheetName.Trim()
+	} else {
+		"Report"
+	}
+	var wb = xlsx.Workbook.New()
+	let sheetIdx = match wb.AddSheet(name) {
+		.Ok(idx) => idx
+		.Err(e) => return .Err(tcore.TramError.Internal("XLSX_ADD_SHEET", e.ToString()))
+	}
+	var c: I64 = 0
+	for c < headers.Len() {
+		match wb.SetCell(sheetIdx, 1, c + 1, xlsx.CellValue.Str(SanitizeSpreadsheetCell(headers[c]))) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(tcore.TramError.Internal("XLSX_SET_HEADER", e.ToString()))
+		}
+		c += 1
+	}
+	var r: I64 = 0
+	for r < rows.Len() {
+		let row = rows[r]
+		var col: I64 = 0
+		for col < row.Len() {
+			match wb.SetCell(sheetIdx, r + 2, col + 1, xlsx.CellValue.Str(SanitizeSpreadsheetCell(row[col]))) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(tcore.TramError.Internal("XLSX_SET_CELL", e.ToString()))
+			}
+			col += 1
+		}
+		r += 1
+	}
+	match xlsx.Write(wb) {
+		.Ok(bs) => .Ok(bs)
+		.Err(e) => .Err(tcore.TramError.Internal("XLSX_WRITE_FAILED", e.ToString()))
+	}
+}
+
+/// Exports a tabular report (`title`, `headers`, `rows`) into a pure-Lin PDF document byte payload.
+pub fun ExportTablePdf(title: String, headers: List[String], rows: List[List[String]]) -> List[U8] ! tcore.TramError {
+	var doc = match pdf_gen.PdfDoc.New(pdf_gen.PdfLimits.Default()) {
+		.Ok(d) => d
+		.Err(e) => return .Err(tcore.TramError.Internal("PDF_INIT_FAILED", e.ToString()))
+	}
+	doc.SetTitle(if title.Trim().Len() > 0 {
+		title.Trim()
+	} else {
+		"Tram Report"
+	})
+	doc.SetAuthor("tram")
+	let spec = pdf_gen.TableSpec{ headers: headers; rows: rows }
+	match doc.AddTable(pdf_gen.PageSize.A4(), spec) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(tcore.TramError.Internal("PDF_TABLE_FAILED", e.ToString()))
+	}
+	match doc.Render() {
+		.Ok(bs) => .Ok(bs)
+		.Err(e) => .Err(tcore.TramError.Internal("PDF_RENDER_FAILED", e.ToString()))
+	}
+}
+
+/// Renders a Lin Cyan themed SVG chart (`Bar` or `Line`) via `dep_chart.RenderSvg`.
+pub fun ExportChartSvg(
+	kind: chart.ChartKind,
+	title: String,
+	labels: List[String],
+	seriesName: String,
+	values: List[F64],
+) -> String ! tcore.TramError {
+	let spec = chart.ChartSpec{
+		kind: kind
+		title: title
+		labels: labels
+		series: [chart.Series{ name: seriesName; values: values }]
+		theme: .LinCyan
+	}
+	match chart.RenderSvg(spec) {
+		.Ok(svg) => .Ok(svg)
+		.Err(e) => .Err(tcore.TramError.BadRequest("CHART_RENDER_FAILED", e.ToString()))
+	}
+}

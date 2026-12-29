@@ -3,6 +3,10 @@
 @file:When(BuildTarget.IS_TEST && BuildTarget.Feature("mlps3") && BuildTarget.Feature("gm-tlcp") &&
 	BuildTarget.Feature("pqc-hybrid"))
 
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import tram.features as tfeat
 import dep_auth_extra as auth_extra
 import dep_gm as gm
 import dep_tlcp as tlcp
@@ -13,7 +17,7 @@ import std.time
 
 @Test
 fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
-	let profile = match StandardProfile.FromMasterSecret("mlps3-k1", "mlps3-test-secret-0123456789abcdef") {
+	let profile = match tsec.StandardProfile.FromMasterSecret("mlps3-k1", "mlps3-test-secret-0123456789abcdef") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
@@ -22,7 +26,7 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 	}
 
 	// 1. Mlps3TotpGuard: encrypted seed + constant-time verify + anti-replay!
-	let totp = match Mlps3TotpGuard.New(profile, "mlps3-k1", "TramGov", 30, 6, 1) {
+	let totp = match tfeat.Mlps3TotpGuard.New(profile, "mlps3-k1", "TramGov", 30, 6, 1) {
 		.Ok(g) => g
 		.Err(e) => panic e.ToString()
 	}
@@ -62,7 +66,7 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 	}
 
 	// 2. Mlps3PasskeyGuard: single-use challenge + Origin enforcement + replay rejection + CBOR codec
-	let passkey = match Mlps3PasskeyGuard.New(webauthn.WebAuthnConfig{
+	let passkey = match tfeat.Mlps3PasskeyGuard.New(webauthn.WebAuthnConfig{
 		rpId: "app.gov.example"
 		rpName: "TramGov"
 		expectedOrigins: ["https://app.gov.example"]
@@ -102,11 +106,11 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 		signCount: 7u32
 		alg: webauthn.COSE_ALG_ES256
 	}
-	let cborBytes = match Mlps3PasskeyGuard.EncodeCredentialCbor(cred) {
+	let cborBytes = match tfeat.Mlps3PasskeyGuard.EncodeCredentialCbor(cred) {
 		.Ok(bs) => bs
 		.Err(e) => panic e.ToString()
 	}
-	let decoded = match Mlps3PasskeyGuard.DecodeCredentialCbor(cborBytes.AsSlice()) {
+	let decoded = match tfeat.Mlps3PasskeyGuard.DecodeCredentialCbor(cborBytes.AsSlice()) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
@@ -114,17 +118,17 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 	t.Equal(decoded.alg, webauthn.COSE_ALG_ES256, "CBOR passkey alg preserved")
 
 	// 3. WormAuditArchiver: reject <180d, enforce auditor-only, verify SHA-256 manifest, reject tampered chain!
-	let localStore = LocalObjectStorage.New("https://storage.local", profile, "mlps3-k1", .None)
-	match WormAuditArchiver.New(localStore, "audit-worm", 179) {
+	let localStore = tdata.LocalObjectStorage.New("https://storage.local", profile, "mlps3-k1", .None)
+	match tfeat.WormAuditArchiver.New(localStore, "audit-worm", 179) {
 		.Ok(_) => t.Fail("WORM retention < 180 days must be rejected")
 		.Err(e) => t.Equal(e.code, "MLPS3_WORM_RETENTION_TOO_SHORT", "179d rejected")
 	}
-	let archiver = match WormAuditArchiver.New(localStore, "audit-worm", 180) {
+	let archiver = match tfeat.WormAuditArchiver.New(localStore, "audit-worm", 180) {
 		.Ok(a) => a
 		.Err(e) => panic e.ToString()
 	}
-	let chain = AuditChain.NewBatched(profile, "mlps3-k1", 4)
-	_ = match chain.Append(AuditEvent{
+	let chain = tsec.AuditChain.NewBatched(profile, "mlps3-k1", 4)
+	_ = match chain.Append(tsec.AuditEvent{
 		tenantId: "t_gov"
 		actorId: "u1"
 		action: "doc.sign"
@@ -136,17 +140,17 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 
-	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+	let resolver = match tcore.TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
 		.Ok(r) => r
 		.Err(e) => panic e.ToString()
 	}
-	let sysadminCtx = TramRequestContext.New(
+	let sysadminCtx = tcore.TramRequestContext.New(
 		"127.0.0.1",
 		Map[String, String].New(),
 		resolver,
 		time.Duration.FromSeconds(5),
 	)
-	sysadminCtx.SetActor(Principal{
+	sysadminCtx.SetActor(tcore.Principal{
 		subjectId: "sys1"
 		tenantId: "t_gov"
 		roles: ["sysadmin"]
@@ -158,13 +162,13 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.code, "MLPS3_AUDITOR_ONLY", "three-officer auditor-only enforced")
 	}
 
-	let auditorCtx = TramRequestContext.New(
+	let auditorCtx = tcore.TramRequestContext.New(
 		"127.0.0.1",
 		Map[String, String].New(),
 		resolver,
 		time.Duration.FromSeconds(5),
 	)
-	auditorCtx.SetActor(Principal{
+	auditorCtx.SetActor(tcore.Principal{
 		subjectId: "aud1"
 		tenantId: "t_gov"
 		roles: ["auditor"]
@@ -194,7 +198,7 @@ fun TestM3_Mlps3TotpReplayPasskeyOriginAndWorm180Days(t: ^testing.Test) {
 
 @Test
 fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
-	let gmProf = match GmTlcpProfile.FromMasterSecret("gm-k1", "gm-tlcp-master-secret-0123456789") {
+	let gmProf = match tfeat.GmTlcpProfile.FromMasterSecret("gm-k1", "gm-tlcp-master-secret-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
@@ -221,10 +225,10 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 		.Ok(_) => t.Fail("tampered AAD must fail SM4-GCM auth")
 		.Err(e) => t.Equal(e.code, "SM4_GCM_OPEN_FAILED", "SM4-GCM AAD tamper detected")
 	}
-	let badCt = CloneSlice(env.ciphertext.AsSlice())
+	let badCt = tcore.CloneSlice(env.ciphertext.AsSlice())
 	badCt[badCt.Len() - 1] = badCt[badCt.Len() - 1] ^ 0x01u8
 	match gmProf.OpenEnvelope(
-		EnvelopeCipher{
+		tsec.EnvelopeCipher{
 			kid: env.kid
 			alg: env.alg
 			nonce: env.nonce
@@ -288,7 +292,7 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 	)
 
 	// 1. Identical signCert == encCert MUST be rejected!
-	let sameCertCfg = TlcpDualCertConfig{
+	let sameCertCfg = tfeat.TlcpDualCertConfig{
 		signCertDer: signCert
 		signKey: signPriv.ToBytes()
 		encCertDer: signCert
@@ -300,7 +304,7 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 	}
 
 	// 2. Missing ECC_SM4_GCM_SM3 (0xE053) MUST be rejected!
-	let noGcmCfg = TlcpDualCertConfig{
+	let noGcmCfg = tfeat.TlcpDualCertConfig{
 		signCertDer: signCert
 		signKey: signPriv.ToBytes()
 		encCertDer: encCert
@@ -313,7 +317,7 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 	}
 
 	// 3. Valid dual-cert config executes a REAL in-memory TLCP 1.1 (`ECC_SM4_GCM_SM3`) handshake via `dep_tlcp`!
-	let dualCfg = TlcpDualCertConfig{
+	let dualCfg = tfeat.TlcpDualCertConfig{
 		signCertDer: signCert
 		signKey: signPriv.ToBytes()
 		encCertDer: encCert
@@ -324,7 +328,7 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
-	let cliCfg = match TlcpDualCertConfig.ToClientConfig([caCert], "tlcp.example.com") {
+	let cliCfg = match tfeat.TlcpDualCertConfig.ToClientConfig([caCert], "tlcp.example.com") {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
@@ -396,7 +400,7 @@ fun TestM3_GmTlcpProfileSm4GcmSm2AndRealDualCertHandshake(t: ^testing.Test) {
 
 @Test
 fun TestM3_PqcHybridMlKem768MlDsa65TlsAndAuditChain(t: ^testing.Test) {
-	let pqcProf = match PqcHybridProfile.FromMasterSecret("pqc-k1", "pqc-hybrid-master-secret-0123456789") {
+	let pqcProf = match tfeat.PqcHybridProfile.FromMasterSecret("pqc-k1", "pqc-hybrid-master-secret-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
@@ -421,10 +425,10 @@ fun TestM3_PqcHybridMlKem768MlDsa65TlsAndAuditChain(t: ^testing.Test) {
 	t.Equal(dec, "post-quantum-protected-secret", "ML-KEM-768 + AES-256-GCM roundtrip")
 
 	// Flip 1 byte in ML-KEM ciphertext -> MUST fail authentication!
-	let badKemCt = CloneSlice(env.ciphertext.AsSlice())
+	let badKemCt = tcore.CloneSlice(env.ciphertext.AsSlice())
 	badKemCt[10] = badKemCt[10] ^ 0xFFu8
 	match pqcProf.OpenEnvelope(
-		EnvelopeCipher{
+		tsec.EnvelopeCipher{
 			kid: env.kid
 			alg: env.alg
 			nonce: env.nonce
@@ -458,26 +462,26 @@ fun TestM3_PqcHybridMlKem768MlDsa65TlsAndAuditChain(t: ^testing.Test) {
 	t.Equal(badMsg, false, "ML-DSA-65 rejects 1-byte tampered message")
 
 	// 3. PqcTlsConfig enforces X25519MLKEM768 & forbids insecureSkipVerify=true!
-	match (PqcTlsConfig{ serverName: "api.example.com"; insecureSkipVerify: true }).BuildClientConfig() {
+	match (tfeat.PqcTlsConfig{ serverName: "api.example.com"; insecureSkipVerify: true }).BuildClientConfig() {
 		.Ok(_) => t.Fail("insecureSkipVerify=true must be forbidden")
 		.Err(e) => t.Equal(e.code, "PQC_TLS_INSECURE_FORBIDDEN", "insecure TLS rejected")
 	}
-	let tlsCfg = match (PqcTlsConfig{ serverName: "api.example.com" }).BuildClientConfig() {
+	let tlsCfg = match (tfeat.PqcTlsConfig{ serverName: "api.example.com" }).BuildClientConfig() {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
 	t.Equal(tlsCfg.enablePostQuantum, true, "TLS 1.3 X25519MLKEM768 enabled")
-	let ks = match PqcTlsConfig.GenerateHybridKeyShares() {
+	let ks = match tfeat.PqcTlsConfig.GenerateHybridKeyShares() {
 		.Ok(k) => k
 		.Err(e) => panic e.ToString()
 	}
 	t.Equal(ks.entries.Len() >= 2, true, "hybrid X25519MLKEM768 + X25519 keyshares generated")
 
 	// 4. AuditChain batched Merkle-root signing with REAL ML-DSA-65 + 1-byte tamper detection!
-	let pqcChain = AuditChain.NewBatched(pqcProf, "pqc-k1", 64)
+	let pqcChain = tsec.AuditChain.NewBatched(pqcProf, "pqc-k1", 64)
 	var i: I64 = 0
 	for i < 5 {
-		_ = match pqcChain.Append(AuditEvent{
+		_ = match pqcChain.Append(tsec.AuditEvent{
 			tenantId: "t_pqc"
 			actorId: "u1"
 			action: "vault.access"

@@ -2,13 +2,17 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import tram.web as tweb
 import grove.tmpl
 import std.testing
 import std.time
 
 @Bench
 fun BenchTramRfc9457Sanitize(b: ^testing.Bench) {
-	let err = TramError.Database("DB_ERR", "SQLSTATE 42601 syntax error at SELECT * FROM _tram_users on 10.0.1.9")
+	let err = tcore.TramError.Database("DB_ERR", "SQLSTATE 42601 syntax error at SELECT * FROM _tram_users on 10.0.1.9")
 	b.Iter { =>
 		let pd = err.ToProblemDetail("/api/v1/orders", "01JABCDEF0123456789ABCDEFG", true)
 		let js = pd.ToJson()
@@ -18,16 +22,16 @@ fun BenchTramRfc9457Sanitize(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramStatelessAuthVerify(b: ^testing.Bench) {
-	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+	let profile = match tsec.StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
-	let codec = match StatelessTokenCodec.New(profile, "k1", "tram-bench", 900, 604800) {
+	let codec = match tsec.StatelessTokenCodec.New(profile, "k1", "tram-bench", 900, 604800) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
 	let token = match codec.IssueAccess(
-		Principal{
+		tcore.Principal{
 			subjectId: "u1"
 			tenantId: "t1"
 			roles: ["member"]
@@ -51,16 +55,16 @@ fun BenchTramStatelessAuthVerify(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramStatelessAuthVerifyCached(b: ^testing.Bench) {
-	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+	let profile = match tsec.StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
-	let codec = match StatelessTokenCodec.New(profile, "k1", "tram-bench", 900, 604800) {
+	let codec = match tsec.StatelessTokenCodec.New(profile, "k1", "tram-bench", 900, 604800) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
 	let token = match codec.IssueAccess(
-		Principal{
+		tcore.Principal{
 			subjectId: "u1"
 			tenantId: "t1"
 			roles: ["member"]
@@ -85,12 +89,12 @@ fun BenchTramStatelessAuthVerifyCached(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramAuditChainAppend(b: ^testing.Bench) {
-	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+	let profile = match tsec.StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
-	let chain = AuditChain.New(profile, "k1")
-	let ev = AuditEvent{
+	let chain = tsec.AuditChain.New(profile, "k1")
+	let ev = tsec.AuditEvent{
 		action: "order.create"
 		resource: "orders"
 		resourceId: "ord_1"
@@ -115,12 +119,12 @@ fun BenchTramAuditChainAppend(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramAuditChainBatchAppend(b: ^testing.Bench) {
-	let profile = match StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
+	let profile = match tsec.StandardProfile.FromMasterSecret("k1", "tram-bench-master-secret-entropy-0123456789") {
 		.Ok(p) => p
 		.Err(e) => panic e.ToString()
 	}
-	let chain = AuditChain.NewBatched(profile, "k1", 64)
-	let ev = AuditEvent{
+	let chain = tsec.AuditChain.NewBatched(profile, "k1", 64)
+	let ev = tsec.AuditEvent{
 		action: "order.create"
 		resource: "orders"
 		resourceId: "ord_1"
@@ -146,10 +150,10 @@ fun BenchTramAuditChainBatchAppend(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramHtmlLayoutRender(b: ^testing.Bench) {
-	let engine = HtmlViewEngine.FromEmbedFs(TEST_VIEWS_FS, "testdata/views")
+	let engine = tweb.HtmlViewEngine.FromEmbedFs(TEST_VIEWS_FS, "testdata/views")
 	let ctx = tmpl.Context.New().WithStr("user", "Alice")
-	let slots = Map[String, SafeHtml].New()
-	slots.Set("ops_card", SafeHtml.Escaped("99.99% uptime"))
+	let slots = Map[String, tweb.SafeHtml].New()
+	slots.Set("ops_card", tweb.SafeHtml.Escaped("99.99% uptime"))
 	b.Iter { =>
 		match engine.RenderHtml("pages/home.html", ctx, slots) {
 			.Ok(sh) => b.Keep(sh.AsString().Len())
@@ -160,11 +164,11 @@ fun BenchTramHtmlLayoutRender(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramIdempotencyReplay(b: ^testing.Bench) {
-	let idem = match IdempotencyStore.New(86400000, 1024) {
+	let idem = match tdata.IdempotencyStore.New(86400000, 1024) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
 	}
-	let fp = IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":100}"#.Bytes())
+	let fp = tdata.IdempotencyStore.Fingerprint("t1", "POST", "/api/v1/orders", #"{"amount":100}"#.Bytes())
 	let key = "idem_bench_0123456789"
 	_ = idem.BeginAt("t1", key, fp, 1000)
 	idem.CompleteAt("t1", key, 201, #"{"id":"ord_1"}"#, 1010)
@@ -178,12 +182,12 @@ fun BenchTramIdempotencyReplay(b: ^testing.Bench) {
 
 @Bench
 fun BenchTramDispatchApi(b: ^testing.Bench) {
-	let app = match TramApp.New(TramConfig.Default()) {
+	let app = match tweb.TramApp.New(tcore.TramConfig.Default()) {
 		.Ok(a) => a
 		.Err(e) => panic e.ToString()
 	}
 	_ = app.RegisterRoute(
-		RouteMeta{
+		tweb.RouteMeta{
 			method: "GET"
 			path: "/api/v1/ping"
 			moduleName: "core"
@@ -191,7 +195,7 @@ fun BenchTramDispatchApi(b: ^testing.Bench) {
 			policyName: ""
 			isPublic: true
 		},
-		(_ctx, _body) => .Ok(TramResponse{
+		(_ctx, _body) => .Ok(tweb.TramResponse{
 			status: 200
 			contentType: "application/json"
 			headers: Map[String, String].New()
@@ -199,12 +203,12 @@ fun BenchTramDispatchApi(b: ^testing.Bench) {
 		}),
 	)
 	app.MarkReady()
-	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
+	let resolver = match tcore.TrustedProxyResolver.FromCidrs(["127.0.0.1/32"]) {
 		.Ok(r) => r
 		.Err(e) => panic e.ToString()
 	}
 	let hdrs = Map[String, String].New()
-	let ctx = TramRequestContext.New("127.0.0.1:8080", hdrs, resolver, time.Duration.FromSeconds(5))
+	let ctx = tcore.TramRequestContext.New("127.0.0.1:8080", hdrs, resolver, time.Duration.FromSeconds(5))
 	b.Iter { =>
 		let resp = app.Dispatch(ctx, "GET", "/api/v1/ping", "")
 		b.Keep(resp.status)

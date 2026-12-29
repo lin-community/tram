@@ -2,6 +2,10 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import tram.core as tcore
+import tram.security as tsec
+import tram.data as tdata
+import tram.web as tweb
 import core.embed
 import db
 import grove.tmpl
@@ -16,8 +20,8 @@ const TEST_MIGRATIONS_FS: embed.Fs
 @Embed("testdata/views/**/*.html")
 const TEST_VIEWS_FS: embed.Fs
 
-fun MakeTestProfile(t: ^testing.Test) -> StandardProfile {
-	match StandardProfile.FromMasterSecret("k1", "tram-test-master-secret-entropy-0123456789") {
+fun MakeTestProfile(t: ^testing.Test) -> tsec.StandardProfile {
+	match tsec.StandardProfile.FromMasterSecret("k1", "tram-test-master-secret-entropy-0123456789") {
 		.Ok(p) => p
 		.Err(e) => {
 			t.Fail("MakeTestProfile failed: " + e.ToString())
@@ -26,8 +30,8 @@ fun MakeTestProfile(t: ^testing.Test) -> StandardProfile {
 	}
 }
 
-fun MakeTestCtx(tenantId: String, roles: List[String], platform: String, version: String) -> TramRequestContext {
-	let resolver = match TrustedProxyResolver.FromCidrs(["127.0.0.1/32", "10.0.0.0/8"]) {
+fun MakeTestCtx(tenantId: String, roles: List[String], platform: String, version: String) -> tcore.TramRequestContext {
+	let resolver = match tcore.TrustedProxyResolver.FromCidrs(["127.0.0.1/32", "10.0.0.0/8"]) {
 		.Ok(r) => r
 		.Err(e) => panic e.ToString()
 	}
@@ -35,9 +39,9 @@ fun MakeTestCtx(tenantId: String, roles: List[String], platform: String, version
 	hdrs.Set("X-Forwarded-For", "203.0.113.42, 10.1.2.3")
 	hdrs.Set("X-Platform", platform)
 	hdrs.Set("X-Client-Version", version)
-	let ctx = TramRequestContext.New("10.0.0.5:51234", hdrs, resolver, time.Duration.FromSeconds(10))
+	let ctx = tcore.TramRequestContext.New("10.0.0.5:51234", hdrs, resolver, time.Duration.FromSeconds(10))
 	if tenantId.Len() > 0 || roles.Len() > 0 {
-		ctx.SetActor(Principal{
+		ctx.SetActor(tcore.Principal{
 			subjectId: "usr_01"
 			tenantId: tenantId
 			roles: roles
@@ -58,15 +62,15 @@ fun TestConcurrentAuditChainAndDispatchRace(t: ^testing.Test) {
 	defer {
 		profile.Close()
 	}
-	let chain = AuditChain.New(profile, "k1")
-	let app = match TramApp.New(TramConfig.Default()) {
+	let chain = tsec.AuditChain.New(profile, "k1")
+	let app = match tweb.TramApp.New(tcore.TramConfig.Default()) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let regRes = app.RegisterRoute(RouteMeta{
+	let regRes = app.RegisterRoute(tweb.RouteMeta{
 		method: "POST"
 		path: "/api/v1/orders"
 		moduleName: "orders"
@@ -75,9 +79,9 @@ fun TestConcurrentAuditChainAndDispatchRace(t: ^testing.Test) {
 		summary: "Create order"
 		idempotent: true
 	}) { ctx, _body =>
-		let ev = AuditEvent.FromContext(ctx, "order.create", "orders", "ord_1", "allow", "created")
+		let ev = tsec.AuditEvent.FromContext(ctx, "order.create", "orders", "ord_1", "allow", "created")
 		_ = try chain.Append(ev)
-		.Ok(TramResponse{
+		.Ok(tweb.TramResponse{
 			status: 201
 			contentType: "application/json"
 			headers: Map[String, String].New()
@@ -139,7 +143,7 @@ fun TestConcurrentAuditChainAndDispatchRace(t: ^testing.Test) {
 	t.Equal(app.Dispatch(readyCtx, "GET", "/readyz", "").status, 503, "/readyz returns 503 while draining")
 	t.Equal(app.Dispatch(readyCtx, "POST", "/api/v1/orders", "{}").status, 503, "new mutations rejected during drain")
 	app.MarkStopped()
-	t.Equal(app.Lifecycle(), LifecycleState.Stopped, "lifecycle transitioned to Stopped")
+	t.Equal(app.Lifecycle(), tweb.LifecycleState.Stopped, "lifecycle transitioned to Stopped")
 }
 
 // ============================================================================
@@ -148,7 +152,7 @@ fun TestConcurrentAuditChainAndDispatchRace(t: ^testing.Test) {
 
 @Test
 fun TestTrustedProxyResolverAndContextMeta(t: ^testing.Test) {
-	let resolver = match TrustedProxyResolver.FromCidrs(["10.0.0.0/8", "127.0.0.1/32"]) {
+	let resolver = match tcore.TrustedProxyResolver.FromCidrs(["10.0.0.0/8", "127.0.0.1/32"]) {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -166,7 +170,7 @@ fun TestTrustedProxyResolverAndContextMeta(t: ^testing.Test) {
 	let ctx = MakeTestCtx("tenant_x", ["member"], "mp-alipay", "3.4.5")
 	t.Equal(ctx.TraceId().Len(), 36, "auto-generated RFC 9562 UUIDv7 traceId has 36 chars")
 	t.Equal(ctx.ClientIp(), "203.0.113.42", "context resolved real client IP")
-	t.Equal(ctx.ClientMeta().platform, ClientPlatform.MpAlipay, "X-Platform parsed")
+	t.Equal(ctx.ClientMeta().platform, tcore.ClientPlatform.MpAlipay, "X-Platform parsed")
 	t.Equal(ctx.ClientMeta().clientVersion, "3.4.5", "X-Client-Version parsed")
 	t.Equal(ctx.IsCanceled(), false, "fresh context not canceled")
 	ctx.Cancel()
@@ -178,7 +182,7 @@ fun TestEmbeddedMigrationsAndDbBridge(t: ^testing.Test) {
 	// 1. Run real @Embed("testdata/migrations/**/*.sql") through L3 migrate + rolling-safety linter.
 	var mockExec = migrate.MockExecutor.New(.Postgres)
 	let cfg = migrate.RunnerConfig.Default("tram-test-node")
-	match RunEmbeddedMigrations(var mockExec, TEST_MIGRATIONS_FS, cfg, true) {
+	match tdata.RunEmbeddedMigrations(var mockExec, TEST_MIGRATIONS_FS, cfg, true) {
 		.Ok(rep) => {
 			t.Equal(rep.appliedCount, 2, "both @Embed SQL migrations applied cleanly")
 		}
@@ -187,7 +191,7 @@ fun TestEmbeddedMigrationsAndDbBridge(t: ^testing.Test) {
 
 	// 2. Pooled db.Database bridge + DbMigrationExecutor + N+1 guard + redacted slow-SQL logger.
 	let mockDb = db.MockDriver.New(.Postgres)
-	let poolCfg = PoolConfigFromTram(TramConfig.Default())
+	let poolCfg = tdata.PoolConfigFromTram(tcore.TramConfig.Default())
 	let pool = match db.ConnectionPool.New(=> mockDb.Acquire(), poolCfg) {
 		.Ok(p) => p
 		.Err(e) => {
@@ -196,7 +200,7 @@ fun TestEmbeddedMigrationsAndDbBridge(t: ^testing.Test) {
 		}
 	}
 	let database = db.Database.FromPool(.Postgres, "mock", pool, db.DbLimits.Default())
-	var dbExec = DbMigrationExecutor.New(database, DriverToMigrateDialect(.Postgres), "_tram_migrations")
+	var dbExec = tdata.DbMigrationExecutor.New(database, tdata.DriverToMigrateDialect(.Postgres), "_tram_migrations")
 	match dbExec.Exec("SELECT 1") {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("DbMigrationExecutor.Exec failed: " + e.ToString())
@@ -213,7 +217,7 @@ fun TestEmbeddedMigrationsAndDbBridge(t: ^testing.Test) {
 	t.Equal(mockDb.ActiveConns(), 0, "pooled DB cleanly closed")
 
 	// N+1 guard & redacted slow-SQL logger.
-	let guard = QueryBudgetGuard.New("trace_n1", 3, 200, true)
+	let guard = tdata.QueryBudgetGuard.New("trace_n1", 3, 200, true)
 	_ = guard.RecordQuery("SELECT * FROM users WHERE email = 'secret@example.com'", 1, 250)
 	_ = guard.RecordQuery("SELECT 1", 0, 5)
 	_ = guard.RecordQuery("SELECT 2", 0, 5)
@@ -231,11 +235,11 @@ fun TestEmbeddedMigrationsAndDbBridge(t: ^testing.Test) {
 fun TestTransactionalOutboxBackoffDlqAndDrain(t: ^testing.Test) {
 	let mock = db.MockDriver.New(.Postgres)
 	let database = mock.Database()
-	let outbox = TransactionalOutbox.New(100, 1000)
+	let outbox = tdata.TransactionalOutbox.New(100, 1000)
 
 	let enqueuedIdBox = box ""
 	let txRes = database.WithTx { tx =>
-		match outbox.EnqueueInTx(tx, JobEnvelope{
+		match outbox.EnqueueInTx(tx, tdata.JobEnvelope{
 			topic: "orders.created"
 			tenantId: "t1"
 			payloadJson: #"{"order_id":"ord_1"}"#
@@ -290,7 +294,7 @@ fun TestStreamingMagicMimeUploadValidation(t: ^testing.Test) {
 		0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8,
 		0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
 	]
-	match ValidateStreamingUpload(
+	match tdata.ValidateStreamingUpload(
 		"tenant-1",
 		"avatar.png",
 		"image/png",
@@ -309,7 +313,7 @@ fun TestStreamingMagicMimeUploadValidation(t: ^testing.Test) {
 
 	// Disguised ELF executable masquerading as .png MUST be blocked!
 	let elf: List[U8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8]
-	match ValidateStreamingUpload(
+	match tdata.ValidateStreamingUpload(
 		"tenant-1",
 		"evil.png",
 		"image/png",
@@ -318,12 +322,12 @@ fun TestStreamingMagicMimeUploadValidation(t: ^testing.Test) {
 		1048576,
 	) {
 		.Ok(_) => t.Fail("ELF disguised as PNG must be rejected")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "ELF blocked with 422")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unprocessable, "ELF blocked with 422")
 	}
 
 	// Polyglot GIF + <script> MUST be blocked!
 	let polyglot = "GIF89a<html><script>alert(1)</script></html>"
-	match ValidateStreamingUpload(
+	match tdata.ValidateStreamingUpload(
 		"tenant-1",
 		"poly.gif",
 		"image/gif",
@@ -332,11 +336,11 @@ fun TestStreamingMagicMimeUploadValidation(t: ^testing.Test) {
 		1048576,
 	) {
 		.Ok(_) => t.Fail("polyglot GIF+script must be rejected")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "polyglot blocked")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unprocessable, "polyglot blocked")
 	}
 
 	// Path traversal filename MUST be blocked!
-	match ValidateStreamingUpload(
+	match tdata.ValidateStreamingUpload(
 		"tenant-1",
 		"../../etc/passwd.png",
 		"image/png",
@@ -345,16 +349,16 @@ fun TestStreamingMagicMimeUploadValidation(t: ^testing.Test) {
 		1048576,
 	) {
 		.Ok(_) => t.Fail("path traversal filename must be rejected")
-		.Err(e) => t.Equal(e.kind, TramErrorKind.Unprocessable, "traversal filename blocked")
+		.Err(e) => t.Equal(e.kind, tcore.TramErrorKind.Unprocessable, "traversal filename blocked")
 	}
 }
 
 @Test
 fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
-	let engine = HtmlViewEngine.FromEmbedFs(TEST_VIEWS_FS, "testdata/views")
+	let engine = tweb.HtmlViewEngine.FromEmbedFs(TEST_VIEWS_FS, "testdata/views")
 	let ctx = tmpl.Context.New().WithStr("user", "<script>alert(1)</script>")
-	let slots = Map[String, SafeHtml].New()
-	slots.Set("ops_card", SafeHtml.Escaped("Healthy & Fast"))
+	let slots = Map[String, tweb.SafeHtml].New()
+	slots.Set("ops_card", tweb.SafeHtml.Escaped("Healthy & Fast"))
 
 	match engine.RenderHtml("pages/home.html", ctx, slots) {
 		.Ok(sh) => {
@@ -375,8 +379,8 @@ fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
 	// Adversarial slot token hijacking: untrusted user input containing old/forged placeholder tokens
 	// MUST remain literal escaped text and NEVER be replaced by trusted slot HTML!
 	let hijackCtx = tmpl.Context.New().WithStr("user", "__TRAM_SAFE_SLOT_0__ <b>forged</b>")
-	let hijackSlots = Map[String, SafeHtml].New()
-	hijackSlots.Set("ops_card", SafeHtml.Escaped("TRUSTED_ADMIN_WIDGET"))
+	let hijackSlots = Map[String, tweb.SafeHtml].New()
+	hijackSlots.Set("ops_card", tweb.SafeHtml.Escaped("TRUSTED_ADMIN_WIDGET"))
 	match engine.RenderHtml("pages/home.html", hijackCtx, hijackSlots) {
 		.Ok(sh) => {
 			let html = sh.AsString()
@@ -398,27 +402,27 @@ fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
 	let cycMap = Map[String, String].New()
 	cycMap.Set("a.html", #"{% extends "b.html" %}"#)
 	cycMap.Set("b.html", #"{% extends "a.html" %}"#)
-	let cycEngine = HtmlViewEngine.FromMap(cycMap)
-	match cycEngine.RenderHtml("a.html", tmpl.Context.New(), Map[String, SafeHtml].New()) {
+	let cycEngine = tweb.HtmlViewEngine.FromMap(cycMap)
+	match cycEngine.RenderHtml("a.html", tmpl.Context.New(), Map[String, tweb.SafeHtml].New()) {
 		.Ok(_) => t.Fail("template extends cycle must be rejected")
 		.Err(e) => t.Equal(e.code, "EXTENDS_CYCLE", "extends cycle detected")
 	}
 
 	// Path traversal in template path MUST be rejected!
-	match engine.RenderHtml("../secret.html", tmpl.Context.New(), Map[String, SafeHtml].New()) {
+	match engine.RenderHtml("../secret.html", tmpl.Context.New(), Map[String, tweb.SafeHtml].New()) {
 		.Ok(_) => t.Fail("path traversal template must be rejected")
 		.Err(e) => t.Equal(e.code, "TPL_PATH_TRAVERSAL", "template traversal blocked")
 	}
 
 	// Default security headers & CSP nonce.
-	let nonce = match GenerateCspNonce() {
+	let nonce = match tweb.GenerateCspNonce() {
 		.Ok(n) => n
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	let secHdrs = DefaultSecurityHeaders(nonce, true)
+	let secHdrs = tweb.DefaultSecurityHeaders(nonce, true)
 	t.Equal(secHdrs.Get("X-Frame-Options") ?? "", "DENY", "XFO DENY")
 	t.Equal(secHdrs.Get("X-Content-Type-Options") ?? "", "nosniff", "nosniff set")
 	t.Equal(
@@ -428,15 +432,15 @@ fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
 	)
 
 	// Cursor pagination, SSE, OpenAPI, Introspect, ClientMeta endpoints.
-	let cur = EncodeCursor("2026-12-29T00:00:00Z", "01JABCDEF")
-	match DecodeCursor(cur) {
+	let cur = tweb.EncodeCursor("2026-12-29T00:00:00Z", "01JABCDEF")
+	match tweb.DecodeCursor(cur) {
 		.Ok(pair) => {
 			t.Equal(pair.0, "2026-12-29T00:00:00Z", "cursor sortKey round-trip")
 			t.Equal(pair.1, "01JABCDEF", "cursor id round-trip")
 		}
 		.Err(e) => t.Fail(e.ToString())
 	}
-	match FormatSseFrame("order.updated", "42", #"{"status":"paid"}"#, 3000) {
+	match tweb.FormatSseFrame("order.updated", "42", #"{"status":"paid"}"#, 3000) {
 		.Ok(frame) => {
 			t.Equal(frame.Contains("event: order.updated"), true, "SSE event line formatted")
 			t.Equal(frame.Contains(#"data: {"status":"paid"}"#), true, "SSE data line formatted")
@@ -445,19 +449,19 @@ fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
 	}
 
 	// Zero-dependency TypeScript SDK generator (types.ts + client.ts + fetch/uni/taro adapters).
-	let tsTypes = GenerateTsTypes([
-		TsDtoSpec{
+	let tsTypes = tweb.GenerateTsTypes([
+		tweb.TsDtoSpec{
 			name: "OrderResp"
 			fields: [
-				TsFieldSpec{ name: "id"; tsType: "string" },
-				TsFieldSpec{ name: "total_cents"; tsType: "number" },
+				tweb.TsFieldSpec{ name: "id"; tsType: "string" },
+				tweb.TsFieldSpec{ name: "total_cents"; tsType: "number" },
 			]
 		},
 	])
 	t.Equal(tsTypes.Contains("export interface OrderResp"), true, "types.ts emits DTO")
 	t.Equal(tsTypes.Contains("export interface CursorPage<T>"), true, "types.ts emits CursorPage")
-	let tsClient = GenerateTsClient([
-		TsEndpointSpec{
+	let tsClient = tweb.GenerateTsClient([
+		tweb.TsEndpointSpec{
 			methodName: "createOrder"
 			httpMethod: "POST"
 			path: "/api/v1/orders"
@@ -468,7 +472,7 @@ fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
 	])
 	t.Equal(tsClient.Contains("TramProblemError"), true, "client.ts emits RFC 9457 error class")
 	t.Equal(tsClient.Contains("refreshAccessToken"), true, "client.ts emits auto-401 refresh")
-	t.Equal(GenerateAdapter(.Fetch).Contains("fetchAdapter"), true, "fetchAdapter generated")
-	t.Equal(GenerateAdapter(.Uni).Contains("uni.request"), true, "uniAdapter generated")
-	t.Equal(GenerateAdapter(.Taro).Contains("Taro.request"), true, "taroAdapter generated")
+	t.Equal(tweb.GenerateAdapter(.Fetch).Contains("fetchAdapter"), true, "fetchAdapter generated")
+	t.Equal(tweb.GenerateAdapter(.Uni).Contains("uni.request"), true, "uniAdapter generated")
+	t.Equal(tweb.GenerateAdapter(.Taro).Contains("Taro.request"), true, "taroAdapter generated")
 }

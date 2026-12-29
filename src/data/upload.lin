@@ -1,0 +1,883 @@
+//! Enterprise `ObjectStorage` DIP, `LocalObjectStorage`, `S3StorageConfig` (RustFS/MinIO/S3/R2/OSS), `StorageRegistry`, `magic-mime` validation, UUIDv7 keys, and signed download URLs.
+
+import tram.core as tcore
+import tram.security as tsec
+import core.math
+import magic_mime
+import std.hash
+import std.strings
+import std.time
+import uuid
+
+/// Maximum file head bytes inspected for magic-byte sniffing and polyglot rejection (`512 B`).
+pub const UPLOAD_SNIFF_BYTES: I64 = 512
+
+/// Default direct upload threshold (`8 MiB`); larger uploads use presigned URLs.
+pub const DEFAULT_MAX_DIRECT_UPLOAD_BYTES: I64 = 8388608
+
+/// Storage key ID generation strategy (unified strictly on RFC 9562 UUIDv7).
+pub enum IdStrategy {
+	UuidV7
+}
+
+/// Three-tier object visibility controlling direct access vs signed-URL enforcement.
+pub enum ObjectVisibility {
+	Public
+	Tenant
+	Private
+}
+
+def ObjectVisibility: Eq, ToString {
+	pub fun Eq(self, other: ObjectVisibility) -> Bool {
+		self.ToString() == other.ToString()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Public => "public"
+			.Tenant => "tenant"
+			.Private => "private"
+		}
+	}
+}
+
+/// Per-bucket governance policy (`visibility`, `maxBytes`, `allowedMimes`, `encrypt`, `magic-mime` policy).
+pub struct BucketRule {
+	pub bucket: String
+	pub visibility: ObjectVisibility = .Private
+	pub maxBytes: I64 = DEFAULT_MAX_DIRECT_UPLOAD_BYTES
+	pub allowedMimes: List[String] = []
+	pub encrypt: Bool = false
+	pub policy: magic_mime.UploadPolicy = magic_mime.UploadPolicy.SafeDocs()
+}
+
+/// Stored object metadata with SHA-256 content integrity digest.
+pub struct ObjectMeta {
+	pub bucket: String
+	pub key: String
+	pub tenantId: String
+	pub bizDomain: String
+	pub contentType: String
+	pub sizeBytes: I64
+	pub sha256Hex: String
+	pub visibility: ObjectVisibility
+	pub originalFilename: String
+	pub createdAtMs: I64
+}
+
+/// Object payload + metadata returned by `ObjectStorage.GetObject`.
+pub struct ObjectData {
+	pub meta: ObjectMeta
+	pub bytes: List[U8]
+}
+
+/// Validated file upload metadata returned by `ValidateStreamingUpload`.
+pub struct ValidatedUpload {
+	pub storageKey: String
+	pub originalFilename: String
+	pub detectedType: magic_mime.FileType
+	pub canonicalMime: String
+	pub sizeBytes: I64
+	pub sha256Hex: String
+}
+
+/// Multipart upload part representation compatible with `grove.web.FormFile`, `uni.uploadFile`, and `Taro.uploadFile`.
+pub struct MultipartUploadPart {
+	pub fieldName: String
+	pub filename: String
+	pub declaredMime: String
+	pub data: List[U8]
+}
+
+/// 11. ObjectStorage DIP trait (Spec 86 §2.2 & §6).
+///
+/// Pluggable backends: `local` (default), `s3` (RustFS / MinIO / `lin-s3` / AWS S3 / R2 / Aliyun OSS),
+/// or `custom` user-supplied driver.
+pub trait ObjectStorage {
+	pub fun BackendName(self) -> String
+	pub fun PutObject(self, meta: ObjectMeta, data: Slice[U8]) -> ObjectMeta ! tcore.TramError
+	pub fun GetObject(self, bucket: String, key: String, callerTenantId: String) -> ObjectData ! tcore.TramError
+	pub fun DeleteObject(self, bucket: String, key: String, callerTenantId: String) -> Unit ! tcore.TramError
+	pub fun HeadObject(self, bucket: String, key: String, callerTenantId: String) -> ObjectMeta ! tcore.TramError
+	pub fun PresignGet(
+		self,
+		bucket: String,
+		key: String,
+		originalFilename: String,
+		expiresSec: I64,
+		nowSec: I64,
+	) -> String ! tcore.TramError
+	pub fun PresignPut(
+		self,
+		bucket: String,
+		key: String,
+		contentType: String,
+		maxBytes: I64,
+		expiresSec: I64,
+		nowSec: I64,
+	) -> String ! tcore.TramError
+}
+
+/// S3-compatible SigV4 backend configuration supporting custom `endpoint` and `forcePathStyle`
+/// (out-of-the-box compatible with RustFS, MinIO, `lin-s3`, AWS S3, Cloudflare R2, and Aliyun OSS).
+pub struct S3StorageConfig {
+	pub endpoint: String
+	pub region: String = "us-east-1"
+	pub bucket: String
+	pub accessKeyId: String
+	pub secretAccessKey: String
+	pub forcePathStyle: Bool = true
+	pub useTls: Bool = true
+}
+
+def S3StorageConfig {
+	/// Validates S3/RustFS/MinIO storage configuration.
+	pub fun Validate(self) -> Unit ! tcore.TramError {
+		if self.endpoint.Trim().Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig("S3_EMPTY_ENDPOINT", "tram: S3StorageConfig endpoint must not be empty"))
+		}
+		if self.bucket.Trim().Len() == 0 || !IsSafeStorageSegment(self.bucket) {
+			return .Err(tcore.TramError.InvalidConfig("S3_INVALID_BUCKET", "tram: S3StorageConfig bucket name is invalid"))
+		}
+		if self.region.Trim().Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig("S3_EMPTY_REGION", "tram: S3StorageConfig region must not be empty"))
+		}
+		if self.accessKeyId.Trim().Len() == 0 || self.secretAccessKey.Trim().Len() == 0 {
+			return .Err(tcore.TramError.InvalidConfig(
+				"S3_MISSING_CREDENTIALS",
+				"tram: S3StorageConfig credentials must be set via external config/env",
+			))
+		}
+		.Ok(.())
+	}
+
+	/// Builds the target object URL respecting `forcePathStyle` (RustFS/MinIO path-style vs virtual-host style).
+	pub fun BuildObjectUrl(self, key: String) -> String ! tcore.TramError {
+		try self.Validate()
+		let ep = TrimTrailingSlash(self.endpoint.Trim())
+		let cleanKey = TrimLeadingSlash(key.Trim())
+		if self.forcePathStyle {
+			return .Ok(ep + "/" + self.bucket + "/" + cleanKey)
+		}
+		let schemeEnd = tcore.FindSubstr(ep, "://", 0)
+		if schemeEnd >= 0 {
+			let scheme = ep.Slice(0, schemeEnd + 3)
+			let host = ep.Slice(schemeEnd + 3, ep.Len())
+			return .Ok(scheme + self.bucket + "." + host + "/" + cleanKey)
+		}
+		.Ok("https://" + self.bucket + "." + ep + "/" + cleanKey)
+	}
+}
+
+/// Validates a storage path segment (`[a-zA-Z0-9_-]{1,64}` — strictly blocks `..`, `/`, `\`, NUL).
+pub fun IsSafeStorageSegment(seg: String) -> Bool {
+	let bs = seg.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > 64 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Builds a forced UUIDv7 enterprise object key:
+/// `<bucket>/<tenant_id>/<biz_domain>/<yyyy>/<mm>/<dd>/<uuidv7>.<verified_ext>`
+///
+/// NEVER trusts client filenames; validates every path component against path traversal.
+pub fun BuildStorageKey(
+	bucket: String,
+	tenantId: String,
+	bizDomain: String,
+	year: I64,
+	month: I64,
+	day: I64,
+	detected: magic_mime.FileType,
+) -> String ! tcore.TramError {
+	if !IsSafeStorageSegment(bucket) {
+		return .Err(tcore.TramError.BadRequest("INVALID_BUCKET", "tram: invalid storage bucket segment"))
+	}
+	let effTenant = if tenantId.Trim().Len() > 0 {
+		tenantId.Trim()
+	} else {
+		tcore.DEFAULT_TENANT_ID
+	}
+	if !IsSafeStorageSegment(effTenant) {
+		return .Err(tcore.TramError.BadRequest("INVALID_TENANT_KEY", "tram: invalid tenant segment in storage key"))
+	}
+	let effBiz = if bizDomain.Trim().Len() > 0 {
+		bizDomain.Trim()
+	} else {
+		"general"
+	}
+	if !IsSafeStorageSegment(effBiz) {
+		return .Err(tcore.TramError.BadRequest("INVALID_BIZ_DOMAIN", "tram: invalid biz_domain segment in storage key"))
+	}
+	let yyyy = ZeroPad4(if year >= 1970 && year <= 9999 {
+		year
+	} else {
+		2026
+	})
+	let mm = ZeroPad2(if month >= 1 && month <= 12 { month } else { 1 })
+	let dd = ZeroPad2(if day >= 1 && day <= 31 { day } else { 1 })
+	let id = uuid.NewV7().ToString()
+	let ext = CanonicalUploadExt(detected)
+	.Ok(bucket + "/" + effTenant + "/" + effBiz + "/" + yyyy + "/" + mm + "/" + dd + "/" + id + ext)
+}
+
+/// Builds RFC 5987 `Content-Disposition: attachment` header safely neutralizing quotes/CR/LF.
+pub fun FormatAttachmentDisposition(originalFilename: String) -> String {
+	let safeAscii = SanitizeDownloadFilename(originalFilename)
+	let encoded = PercentEncodeRfc5987(originalFilename)
+	"attachment; filename=\"" + safeAscii + "\"; filename*=UTF-8''" + encoded
+}
+
+/// Builds hardened response headers for local signed object downloads (`nosniff` + RFC 5987 attachment).
+pub fun LocalDownloadHeaders(contentType: String, originalFilename: String, sha256Hex: String) -> Map[String, String] {
+	let hdrs = Map[String, String].New()
+	hdrs.Set("Content-Type", contentType)
+	hdrs.Set("X-Content-Type-Options", "nosniff")
+	hdrs.Set("Content-Disposition", FormatAttachmentDisposition(originalFilename))
+	hdrs.Set("ETag", "\"" + sha256Hex + "\"")
+	hdrs.Set("Cache-Control", "private, no-store")
+	hdrs
+}
+
+/// Signs a short-lived local download URL using `CryptoProfile` (constant-time signature + expiry).
+pub fun SignLocalDownloadUrl(
+	profile: dyn tsec.CryptoProfile,
+	keyId: String,
+	baseUrl: String,
+	bucket: String,
+	key: String,
+	expiresAtSec: I64,
+) -> String ! tcore.TramError {
+	let canonical = "GET|" + bucket + "|" + key + "|" + expiresAtSec.ToString()
+	let sig = try profile.Sign(keyId, canonical.Bytes())
+	let sigHex = tcore.HexEncode(sig.AsSlice())
+	let base = TrimTrailingSlash(baseUrl)
+	.Ok(base + "/_files/" + bucket + "/" + key + "?exp=" + expiresAtSec.ToString() + "&sig=" + sigHex)
+}
+
+/// Verifies a local signed download URL against expiry and `CryptoProfile` signature.
+pub fun VerifyLocalDownloadUrl(
+	profile: dyn tsec.CryptoProfile,
+	keyId: String,
+	bucket: String,
+	key: String,
+	expiresAtSec: I64,
+	sigHex: String,
+	nowSec: I64,
+) -> Unit ! tcore.TramError {
+	if nowSec >= expiresAtSec {
+		return .Err(tcore.TramError.Unauthorized("SIGNED_URL_EXPIRED", "tram: signed download URL has expired"))
+	}
+	let sigBytes = match tcore.HexDecode(sigHex) {
+		.Some(bs) => bs
+		.None => return .Err(tcore.TramError.Unauthorized("INVALID_SIGNED_URL", "tram: malformed download URL signature"))
+	}
+	let canonical = "GET|" + bucket + "|" + key + "|" + expiresAtSec.ToString()
+	let ok = try profile.Verify(keyId, canonical.Bytes(), sigBytes.AsSlice())
+	if !ok {
+		return .Err(tcore.TramError.Unauthorized("INVALID_SIGNED_URL", "tram: signed download URL verification failed"))
+	}
+	.Ok(.())
+}
+
+struct LocalStorageState {
+	baseUrl: String
+	profile: dyn tsec.CryptoProfile
+	keyId: String
+	objects: Map[String, ObjectData]
+	auditSink: ?dyn tsec.AuditSink
+}
+
+/// Thread-safe default `local` `ObjectStorage` implementation with multi-bucket isolation,
+/// 3-tier visibility ACLs, SHA-256 verification, short-lived signed URLs, and optional `AuditSink` logging.
+pub struct LocalObjectStorage {
+	state: ^LocalStorageState
+	lock: tcore.TramLock
+}
+
+def LocalObjectStorage {
+	/// Creates a `LocalObjectStorage` signing download/upload URLs via `profile`.
+	pub fun New(
+		baseUrl: String,
+		profile: dyn tsec.CryptoProfile,
+		keyId: String,
+		auditSink: ?dyn tsec.AuditSink,
+	) -> LocalObjectStorage {
+		let st = box LocalStorageState{
+			baseUrl: if baseUrl.Len() > 0 {
+				baseUrl
+			} else {
+				"https://localhost"
+			}
+			profile: profile
+			keyId: keyId
+			objects: Map[String, ObjectData].New()
+			auditSink: auditSink
+		}
+		LocalObjectStorage{ state: st; lock: tcore.NewTramLock() }
+	}
+}
+
+internal fun ValidateObjectKeyPath(key: String) -> Unit ! tcore.TramError {
+	let bs = key.Bytes()
+	if bs.Len() == 0 || bs.Len() > 512 {
+		return .Err(tcore.TramError.BadRequest("INVALID_OBJECT_KEY", "tram: object key empty or too long"))
+	}
+	if bs[0] == b'/' || bs[0] == b'\\' {
+		return .Err(tcore.TramError.Forbidden("OBJECT_KEY_TRAVERSAL", "tram: absolute object key forbidden"))
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'\\' || b == 0u8 || b == b'\r' || b == b'\n' {
+			return .Err(tcore.TramError.Forbidden("OBJECT_KEY_TRAVERSAL", "tram: forbidden character in object key"))
+		}
+		i += 1
+	}
+	let segs = key.Split("/")
+	var s: I64 = 0
+	for s < segs.Len() {
+		if segs[s] == ".." || segs[s] == "." || segs[s].Len() == 0 {
+			return .Err(tcore.TramError.Forbidden("OBJECT_KEY_TRAVERSAL", "tram: path traversal in object key"))
+		}
+		s += 1
+	}
+	.Ok(.())
+}
+
+fun CheckObjectAcl(meta: ObjectMeta, callerTenantId: String) -> Unit ! tcore.TramError {
+	if meta.visibility == ObjectVisibility.Public {
+		return .Ok(.())
+	}
+	if callerTenantId.Trim().Len() == 0 || !tcore.ConstantTimeStrEq(callerTenantId.Trim(), meta.tenantId) {
+		return .Err(tcore.TramError.Forbidden(
+			"OBJECT_ACL_DENIED",
+			"tram: tenant ACL denied access to " + meta.visibility.ToString() + " object",
+		))
+	}
+	.Ok(.())
+}
+
+def LocalObjectStorage: ObjectStorage {
+	pub fun BackendName(self) -> String {
+		"local"
+	}
+
+	pub fun PutObject(self, meta: ObjectMeta, data: Slice[U8]) -> ObjectMeta ! tcore.TramError {
+		if !IsSafeStorageSegment(meta.bucket) {
+			return .Err(tcore.TramError.BadRequest("INVALID_BUCKET", "tram: invalid bucket name"))
+		}
+		try ValidateObjectKeyPath(meta.key)
+		let digest = hash.Sha256Hex(data)
+		if meta.sha256Hex.Len() > 0 && !tcore.ConstantTimeStrEq(meta.sha256Hex, digest) {
+			return .Err(tcore.TramError.BadRequest("SHA256_MISMATCH", "tram: object SHA-256 integrity mismatch"))
+		}
+		let storedMeta = ObjectMeta{
+			bucket: meta.bucket
+			key: meta.key
+			tenantId: meta.tenantId
+			bizDomain: meta.bizDomain
+			contentType: meta.contentType
+			sizeBytes: data.Len()
+			sha256Hex: digest
+			visibility: meta.visibility
+			originalFilename: meta.originalFilename
+			createdAtMs: if meta.createdAtMs > 0 {
+				meta.createdAtMs
+			} else {
+				time.SystemTime.Now().UnixMillis()
+			}
+		}
+		let storeKey = meta.bucket + "::" + meta.key
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).objects.Set(storeKey, ObjectData{ meta: storedMeta; bytes: tcore.CloneSlice(data) })
+		let sink = (*self.state).auditSink
+		tcore.UnlockTram(lock)
+
+		if let .Some(audit) = sink {
+			_ = try audit.Append(tsec.AuditEvent{
+				action: "storage.put"
+				resource: "bucket:" + storedMeta.bucket
+				resourceId: storedMeta.key
+				outcome: "allow"
+				tenantId: storedMeta.tenantId
+				detail: "sha256=" + storedMeta.sha256Hex + " bytes=" + storedMeta.sizeBytes.ToString()
+				timestampMs: storedMeta.createdAtMs
+			})
+		}
+		.Ok(storedMeta)
+	}
+
+	pub fun GetObject(self, bucket: String, key: String, callerTenantId: String) -> ObjectData ! tcore.TramError {
+		if !IsSafeStorageSegment(bucket) {
+			return .Err(tcore.TramError.BadRequest("INVALID_BUCKET", "tram: invalid bucket name"))
+		}
+		try ValidateObjectKeyPath(key)
+		let storeKey = bucket + "::" + key
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let found = (*self.state).objects.Get(storeKey)
+		tcore.UnlockTram(lock)
+		let obj = match found {
+			.Some(o) => o
+			.None => return .Err(tcore.TramError.NotFound("OBJECT_NOT_FOUND", "tram: object not found"))
+		}
+		try CheckObjectAcl(obj.meta, callerTenantId)
+		.Ok(ObjectData{ meta: obj.meta; bytes: tcore.CloneSlice(obj.bytes.AsSlice()) })
+	}
+
+	pub fun DeleteObject(self, bucket: String, key: String, callerTenantId: String) -> Unit ! tcore.TramError {
+		if !IsSafeStorageSegment(bucket) {
+			return .Err(tcore.TramError.BadRequest("INVALID_BUCKET", "tram: invalid bucket name"))
+		}
+		try ValidateObjectKeyPath(key)
+		let storeKey = bucket + "::" + key
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let found = (*self.state).objects.Get(storeKey)
+		match found {
+			.Some(obj) => {
+				if let .Err(e) = CheckObjectAcl(obj.meta, callerTenantId) {
+					tcore.UnlockTram(lock)
+					return .Err(e)
+				}
+				_ = (*self.state).objects.Delete(storeKey)
+				let sink = (*self.state).auditSink
+				tcore.UnlockTram(lock)
+				if let .Some(audit) = sink {
+					_ = try audit.Append(tsec.AuditEvent{
+						action: "storage.delete"
+						resource: "bucket:" + bucket
+						resourceId: key
+						outcome: "allow"
+						tenantId: callerTenantId
+						detail: "deleted"
+						timestampMs: time.SystemTime.Now().UnixMillis()
+					})
+				}
+				.Ok(.())
+			}
+			.None => {
+				tcore.UnlockTram(lock)
+				.Err(tcore.TramError.NotFound("OBJECT_NOT_FOUND", "tram: object not found"))
+			}
+		}
+	}
+
+	pub fun HeadObject(self, bucket: String, key: String, callerTenantId: String) -> ObjectMeta ! tcore.TramError {
+		let obj = try self.GetObject(bucket, key, callerTenantId)
+		.Ok(obj.meta)
+	}
+
+	pub fun PresignGet(
+		self,
+		bucket: String,
+		key: String,
+		_originalFilename: String,
+		expiresSec: I64,
+		nowSec: I64,
+	) -> String ! tcore.TramError {
+		if !IsSafeStorageSegment(bucket) {
+			return .Err(tcore.TramError.BadRequest("INVALID_BUCKET", "tram: invalid bucket name"))
+		}
+		try ValidateObjectKeyPath(key)
+		let ttl = if expiresSec > 0 && expiresSec <= 3600 {
+			expiresSec
+		} else {
+			300
+		}
+		SignLocalDownloadUrl(
+			(*self.state).profile,
+			(*self.state).keyId,
+			(*self.state).baseUrl,
+			bucket,
+			key,
+			nowSec.SaturatingAdd(ttl),
+		)
+	}
+
+	pub fun PresignPut(
+		self,
+		bucket: String,
+		key: String,
+		contentType: String,
+		maxBytes: I64,
+		expiresSec: I64,
+		nowSec: I64,
+	) -> String ! tcore.TramError {
+		if !IsSafeStorageSegment(bucket) {
+			return .Err(tcore.TramError.BadRequest("INVALID_BUCKET", "tram: invalid bucket name"))
+		}
+		try ValidateObjectKeyPath(key)
+		let ttl = if expiresSec > 0 && expiresSec <= 3600 {
+			expiresSec
+		} else {
+			300
+		}
+		let exp = nowSec.SaturatingAdd(ttl)
+		let canonical = "PUT|" + bucket + "|" + key + "|" + contentType + "|" + maxBytes.ToString() + "|" +
+			exp.ToString()
+		let sig = try (*self.state).profile.Sign((*self.state).keyId, canonical.Bytes())
+		let sigHex = tcore.HexEncode(sig.AsSlice())
+		let base = TrimTrailingSlash((*self.state).baseUrl)
+		.Ok(base + "/_files/" + bucket + "/" + key + "?exp=" + exp.ToString() + "&sig=" + sigHex)
+	}
+}
+
+struct StorageRegistryState {
+	backends: Map[String, dyn ObjectStorage]
+	rules: Map[String, BucketRule]
+	defaultBackend: String
+}
+
+/// Multi-backend `ObjectStorage` + per-bucket `BucketRule` governance registry (`local` / `s3` / `custom`).
+pub struct StorageRegistry {
+	state: ^StorageRegistryState
+	lock: tcore.TramLock
+}
+
+def StorageRegistry {
+	pub fun New(defaultName: String, defaultBackend: dyn ObjectStorage) -> StorageRegistry {
+		let backends = Map[String, dyn ObjectStorage].New()
+		backends.Set(defaultName, defaultBackend)
+		let st = box StorageRegistryState{
+			backends: backends
+			rules: Map[String, BucketRule].New()
+			defaultBackend: defaultName
+		}
+		StorageRegistry{ state: st; lock: tcore.NewTramLock() }
+	}
+
+	/// Registers a pluggable storage backend (`"local"`, `"s3"`, or `"custom"`).
+	pub fun RegisterBackend(self, name: String, backend: dyn ObjectStorage) {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).backends.Set(name, backend)
+		tcore.UnlockTram(lock)
+	}
+
+	/// Registers a per-bucket governance rule (`visibility`, `maxBytes`, `allowedMimes`, `magic-mime` policy).
+	pub fun RegisterBucket(self, rule: BucketRule) -> Unit ! tcore.TramError {
+		if !IsSafeStorageSegment(rule.bucket) {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_BUCKET", "tram: invalid bucket name in BucketRule"))
+		}
+		if rule.maxBytes <= 0 {
+			return .Err(tcore.TramError.InvalidConfig("INVALID_BUCKET_LIMIT", "tram: BucketRule maxBytes must be positive"))
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).rules.Set(rule.bucket, rule)
+		tcore.UnlockTram(lock)
+		.Ok(.())
+	}
+
+	/// Returns the active storage backend by name (or default backend if `name == ""`).
+	pub fun Backend(self, name: String) -> dyn ObjectStorage ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		defer {
+			tcore.UnlockTram(lock)
+		}
+		let key = if name.Len() > 0 {
+			name
+		} else {
+			(*self.state).defaultBackend
+		}
+		match (*self.state).backends.Get(key) {
+			.Some(b) => .Ok(b)
+			.None => .Err(tcore.TramError.NotFound("STORAGE_BACKEND_NOT_FOUND", "tram: storage backend not registered: " + key))
+		}
+	}
+
+	/// Validates an upload against the bucket's `BucketRule` + `magic-mime`, generates a UUIDv7 key,
+	/// and stores it in the selected backend with SHA-256 verification and audit trail.
+	pub fun UploadToBucket(
+		self,
+		backendName: String,
+		bucket: String,
+		tenantId: String,
+		bizDomain: String,
+		filename: String,
+		declaredMime: String,
+		payload: Slice[U8],
+		year: I64,
+		month: I64,
+		day: I64,
+	) -> ObjectMeta ! tcore.TramError {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let ruleOpt = (*self.state).rules.Get(bucket)
+		tcore.UnlockTram(lock)
+		let rule = match ruleOpt {
+			.Some(r) => r
+			.None => return .Err(tcore.TramError.NotFound("BUCKET_NOT_REGISTERED", "tram: bucket rule not configured: " + bucket))
+		}
+		let validated = try ValidateUploadContent(filename, declaredMime, payload, rule.policy, rule.maxBytes)
+		let canonicalMime = validated.0.MimeType()
+		if rule.allowedMimes.Len() > 0 && !ListContainsStr(rule.allowedMimes, canonicalMime) {
+			return .Err(tcore.TramError.Unprocessable(
+				"MIME_NOT_ALLOWED_IN_BUCKET",
+				"tram: MIME type '" + canonicalMime + "' is not allowed in bucket '" + bucket + "'",
+				[
+					tcore.FieldError.New("file", "mime_denied", "MIME type disallowed by bucket policy"),
+				],
+			))
+		}
+		let key = try BuildStorageKey(bucket, tenantId, bizDomain, year, month, day, validated.0)
+		let backend = try self.Backend(backendName)
+		let effTenant = if tenantId.Trim().Len() > 0 {
+			tenantId.Trim()
+		} else {
+			tcore.DEFAULT_TENANT_ID
+		}
+		backend.PutObject(
+			ObjectMeta{
+				bucket: bucket
+				key: key
+				tenantId: effTenant
+				bizDomain: bizDomain
+				contentType: canonicalMime
+				sizeBytes: payload.Len()
+				sha256Hex: validated.1
+				visibility: rule.visibility
+				originalFilename: filename
+				createdAtMs: time.SystemTime.Now().UnixMillis()
+			},
+			payload,
+		)
+	}
+}
+
+/// Validates upload size, `magic-mime` first `512 B` header, and SHA-256 digest without generating any storage key.
+fun ValidateUploadContent(
+	filename: String,
+	declaredMime: String,
+	payload: Slice[U8],
+	policy: magic_mime.UploadPolicy,
+	maxBytes: I64,
+) -> struct(magic_mime.FileType, String) ! tcore.TramError {
+	let limit = if maxBytes > 0 {
+		maxBytes
+	} else {
+		DEFAULT_MAX_DIRECT_UPLOAD_BYTES
+	}
+	if payload.Len() == 0 {
+		return .Err(tcore.TramError.BadRequest("EMPTY_UPLOAD", "tram: uploaded file payload must not be empty"))
+	}
+	if payload.Len() > limit {
+		return .Err(tcore.TramError.PayloadTooLarge("tram: uploaded file exceeds maximum allowed size"))
+	}
+	let headLen = if payload.Len() < UPLOAD_SNIFF_BYTES {
+		payload.Len()
+	} else {
+		UPLOAD_SNIFF_BYTES
+	}
+	let head = payload[0..headLen]
+
+	let detected = match magic_mime.ValidateUpload(filename, declaredMime, head, policy) {
+		.Ok(ft) => ft
+		.Err(e) => {
+			return .Err(tcore.TramError.Unprocessable(
+				"UPLOAD_REJECTED_" + e.kind.ToStaticString().ToAsciiUpper(),
+				"tram: file upload blocked by magic-mime policy: " + e.message,
+				[tcore.FieldError.New("file", e.kind.ToStaticString(), e.message)],
+			))
+		}
+	}
+	.Ok(.(detected, hash.Sha256Hex(payload)))
+}
+
+/// Validates a streaming/buffered file upload using L1 `@NoGC` `magic-mime` on the first `<= 512 B`:
+/// - Enforces hard size limit (`maxBytes`)
+/// - Rejects path-traversal filenames, executables (PE/ELF/Mach-O/Shebang), active markup (HTML/SVG), and polyglots
+/// - Generates a forced RFC 9562 UUIDv7 storage key (`<tenantPrefix>/<uuidv7>.<ext>`) with zero user path components
+pub fun ValidateStreamingUpload(
+	tenantId: String,
+	filename: String,
+	declaredMime: String,
+	payload: Slice[U8],
+	policy: magic_mime.UploadPolicy,
+	maxBytes: I64,
+) -> ValidatedUpload ! tcore.TramError {
+	let checked = try ValidateUploadContent(filename, declaredMime, payload, policy, maxBytes)
+	let detected = checked.0
+	let digestHex = checked.1
+
+	let safeTenant = SanitizePathSegment(tenantId)
+	let ext = CanonicalUploadExt(detected)
+	let keyPrefix = if safeTenant.Len() > 0 {
+		safeTenant + "/"
+	} else {
+		tcore.DEFAULT_TENANT_ID + "/"
+	}
+	let storageKey = keyPrefix + uuid.NewV7().ToString() + ext
+
+	.Ok(ValidatedUpload{
+		storageKey: storageKey
+		originalFilename: filename
+		detectedType: detected
+		canonicalMime: detected.MimeType()
+		sizeBytes: payload.Len()
+		sha256Hex: digestHex
+	})
+}
+
+/// Validates a `multipart/form-data` part submitted by browsers, `uni.uploadFile`, or `Taro.uploadFile`.
+pub fun ValidateMultipartUpload(
+	tenantId: String,
+	part: MultipartUploadPart,
+	policy: magic_mime.UploadPolicy,
+	maxBytes: I64,
+) -> ValidatedUpload ! tcore.TramError {
+	ValidateStreamingUpload(tenantId, part.filename, part.declaredMime, part.data.AsSlice(), policy, maxBytes)
+}
+
+fun ListContainsStr(xs: List[String], needle: String) -> Bool {
+	var i: I64 = 0
+	for i < xs.Len() {
+		if xs[i] == needle {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun TrimTrailingSlash(s: String) -> String {
+	var end = s.Len()
+	let bs = s.Bytes()
+	for end > 0 && bs[end - 1] == b'/' {
+		end -= 1
+	}
+	s.Slice(0, end)
+}
+
+fun TrimLeadingSlash(s: String) -> String {
+	var start: I64 = 0
+	let bs = s.Bytes()
+	for start < bs.Len() && bs[start] == b'/' {
+		start += 1
+	}
+	s.Slice(start, bs.Len())
+}
+
+fun ZeroPad2(v: I64) -> String {
+	if v < 10 {
+		return "0" + v.ToString()
+	}
+	v.ToString()
+}
+
+fun ZeroPad4(v: I64) -> String {
+	if v < 10 {
+		return "000" + v.ToString()
+	}
+	if v < 100 {
+		return "00" + v.ToString()
+	}
+	if v < 1000 {
+		return "0" + v.ToString()
+	}
+	v.ToString()
+}
+
+fun SanitizeDownloadFilename(raw: String) -> String {
+	let bs = raw.Bytes()
+	let n = if bs.Len() < 128 { bs.Len() } else { 128 }
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if ok {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'_')
+		}
+		i += 1
+	}
+	let res = sb.Build()
+	if res.Len() == 0 {
+		return "download.bin"
+	}
+	res
+}
+
+fun PercentEncodeRfc5987(raw: String) -> String {
+	let hex: Slice[U8] = b"0123456789ABCDEF"
+	let bs = raw.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len() * 2)
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		let unreserved = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if unreserved {
+			sb.AppendByte(b)
+		} else {
+			let v = b as I64
+			sb.AppendByte(b'%')
+			sb.AppendByte(hex[(v >> 4) & 0x0F])
+			sb.AppendByte(hex[v & 0x0F])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun SanitizePathSegment(raw: String) -> String {
+	let bs = raw.Trim().Bytes()
+	let n = if bs.Len() < 64 { bs.Len() } else { 64 }
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_'
+		if ok {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun CanonicalUploadExt(ft: magic_mime.FileType) -> String {
+	let mime = ft.MimeType()
+	if mime == "image/png" {
+		return ".png"
+	}
+	if mime == "image/jpeg" {
+		return ".jpg"
+	}
+	if mime == "image/gif" {
+		return ".gif"
+	}
+	if mime == "image/webp" {
+		return ".webp"
+	}
+	if mime == "application/pdf" {
+		return ".pdf"
+	}
+	if mime == "application/zip" {
+		return ".zip"
+	}
+	if mime == "text/plain" {
+		return ".txt"
+	}
+	".bin"
+}

@@ -1,0 +1,229 @@
+//! Default-deny RBAC/ABAC policy engine, MLPS3 Three-Officer mutual exclusion, `@TenantScoped` guard, and `@SoftDelete` helpers.
+
+import tram.core as tcore
+import sql_builder
+import std.strings
+
+/// Canonical MLPS3 Three-Officer roles (GB/T 22239-2019).
+pub const ROLE_SYSADMIN: String = "sysadmin"
+pub const ROLE_SECADMIN: String = "secadmin"
+pub const ROLE_AUDITOR: String = "auditor"
+
+/// Outcome of an authorization check.
+pub struct PolicyDecision {
+	pub allowed: Bool
+	pub reason: String
+}
+
+def PolicyDecision {
+	pub fun Allow() -> PolicyDecision {
+		PolicyDecision{ allowed: true; reason: "allowed" }
+	}
+
+	pub fun Deny(reason: String) -> PolicyDecision {
+		PolicyDecision{ allowed: false; reason: reason }
+	}
+}
+
+/// Validates that a role set NEVER combines any two of the MLPS3 Three-Officer roles
+/// (`sysadmin`, `secadmin`, `auditor`).
+pub fun AssertThreeOfficerSeparation(roles: List[String]) -> Unit ! tcore.TramError {
+	var officerCount: I64 = 0
+	var hasSys = false
+	var hasSec = false
+	var hasAud = false
+	var i: I64 = 0
+	for i < roles.Len() {
+		let r = roles[i].Trim().ToAsciiLower()
+		if r == ROLE_SYSADMIN && !hasSys {
+			hasSys = true
+			officerCount += 1
+		} else if r == ROLE_SECADMIN && !hasSec {
+			hasSec = true
+			officerCount += 1
+		} else if r == ROLE_AUDITOR && !hasAud {
+			hasAud = true
+			officerCount += 1
+		}
+		i += 1
+	}
+	if officerCount > 1 {
+		return .Err(tcore.TramError.PolicyDenied(
+			"MLPS3_THREE_OFFICER_CONFLICT",
+			"tram: MLPS3 separation-of-duties violation — sysadmin, secadmin, and auditor roles are strictly mutually exclusive",
+		))
+	}
+	.Ok(.())
+}
+
+/// Validates that `actor` satisfies Three-Officer duty boundaries for a sensitive administrative action:
+/// - `"system_ops"` -> ONLY `sysadmin`
+/// - `"security_policy"` -> ONLY `secadmin`
+/// - `"audit_read"` -> ONLY `auditor`
+/// - `"audit_mutate"` -> ALWAYS DENIED (WORM audit log is strictly append-only)
+pub fun AuthorizeThreeOfficerAction(actor: tcore.Principal, domain: String) -> Unit ! tcore.TramError {
+	try AssertThreeOfficerSeparation(actor.roles)
+	if domain == "audit_mutate" {
+		return .Err(tcore.TramError.PolicyDenied(
+			"AUDIT_IMMUTABLE",
+			"tram: audit log modification or deletion is unconditionally forbidden",
+		))
+	}
+	if domain == "system_ops" {
+		if actor.HasRole(ROLE_SYSADMIN) {
+			return .Ok(.())
+		}
+		return .Err(tcore.TramError.PolicyDenied("ROLE_REQUIRED", "tram: system_ops requires sysadmin role"))
+	}
+	if domain == "security_policy" {
+		if actor.HasRole(ROLE_SECADMIN) {
+			return .Ok(.())
+		}
+		return .Err(tcore.TramError.PolicyDenied("ROLE_REQUIRED", "tram: security_policy requires secadmin role"))
+	}
+	if domain == "audit_read" {
+		if actor.HasRole(ROLE_AUDITOR) {
+			return .Ok(.())
+		}
+		return .Err(tcore.TramError.PolicyDenied("ROLE_REQUIRED", "tram: audit_read requires auditor role"))
+	}
+	.Err(tcore.TramError.PolicyDenied("DEFAULT_DENY", "tram: unrecognized administrative domain"))
+}
+
+struct PolicyRule {
+	role: String
+	resource: String
+	action: String
+	requireMfa: Bool
+}
+
+struct PolicyEngineState {
+	rules: List[PolicyRule]
+	enforceThreeOfficer: Bool
+}
+
+/// Thread-safe default-deny RBAC/ABAC policy engine.
+pub struct PolicyEngine {
+	state: ^PolicyEngineState
+	lock: tcore.TramLock
+}
+
+def PolicyEngine {
+	/// Creates a default-deny `PolicyEngine` (with Three-Officer separation enforcement enabled by default).
+	pub fun New(enforceThreeOfficer: Bool) -> PolicyEngine {
+		let st = box PolicyEngineState{ rules: []; enforceThreeOfficer: enforceThreeOfficer }
+		PolicyEngine{ state: st; lock: tcore.NewTramLock() }
+	}
+
+	/// Explicitly grants `role` permission to perform `action` on `resource`.
+	pub fun Grant(self, role: String, resource: String, action: String, requireMfa: Bool) {
+		let lock = self.lock
+		tcore.LockTram(lock)
+		(*self.state).rules.Push(PolicyRule{
+			role: role
+			resource: resource
+			action: action
+			requireMfa: requireMfa
+		})
+		tcore.UnlockTram(lock)
+	}
+
+	/// Evaluates authorization with strict default-deny semantics.
+	pub fun Authorize(self, ctx: dyn tcore.RequestContext, resource: String, action: String) -> Unit ! tcore.TramError {
+		let actor = match ctx.Actor() {
+			.Some(p) => p
+			.None => return .Err(tcore.TramError.Unauthorized("AUTH_REQUIRED", "tram: authentication required"))
+		}
+		let lock = self.lock
+		tcore.LockTram(lock)
+		let enforceThree = (*self.state).enforceThreeOfficer
+		if enforceThree {
+			if let .Err(e) = AssertThreeOfficerSeparation(actor.roles) {
+				tcore.UnlockTram(lock)
+				return .Err(e)
+			}
+		}
+		var i: I64 = 0
+		var matched = false
+		var missingMfa = false
+		for i < (*self.state).rules.Len() {
+			let rule = (*self.state).rules[i]
+			let resOk = rule.resource == resource || rule.resource == "*"
+			let actOk = rule.action == action || rule.action == "*"
+			if resOk && actOk && actor.HasRole(rule.role) {
+				if rule.requireMfa && !actor.HasMfa() {
+					missingMfa = true
+				} else {
+					matched = true
+					break
+				}
+			}
+			i += 1
+		}
+		tcore.UnlockTram(lock)
+
+		if matched {
+			return .Ok(.())
+		}
+		if missingMfa {
+			return .Err(tcore.TramError.PolicyDenied("MFA_REQUIRED", "tram: action requires multi-factor authentication"))
+		}
+		.Err(tcore.TramError.PolicyDenied(
+			"POLICY_DENIED",
+			"tram: default-deny policy rejected action '" + action + "' on '" + resource + "'",
+		))
+	}
+}
+
+// ============================================================================
+// `@TenantScoped` Mandatory Isolation & `@SoftDelete` Helpers
+// ============================================================================
+
+/// Extracts and enforces a non-empty tenant ID from `ctx` (`@TenantScoped` root IDOR guard).
+pub fun RequireTenantId(ctx: dyn tcore.RequestContext) -> String ! tcore.TramError {
+	let tid = ctx.TenantId().Trim()
+	if tid.Len() == 0 {
+		return .Err(tcore.TramError.PolicyDenied(
+			"TENANT_REQUIRED",
+			"tram: tenant context is mandatory for @TenantScoped operations",
+		))
+	}
+	.Ok(tid)
+}
+
+/// Verifies that a loaded record's `recordTenantId` matches `ctx.TenantId()`, preventing cross-tenant IDOR.
+pub fun AssertRecordTenant(ctx: dyn tcore.RequestContext, recordTenantId: String) -> Unit ! tcore.TramError {
+	let callerTid = try RequireTenantId(ctx)
+	if !tcore.ConstantTimeStrEq(callerTid, recordTenantId) {
+		return .Err(tcore.TramError.NotFound("RESOURCE_NOT_FOUND", "tram: resource not found in active tenant scope"))
+	}
+	.Ok(.())
+}
+
+/// Builds a parameterized `sql_builder.Cond` binding `tenant_id = $N` for `@TenantScoped` queries.
+pub fun TenantScopeCond(ctx: dyn tcore.RequestContext, columnName: String) -> sql_builder.Cond ! tcore.TramError {
+	let tid = try RequireTenantId(ctx)
+	let col = if columnName.Len() > 0 {
+		columnName
+	} else {
+		"tenant_id"
+	}
+	.Ok(sql_builder.Cond.EqText(col, tid))
+}
+
+/// Builds a parameterized `sql_builder.Cond` filtering active non-deleted rows (`deleted_at = 0`)
+/// aligned with `RecordMeta.deletedAt = 0` and Spec 86 §5.1.
+pub fun SoftDeleteCond(columnName: String) -> sql_builder.Cond {
+	let col = if columnName.Len() > 0 {
+		columnName
+	} else {
+		"deleted_at"
+	}
+	sql_builder.Cond.EqInt(col, 0)
+}
+
+/// Combines `@TenantScoped` and `@SoftDelete` predicates into a single `AND` condition.
+pub fun TenantActiveCond(ctx: dyn tcore.RequestContext) -> sql_builder.Cond ! tcore.TramError {
+	let tCond = try TenantScopeCond(ctx, "tenant_id")
+	.Ok(sql_builder.Cond.And([tCond, SoftDeleteCond("deleted_at")]))
+}

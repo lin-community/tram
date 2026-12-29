@@ -1,0 +1,258 @@
+//! Filesystem-backed atomic `FileInstallLockStore` and external `tram.toml` atomic writer (`BuildTarget.HAS_FS`).
+
+@file:When(BuildTarget.HAS_FS)
+
+import tram.core as tcore
+import tram.data as tdata
+import db
+import migrate
+import std.fs
+import std.hash
+import std.os
+import std.strings
+import uuid
+
+/// Atomic temp+rename `InstallLockStore` backed by the host filesystem (`BuildTarget.HAS_FS`).
+pub struct FileInstallLockStore {
+	path: String
+}
+
+def FileInstallLockStore {
+	/// Creates a `FileInstallLockStore` for `lockPath` after rejecting path traversal and control bytes.
+	pub fun New(lockPath: String) -> FileInstallLockStore ! tcore.TramError {
+		let clean = try ValidateExternalFilePath(lockPath, "install.lock")
+		.Ok(FileInstallLockStore{ path: clean })
+	}
+
+	/// Returns the validated path of the lock file.
+	pub fun Path(self) -> String {
+		self.path
+	}
+}
+
+def FileInstallLockStore: InstallLockStore {
+	pub fun Exists(self) -> Bool {
+		fs.Exists(self.path)
+	}
+
+	pub fun Read(self) -> ?String ! tcore.TramError {
+		if !fs.Exists(self.path) {
+			return .Ok(.None)
+		}
+		match fs.ReadText(self.path) {
+			.Ok(s) => .Ok(.Some(s))
+			.Err(e) => .Err(tcore.TramError.Internal("INSTALL_LOCK_READ_FAILED", "tram: failed to read install.lock: " + e.ToString()))
+		}
+	}
+
+	pub fun WriteAtomic(self, content: String) -> Unit ! tcore.TramError {
+		WriteFileAtomicFs(self.path, content, "INSTALL_LOCK_WRITE_FAILED")
+	}
+}
+
+/// Atomically writes an external `tram.toml` file via temp+rename (`TRAM006` compliant).
+pub fun WriteExternalTramTomlAtomic(outPath: String, content: String) -> Unit ! tcore.TramError {
+	let clean = try ValidateExternalFilePath(outPath, "tram.toml")
+	WriteFileAtomicFs(clean, content, "TRAM_TOML_WRITE_FAILED")
+}
+
+/// Looks up `TRAM_INSTALL_TOKEN` from host process environment when available.
+@When(BuildTarget.HAS_PROCESS)
+pub fun LookupInstallTokenEnv() -> ?String {
+	if let .Some(v) = os.LookupEnv("TRAM_INSTALL_TOKEN") {
+		let t = v.Trim()
+		if t.Len() > 0 {
+			return .Some(t)
+		}
+	}
+	.None
+}
+
+@When(!BuildTarget.HAS_PROCESS)
+pub fun LookupInstallTokenEnv() -> ?String {
+	.None
+}
+
+/// Looks up `TRAM_INSTALL_LOCK_KEY` from host process environment for signing external `install.lock`.
+@When(BuildTarget.HAS_PROCESS)
+pub fun LookupInstallLockKeyEnv() -> ?String {
+	if let .Some(v) = os.LookupEnv("TRAM_INSTALL_LOCK_KEY") {
+		let t = v.Trim()
+		if t.Len() > 0 {
+			return .Some(t)
+		}
+	}
+	.None
+}
+
+@When(!BuildTarget.HAS_PROCESS)
+pub fun LookupInstallLockKeyEnv() -> ?String {
+	.None
+}
+
+/// Checks whether the target host supports atomic filesystem writes for installation preflight.
+pub fun InstallHostHasFs() -> Bool {
+	true
+}
+
+/// Filesystem-directory `InstallDbAdapter` loading rolling SQL migrations from `db/migrations/` (`BuildTarget.HAS_FS`).
+pub struct DirInstallDbAdapter {
+	migrationsDir: String
+	database: ?db.Database
+	tableName: String
+	failOnRollingError: Bool
+}
+
+def DirInstallDbAdapter {
+	/// Creates a directory-backed `InstallDbAdapter` for scaffolded apps whose SQL files live in `db/migrations/`.
+	pub fun New(
+		migrationsDir: String,
+		database: ?db.Database,
+		tableName: String,
+		failOnRollingError: Bool,
+	) -> DirInstallDbAdapter {
+		DirInstallDbAdapter{
+			migrationsDir: if migrationsDir.Trim().Len() > 0 {
+				migrationsDir.Trim()
+			} else {
+				"db/migrations"
+			}
+			database: database
+			tableName: if tableName.Len() > 0 {
+				tableName
+			} else {
+				"_tram_migrations"
+			}
+			failOnRollingError: failOnRollingError
+		}
+	}
+}
+
+def DirInstallDbAdapter: InstallDbAdapter {
+	pub fun TestConnection(self, driver: tcore.DbDriverKind, dbUrl: String) -> String ! tcore.TramError {
+		try ValidateInstallDbUrl(driver, dbUrl)
+		if let .Some(database) = self.database {
+			if let .Err(e) = database.Exec("SELECT 1", []) {
+				return .Err(tcore.TramError.Database(
+					"INSTALL_DB_PING_FAILED",
+					"tram: database connectivity check failed: " + e.ToString(),
+				))
+			}
+			return .Ok("connected (" + driver.ToString() + ", live db ping ok)")
+		}
+		.Ok("validated (" + driver.ToString() + ", dir migration adapter)")
+	}
+
+	pub fun RunMigrations(self, driver: tcore.DbDriverKind, dbUrl: String) -> InstallMigrationReport ! tcore.TramError {
+		try ValidateInstallDbUrl(driver, dbUrl)
+		let dialect = tdata.DriverToMigrateDialect(driver)
+		let migrations = match migrate.LoadFromDir(self.migrationsDir, dialect) {
+			.Ok(ms) => ms
+			.Err(e) => return .Err(tcore.TramError.Migration("INSTALL_MIGRATE_LOAD_FAILED", e.ToString()))
+		}
+		if self.failOnRollingError {
+			let warnings = migrate.CheckAllRollingSafety(migrations.AsSlice(), dialect)
+			var wi: I64 = 0
+			for wi < warnings.Len() {
+				if warnings[wi].severity == migrate.RollingSeverity.Error {
+					return .Err(tcore.TramError.Migration(
+						warnings[wi].rule,
+						"tram: rolling-safety violation in v" +
+							warnings[wi].version.ToString() + ": " + warnings[wi].message,
+					))
+				}
+				wi += 1
+			}
+		}
+		var cfg = migrate.RunnerConfig.Default("tram-install")
+		cfg.tableName = self.tableName
+		let runner = match migrate.MigrationRunner.New(cfg, migrations) {
+			.Ok(r) => r
+			.Err(e) => return .Err(tcore.TramError.Migration("MIGRATE_RUNNER_INIT", e.ToString()))
+		}
+		var rep = migrate.MigrateReport{
+			appliedCount: 0
+			rolledBackCount: 0
+			versions: []
+			totalDurationMs: 0
+		}
+		if let .Some(database) = self.database {
+			var exec = tdata.DbMigrationExecutor.New(database, dialect, self.tableName)
+			rep = match runner.MigrateUp(var exec) {
+				.Ok(r) => r
+				.Err(e) => return .Err(tcore.TramError.Migration("MIGRATE_UP_FAILED", e.ToString()))
+			}
+		} else {
+			var mockExec = migrate.MockExecutor.New(dialect)
+			rep = match runner.MigrateUp(var mockExec) {
+				.Ok(r) => r
+				.Err(e) => return .Err(tcore.TramError.Migration("MIGRATE_UP_FAILED", e.ToString()))
+			}
+		}
+		let files = List[InstallMigrationFileResult].WithCapacity(migrations.Len())
+		let aggSb = StringBuilder.WithCapacity(migrations.Len() * 80)
+		var i: I64 = 0
+		for i < migrations.Len() {
+			let m = migrations[i]
+			files.Push(InstallMigrationFileResult{
+				version: m.version
+				name: m.name
+				sha256: m.sha256
+				status: "applied"
+				durationMs: if rep.appliedCount > 0 {
+					rep.totalDurationMs / rep.appliedCount
+				} else {
+					0
+				}
+			})
+			aggSb.AppendI64(m.version)
+			aggSb.AppendByte(b':')
+			aggSb.Append(m.name)
+			aggSb.AppendByte(b':')
+			aggSb.Append(m.sha256)
+			aggSb.AppendByte(b'\n')
+			i += 1
+		}
+		let aggregateSha = hash.Sha256Hex(aggSb.Build().Bytes())
+		.Ok(InstallMigrationReport{
+			driver: driver.ToString()
+			appliedCount: rep.appliedCount
+			totalCount: migrations.Len()
+			migrationsSha256: aggregateSha
+			files: files
+		})
+	}
+}
+
+fun WriteFileAtomicFs(targetPath: String, content: String, errCode: String) -> Unit ! tcore.TramError {
+	let parent = ParentDirPath(targetPath)
+	if parent.Len() > 0 {
+		if let .Err(e) = fs.EnsureDir(parent) {
+			return .Err(tcore.TramError.Internal(errCode, "tram: failed to create parent directory: " + e.ToString()))
+		}
+	}
+	let tmpPath = targetPath + ".tmp." + uuid.NewV7().ToString()
+	if let .Err(e) = fs.WriteText(tmpPath, content) {
+		return .Err(tcore.TramError.Internal(errCode, "tram: failed to write temp file: " + e.ToString()))
+	}
+	if let .Err(e) = fs.Rename(tmpPath, targetPath) {
+		_ = fs.Remove(tmpPath)
+		return .Err(tcore.TramError.Internal(errCode, "tram: atomic rename failed: " + e.ToString()))
+	}
+	.Ok(.())
+}
+
+fun ParentDirPath(p: String) -> String {
+	let bs = p.Bytes()
+	var i = bs.Len() - 1
+	for i >= 0 {
+		if bs[i] == b'/' {
+			if i == 0 {
+				return "/"
+			}
+			return p.Slice(0, i)
+		}
+		i -= 1
+	}
+	""
+}
