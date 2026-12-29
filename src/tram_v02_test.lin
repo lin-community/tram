@@ -1,0 +1,600 @@
+//! Comprehensive v0.2.0 test suite covering:
+//! - `/_install` 5-layer wizard: CSPRNG token + 5-fail lockout, CSRF, weak-password rejection,
+//!   failing SQL migration fail-closed (no lock), 5-step happy path + `@Embed` SQL migrations +
+//!   signed `install.lock` + permanent `404` fuse + tampered lock fail-closed + genesis audit
+//! - `/_docs` zero-CDN interactive UI + per-response CSPRNG CSP nonce (dev/staging `200` vs prod `404` & admin auth)
+//! - OpenAPI 3.1 `components.schemas` (`*Req`/`*Resp`/`ProblemDetail`/`FieldError`) & `securitySchemes`
+//! - `AdminPortalStatus` portal rendering & external `tram.toml` escaping (`TRAM006`)
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.testing
+
+struct FailingTestDbAdapter {
+	errMsg: String
+}
+
+def FailingTestDbAdapter: InstallDbAdapter {
+	pub fun TestConnection(self, driver: DbDriverKind, dbUrl: String) -> String ! TramError {
+		try ValidateInstallDbUrl(driver, dbUrl)
+		.Ok("ok")
+	}
+
+	pub fun RunMigrations(self, _driver: DbDriverKind, _dbUrl: String) -> InstallMigrationReport ! TramError {
+		.Err(TramError.Migration("MIGRATE_SQL_SYNTAX", self.errMsg))
+	}
+}
+
+fun ExtractInstallSessionCookie(resp: TramResponse) -> String {
+	let sc = resp.headers.Get("Set-Cookie") ?? ""
+	let semi = FindByteIndex(sc, b';')
+	if semi > 0 {
+		return sc.Slice(0, semi)
+	}
+	sc
+}
+
+fun ExtractCspNonce(resp: TramResponse) -> String {
+	let csp = resp.headers.Get("Content-Security-Policy") ?? ""
+	let idx = FindSubstr(csp, "'nonce-", 0)
+	if idx < 0 {
+		return ""
+	}
+	let start = idx + 7
+	let end = FindSubstr(csp, "'", start)
+	if end <= start {
+		return ""
+	}
+	csp.Slice(start, end)
+}
+
+@Test
+fun TestInstallWizardTokenLockoutAndCsrf(t: ^testing.Test) {
+	let lockStore = MemoryInstallLockStore.New()
+	let dbAdapter = EmbeddedInstallDbAdapter.New(TEST_MIGRATIONS_FS, .None, "_tram_migrations", true)
+	let wizard = match InstallWizard.New(
+		InstallWizardConfig{
+			appName: "v02-lockout"
+			lockSigningKey: "lock-signing-key-0123456789abcdef"
+			passwordPolicy: PasswordPolicy{
+				minLen: 12
+				argon2MemoryKiB: 1024 as U32
+				argon2Iterations: 1 as U32
+				argon2Parallelism: 1 as U32
+			}
+		},
+		lockStore,
+		dbAdapter,
+	) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("InstallWizard.New failed: " + e.ToString())
+			return
+		}
+	}
+	let tok = wizard.BootstrapToken()
+	t.Equal(tok.Len(), 32, "generated CSPRNG bootstrap token must be 32 hex chars")
+
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	app.MountInstallWizard(wizard)
+
+	// 1. GET /_install issues HttpOnly SameSite=Strict cookie + CSP nonce + CSRF token.
+	let r0 = app.DispatchRequest(TramRequest{ method: "GET"; path: "/_install" })
+	t.Equal(r0.status, 200, "GET /_install must return 200 when unlocked")
+	let setCookie = r0.headers.Get("Set-Cookie") ?? ""
+	t.Equal(setCookie.Contains("HttpOnly"), true, "install cookie must be HttpOnly")
+	t.Equal(setCookie.Contains("SameSite=Strict"), true, "install cookie must be SameSite=Strict")
+	t.Equal(r0.headers.Get("X-Frame-Options") ?? "", "DENY", "X-Frame-Options must be DENY")
+	t.Equal(r0.headers.Get("Cache-Control") ?? "", "no-store", "Cache-Control must be no-store")
+	let nonce0 = ExtractCspNonce(r0)
+	t.Equal(nonce0.Len() >= 16, true, "CSP nonce must be present")
+	let sidCookie = ExtractInstallSessionCookie(r0)
+	let csrfTok = r0.headers.Get("X-Install-CSRF") ?? ""
+	t.Equal(csrfTok.Len(), 32, "CSRF token must be 32 hex chars")
+
+	// 2. Missing cookie rejected with 403.
+	let noCookieResp = app.DispatchRequest(TramRequest{ method: "POST"; path: "/_install/check"; body: "{}" })
+	t.Equal(noCookieResp.status, 403, "missing install session cookie must return 403")
+
+	// 3. Wrong CSRF rejected with 403.
+	let badCsrfHdrs = Map[String, String].New()
+	badCsrfHdrs.Set("Cookie", sidCookie)
+	badCsrfHdrs.Set("X-CSRF-Token", "00000000000000000000000000000000")
+	badCsrfHdrs.Set("X-Install-Token", tok)
+	let badCsrfResp = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/check"
+		headers: badCsrfHdrs
+		body: "{}"
+	})
+	t.Equal(badCsrfResp.status, 403, "invalid CSRF token must return 403")
+
+	// 4. Cross-site Sec-Fetch-Site rejected with 403.
+	let crossHdrs = Map[String, String].New()
+	crossHdrs.Set("Cookie", sidCookie)
+	crossHdrs.Set("X-CSRF-Token", csrfTok)
+	crossHdrs.Set("X-Install-Token", tok)
+	crossHdrs.Set("Sec-Fetch-Site", "cross-site")
+	let crossResp = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/check"
+		headers: crossHdrs
+		body: "{}"
+	})
+	t.Equal(crossResp.status, 403, "cross-site install POST must return 403")
+
+	// 5. 5 invalid bootstrap token attempts trigger permanent lockout (429 INSTALL_TOKEN_LOCKED).
+	var attempt: I64 = 1
+	for attempt <= 5 {
+		let h = Map[String, String].New()
+		h.Set("Cookie", sidCookie)
+		h.Set("X-CSRF-Token", csrfTok)
+		h.Set("X-Install-Token", "ffffffffffffffffffffffffffffffff")
+		let resp = app.DispatchRequest(TramRequest{
+			method: "POST"
+			path: "/_install/check"
+			headers: h
+			body: "{}"
+		})
+		if attempt < 5 {
+			t.Equal(resp.status, 401, "invalid token attempt before lockout must return 401")
+		} else {
+			t.Equal(resp.status, 429, "5th invalid token attempt must lock with 429")
+			t.Equal(resp.body.Contains("INSTALL_TOKEN_LOCKED"), true, "429 body must expose INSTALL_TOKEN_LOCKED")
+		}
+		attempt += 1
+	}
+	t.Equal(wizard.IsTokenLocked(), true, "wizard must report token locked after 5 failures")
+
+	// Even with the real token, locked wizard stays locked.
+	let realHdrs = Map[String, String].New()
+	realHdrs.Set("Cookie", sidCookie)
+	realHdrs.Set("X-CSRF-Token", csrfTok)
+	realHdrs.Set("X-Install-Token", tok)
+	let lockedResp = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/check"
+		headers: realHdrs
+		body: "{}"
+	})
+	t.Equal(lockedResp.status, 429, "locked wizard must reject even valid token")
+}
+
+@Test
+fun TestInstallWizardWeakPasswordAndSqlFailureNeverLocks(t: ^testing.Test) {
+	let lockStore = MemoryInstallLockStore.New()
+	let failDb = FailingTestDbAdapter{ errMsg: "simulated SQL DDL error" }
+	let wizard = match InstallWizard.New(
+		InstallWizardConfig{
+			appName: "v02-failclosed"
+			bootstrapToken: "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+			lockSigningKey: "lock-signing-key-0123456789abcdef"
+			configWriter: .Some((_p, _c) => .Ok(.()))
+			passwordPolicy: PasswordPolicy{
+				minLen: 12
+				argon2MemoryKiB: 1024 as U32
+				argon2Iterations: 1 as U32
+				argon2Parallelism: 1 as U32
+			}
+		},
+		lockStore,
+		failDb,
+	) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	app.MountInstallWizard(wizard)
+
+	let r0 = app.DispatchRequest(TramRequest{ method: "GET"; path: "/_install" })
+	let hdrs = Map[String, String].New()
+	hdrs.Set("Cookie", ExtractInstallSessionCookie(r0))
+	hdrs.Set("X-CSRF-Token", r0.headers.Get("X-Install-CSRF") ?? "")
+	hdrs.Set("X-Install-Token", "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+
+	// Reject weak/common passwords.
+	let weakList = ["123456", "Admin123456!", "Password123!", "short1!A"]
+	var wi: I64 = 0
+	for wi < weakList.Len() {
+		let badBody = #"{"app_name":"demo","db_driver":"lindb","db_url":"lindb://127.0.0.1:5432/demo","admin_username":"sysadmin","admin_email":"admin@example.com","admin_password":""# +
+			weakList[wi] + "\"}"
+		let rWeak = app.DispatchRequest(TramRequest{
+			method: "POST"
+			path: "/_install/configure"
+			headers: hdrs
+			body: badBody
+		})
+		t.Equal(rWeak.status, 422, "weak password must be rejected with 422: " + weakList[wi])
+		wi += 1
+	}
+
+	// Valid strong password succeeds configure.
+	let goodCfgBody = #"{"app_name":"demo","db_driver":"lindb","db_url":"lindb://127.0.0.1:5432/demo","admin_username":"sysadmin","admin_email":"admin@example.com","admin_password":"K9#vQ2!mZ8@pL4$x"}"#
+	let rCfg = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/configure"
+		headers: hdrs
+		body: goodCfgBody
+	})
+	t.Equal(rCfg.status, 200, "strong password configure must return 200")
+
+	// Failing SQL migration must fail-closed AND NEVER write install.lock.
+	let rMig = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/migrate"
+		headers: hdrs
+		body: "{}"
+	})
+	t.Equal(rMig.status, 500, "SQL migration failure must fail-closed with 500")
+	t.Equal(lockStore.Exists(), false, "install.lock MUST NOT be written on SQL failure")
+
+	// Finish must be blocked because migration did not succeed.
+	let rFin = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/finish"
+		headers: hdrs
+		body: "{}"
+	})
+	t.Equal(rFin.status, 409, "finish must refuse when migrations have not succeeded")
+	t.Equal(lockStore.Exists(), false, "install.lock must still be absent")
+}
+
+@Test
+fun TestInstallWizardFullFiveStepsPermanent404AndTamperFailClosed(t: ^testing.Test) {
+	let profile = match StandardProfile.FromMasterSecret("k1", "test-master-secret-0123456789abcdef") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		profile.Close()
+	}
+	let audit = AuditChain.New(profile, "k1")
+	let lockStore = MemoryInstallLockStore.New()
+	let dbAdapter = EmbeddedInstallDbAdapter.New(TEST_MIGRATIONS_FS, .None, "_tram_migrations", true)
+	let capturedToml = List[String].WithCapacity(1)
+	let lockKey = "super-secret-lock-hmac-key-0123456789"
+	let wizard = match InstallWizard.New(
+		InstallWizardConfig{
+			appName: "tram-e2e"
+			lockSigningKey: lockKey
+			configOutputPath: "tram.toml"
+			configWriter: .Some((_path, content) => {
+				capturedToml.Push(content)
+				.Ok(.())
+			})
+			auditSink: .Some(audit)
+			passwordPolicy: PasswordPolicy{
+				minLen: 12
+				argon2MemoryKiB: 1024 as U32
+				argon2Iterations: 1 as U32
+				argon2Parallelism: 1 as U32
+			}
+		},
+		lockStore,
+		dbAdapter,
+	) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let token = wizard.BootstrapToken()
+	let app = match TramApp.New(TramConfig.Default()) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	app.MountInstallWizard(wizard)
+	t.Equal(app.IsInstalled(), false, "app starts uninstalled")
+
+	// Step 0: GET /_install (verify per-response CSP nonce rotates).
+	let g1 = app.DispatchRequest(TramRequest{ method: "GET"; path: "/_install" })
+	let g2 = app.DispatchRequest(TramRequest{ method: "GET"; path: "/_install" })
+	t.Equal(g1.status, 200, "GET /_install 200")
+	t.NotEqual(ExtractCspNonce(g1), ExtractCspNonce(g2), "CSP nonce must rotate per response")
+
+	let hdrs = Map[String, String].New()
+	hdrs.Set("Cookie", ExtractInstallSessionCookie(g2))
+	hdrs.Set("X-CSRF-Token", g2.headers.Get("X-Install-CSRF") ?? "")
+	hdrs.Set("X-Install-Token", token)
+
+	// Step 1: check
+	let s1 = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/check"
+		headers: hdrs
+		body: "{}"
+	})
+	t.Equal(s1.status, 200, "step 1 check 200")
+	t.Equal(s1.body.Contains(#""csprng""#), true, "check reports csprng")
+
+	// Step 2: test-db
+	let s2 = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/test-db"
+		headers: hdrs
+		body: #"{"db_driver":"lindb","db_url":"lindb://127.0.0.1:5432/tram_e2e"}"#
+	})
+	t.Equal(s2.status, 200, "step 2 test-db 200")
+
+	// Step 3: configure (with MLPS3 three-officer enabled!)
+	let cfgPayload = #"{"app_name":"tram-e2e","env":"prod","host":"0.0.0.0","port":8080,"db_driver":"lindb","db_url":"lindb://127.0.0.1:5432/tram_e2e","admin_username":"sysadmin","admin_email":"sys@example.com","admin_password":"K9#vQ2!mZ8@pL4$x","three_officer":true,"secadmin_username":"secadmin","secadmin_password":"W7%rT4!nB2@kM9$q","auditor_username":"auditor","auditor_password":"H3^yP6!cD8@jN5$v"}"#
+	let s3 = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/configure"
+		headers: hdrs
+		body: cfgPayload
+	})
+	t.Equal(s3.status, 200, "step 3 configure 200")
+	t.Equal(s3.body.Contains(#""officers_count":3"#), true, "three-officer mode provisions 3 accounts")
+
+	// Step 4: migrate (real @Embed TEST_MIGRATIONS_FS)
+	let s4 = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/migrate"
+		headers: hdrs
+		body: "{}"
+	})
+	t.Equal(s4.status, 200, "step 4 migrate 200")
+	t.Equal(s4.body.Contains(#""applied_count":2"#), true, "both @Embed SQL migrations applied")
+	t.Equal(s4.body.Contains("create_users"), true, "per-file migration result echoed")
+	t.Equal(s4.body.Contains("migrations_sha256"), true, "aggregate migrations_sha256 echoed")
+
+	// Step 5: finish (writes tram.toml + genesis audit + signed install.lock)
+	let s5 = app.DispatchRequest(TramRequest{
+		method: "POST"
+		path: "/_install/finish"
+		headers: hdrs
+		body: "{}"
+	})
+	t.Equal(s5.status, 200, "step 5 finish 200")
+	t.Equal(s5.body.Contains(#""installed":true"#), true, "finish confirms installed=true")
+	t.Equal(capturedToml.Len(), 1, "external tram.toml written once")
+	// Verify generated external tram.toml parses cleanly and passes ValidateProd!
+	match TramConfig.Load(.Some(capturedToml[0]), Map[String, String].New(), Map[String, String].New()) {
+		.Ok(loaded) => {
+			if let .Err(e) = loaded.ValidateProd() {
+				t.Fail("generated external tram.toml failed ValidateProd: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("generated external tram.toml failed parse: " + e.ToString())
+	}
+
+	// Verify genesis audit entry & tamper-evident chain.
+	t.Equal(audit.Len(), 1, "genesis audit record committed")
+	match audit.VerifyRange(1, 1) {
+		.Ok(rep) => t.Equal(rep.valid, true, "genesis audit chain valid")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Verify signed install.lock & permanent 404 fuse!
+	t.Equal(app.IsInstalled(), true, "app is now installed")
+	t.Equal(app.InstallLockStatusSummary(), "locked", "install.lock status is locked")
+	t.Equal(wizard.BootstrapToken(), "", "bootstrap token purged after install")
+	t.Equal(
+		app.DispatchRequest(TramRequest{ method: "GET"; path: "/_install" }).status,
+		404,
+		"GET /_install permanently 404",
+	)
+	t.Equal(
+		app.DispatchRequest(TramRequest{
+			method: "POST"
+			path: "/_install/check"
+			headers: hdrs
+			body: "{}"
+		}).status,
+		404,
+		"POST /_install/check permanently 404",
+	)
+	t.Equal(
+		app.DispatchRequest(TramRequest{
+			method: "POST"
+			path: "/_install/finish"
+			headers: hdrs
+			body: "{}"
+		}).status,
+		404,
+		"POST /_install/finish permanently 404",
+	)
+
+	// Tamper 1 byte in install.lock -> MUST fail-closed (never unlock)!
+	let origLock = lockStore.Content() ?? ""
+	lockStore.TamperForTest(origLock.Replace("lindb", "mysql"))
+	t.Equal(app.InstallLockStatusSummary(), "tampered", "tampered install.lock detected")
+	let tamperedResp = app.DispatchRequest(TramRequest{ method: "GET"; path: "/_install" })
+	t.Equal(tamperedResp.status, 500, "tampered install.lock must fail-closed with 500")
+	t.Equal(tamperedResp.body.Contains("INSTALL_LOCK_TAMPERED"), true, "tamper code surfaced")
+}
+
+@Test
+fun TestApiDocsDevStagingVsProdGuardAndOpenApiComponentsSchemas(t: ^testing.Test) {
+	// 1. Dev mode: /_docs returns 200 with zero CDN + rotating CSPRNG CSP nonce + full OpenAPI components.schemas.
+	var devCfg = TramConfig.Default()
+	devCfg.appName = "shop-api"
+	devCfg.env = .Dev
+	let devApp = match TramApp.New(devCfg) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = devApp.RegisterSchema(ApiSchemaSpec{
+		name: "CreateOrderReq"
+		description: "Create a new order"
+		fields: [
+			SchemaFieldSpec{ name: "title"; fieldType: "string"; example: "Lin Handbook" },
+			SchemaFieldSpec{
+				name: "amount_cents"
+				fieldType: "integer"
+				format: "int64"
+				example: "4900"
+			},
+		]
+	})
+	_ = devApp.RegisterSchema(ApiSchemaSpec{
+		name: "OrderResp"
+		description: "Order response DTO"
+		fields: [
+			SchemaFieldSpec{ name: "id"; fieldType: "string"; format: "uuid" },
+			SchemaFieldSpec{ name: "title"; fieldType: "string" },
+		]
+	})
+	_ = devApp.RegisterErrorCode(ErrorCodeSpec{
+		code: "ORDER_LIMIT_EXCEEDED"
+		httpStatus: 422
+		title: "Order Limit Exceeded"
+		description: "Order amount exceeded tenant budget."
+	})
+	_ = devApp.RegisterRoute(
+		RouteMeta{
+			method: "POST"
+			path: "/api/v1/orders"
+			moduleName: "orders"
+			handlerName: "orders.Create"
+			policyName: "OrderPolicy.CanCreate"
+			summary: "Create order"
+			idempotent: true
+			requestSchema: "CreateOrderReq"
+			responseSchema: "OrderResp"
+			errorCodes: ["ORDER_LIMIT_EXCEEDED"]
+			authScopes: ["orders:write"]
+			exampleRequestJson: #"{"title":"Lin Handbook","amount_cents":4900}"#
+			exampleResponseJson: #"{"id":"0194...","title":"Lin Handbook"}"#
+		},
+		(_ctx, _body) => .Ok(JsonOkResponse("{}")),
+	)
+
+	// Verify /openapi.json contains components.schemas (CreateOrderReq, OrderResp, ProblemDetail, FieldError) + securitySchemes.
+	let oaResp = devApp.DispatchRequest(TramRequest{ method: "GET"; path: "/openapi.json" })
+	t.Equal(oaResp.status, 200, "GET /openapi.json 200")
+	match json.Parse(oaResp.body) {
+		.Ok(spec) => {
+			match spec.Get("openapi") {
+				.Some(.Str(v)) => t.Equal(v, "3.1.0", "OpenAPI 3.1.0 version")
+				_ => t.Fail("missing openapi version")
+			}
+			t.Equal(oaResp.body.Contains("CreateOrderReq"), true, "CreateOrderReq in OpenAPI")
+			t.Equal(oaResp.body.Contains("OrderResp"), true, "OrderResp in OpenAPI")
+			t.Equal(oaResp.body.Contains("ProblemDetail"), true, "RFC 9457 ProblemDetail in components.schemas")
+			t.Equal(oaResp.body.Contains("FieldError"), true, "FieldError in components.schemas")
+			t.Equal(oaResp.body.Contains("bearerAuth"), true, "bearerAuth securityScheme")
+			t.Equal(oaResp.body.Contains("cookieAuth"), true, "cookieAuth securityScheme")
+			t.Equal(oaResp.body.Contains("ORDER_LIMIT_EXCEEDED"), true, "custom error code included")
+		}
+		.Err(e) => t.Fail("OpenAPI JSON parse failed: " + e.ToString())
+	}
+
+	// Verify /_docs in Dev mode.
+	let docs1 = devApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs" })
+	let docs2 = devApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs" })
+	t.Equal(docs1.status, 200, "GET /_docs returns 200 in dev")
+	t.Equal(docs1.contentType.Contains("text/html"), true, "/_docs returns text/html")
+	t.Equal(docs1.body.Contains("Try It Out"), true, "/_docs includes Try It Out debugger")
+	t.Equal(docs1.body.Contains("CreateOrderReq"), true, "/_docs includes schema")
+	t.Equal(docs1.body.Contains("ProblemDetail"), true, "/_docs includes RFC 9457 section")
+	t.Equal(docs1.body.Contains("https://cdn"), false, "/_docs must be zero-CDN")
+	t.Equal(docs1.body.Contains("unpkg.com"), false, "/_docs must not reference unpkg")
+	let n1 = ExtractCspNonce(docs1)
+	let n2 = ExtractCspNonce(docs2)
+	t.Equal(n1.Len() >= 16, true, "/_docs must set CSP nonce")
+	t.NotEqual(n1, n2, "/_docs CSP nonce must rotate per response")
+
+	// 2. Staging mode: /_docs enabled (200).
+	var stgCfg = TramConfig.Default()
+	stgCfg.env = .Staging
+	let stgApp = match TramApp.New(stgCfg) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		stgApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs" }).status,
+		200,
+		"GET /_docs returns 200 in staging",
+	)
+
+	// 3. Prod mode default: /_docs MUST hard-return 404!
+	var prodCfg = TramConfig.Default()
+	prodCfg.env = .Prod
+	let prodApp = match TramApp.New(prodCfg) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		prodApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs" }).status,
+		404,
+		"GET /_docs MUST default to 404 in prod",
+	)
+
+	// 4. Prod mode explicit opt-in with requireAdminInProd=true enforces admin auth (401 -> 403 -> 200).
+	prodApp.ConfigureApiDocs(ApiDocsConfig{ enabledInProd: true; requireAdminInProd: true })
+	t.Equal(
+		prodApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs" }).status,
+		401,
+		"prod /_docs unauthenticated -> 401",
+	)
+	let memberActor = Principal{
+		subjectId: "u1"
+		tenantId: "t1"
+		roles: ["member"]
+		authMethods: ["pwd"]
+		sessionId: "s1"
+	}
+	t.Equal(
+		prodApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs"; actor: .Some(memberActor) }).status,
+		403,
+		"prod /_docs non-admin -> 403",
+	)
+	let adminActor = Principal{
+		subjectId: "a1"
+		tenantId: "t1"
+		roles: ["sysadmin"]
+		authMethods: ["pwd", "totp"]
+		sessionId: "s2"
+	}
+	let prodDocs = prodApp.DispatchRequest(TramRequest{ method: "GET"; path: "/_docs"; actor: .Some(adminActor) })
+	t.Equal(prodDocs.status, 200, "prod /_docs with sysadmin role -> 200")
+	t.Equal(ExtractCspNonce(prodDocs).Len() >= 16, true, "prod /_docs includes CSP nonce")
+}
+
+@Test
+fun TestExternalTomlEscapingAndPathValidation(t: ^testing.Test) {
+	// Reject path traversal & control chars on external tram.toml / install.lock paths.
+	match ValidateExternalFilePath("../etc/tram.toml", "tram.toml") {
+		.Ok(_) => t.Fail("path traversal must be rejected")
+		.Err(e) => t.Equal(e.code, "PATH_TRAVERSAL", "TRAM006 path traversal blocked")
+	}
+	// Verify TOML escaping neutralizes quotes and newlines.
+	let escaped = EscapeTomlString("my\"app\n[injected]")
+	t.Equal(escaped.Contains("\n"), false, "newline escaped in TOML string")
+	t.Equal(escaped.Contains(#"\""#), true, "quote escaped in TOML string")
+	t.Equal(VERSION, "0.2.0", "tram VERSION bumped to 0.2.0")
+}

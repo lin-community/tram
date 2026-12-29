@@ -1,4 +1,4 @@
-//! `tram` production CLI entry point (`version`, `new`, `g module`, `db`, `sdk gen`, `add k8s`, `introspect`, `check --strict`, `compliance check`).
+//! `tram` production CLI entry point (`version`, `new`, `g module`, `db`, `sdk gen`, `add k8s`, `introspect`, `check --strict`, `compliance check`, `docs gen`).
 
 import std.os
 import tram
@@ -19,8 +19,9 @@ fun PrintUsage() {
 	Println("  sdk gen --lang ts [--adapter fetch|uni|taro]     Generate zero-dependency TypeScript client SDK")
 	Println("  add k8s [--out deploy/k8s]                       Generate opt-in minimal Kubernetes manifests")
 	Println("  introspect --json [dir]                          Emit deterministic Spec 86 §3.2 JSON architecture graph")
-	Println("  check --strict [--target server|wasm] [dir]      Run TRAM001-TRAM007 static guardrails & sandbox checks")
+	Println("  check --strict [--target server|wasm] [dir]      Run TRAM001-TRAM010 static guardrails & sandbox checks")
 	Println("  compliance check --profile mlps3                 Run MLPS3 8-domain compliance check (--format json|sarif)")
+	Println("  docs gen [dir] [--out docs/generated] [--check]  Generate 4 zero-drift internal Markdown docs")
 }
 
 fun Main() {
@@ -54,6 +55,8 @@ fun Main() {
 		CmdCheck(args)
 	} else if cmd == "compliance" {
 		CmdCompliance(args)
+	} else if cmd == "docs" {
+		CmdDocs(args)
 	} else {
 		Println("tram: unknown command '" + cmd + "'")
 		PrintUsage()

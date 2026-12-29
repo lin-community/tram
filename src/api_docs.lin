@@ -1,0 +1,398 @@
+//! Zero-CDN pure-Lin interactive `/_docs` API documentation UI, OpenAPI schema/error registries, and prod-default `404` guard.
+
+import std.strings
+
+/// Typed field descriptor for an OpenAPI 3.1 `components.schemas` object property.
+pub struct SchemaFieldSpec {
+	pub name: String
+	pub fieldType: String
+	pub format: String = ""
+	pub required: Bool = true
+	pub description: String = ""
+	pub example: String = ""
+}
+
+/// Named DTO / payload schema registered into OpenAPI 3.1 `components.schemas` (`*Req`, `*Query`, `*Resp`).
+pub struct ApiSchemaSpec {
+	pub name: String
+	pub description: String = ""
+	pub fields: List[SchemaFieldSpec] = []
+}
+
+/// Standardized API error code descriptor surfaced in OpenAPI & `/_docs` alongside RFC 9457 `ProblemDetail`.
+pub struct ErrorCodeSpec {
+	pub code: String
+	pub httpStatus: I64
+	pub title: String
+	pub description: String
+}
+
+/// Security and presentation settings for `/_docs`.
+///
+/// Safe by default: enabled in `dev`/`test`/`staging`; hard-returns `404` in `prod`
+/// unless `enabledInProd` is explicitly enabled AND admin authentication (`requireAdminInProd = true`) passes.
+pub struct ApiDocsConfig {
+	pub enabledInProd: Bool = false
+	pub requireAdminInProd: Bool = true
+	pub adminRoles: List[String] = ["admin", "sysadmin", "secadmin", "auditor"]
+	pub title: String = ""
+	pub openApiPath: String = "/openapi.json"
+}
+
+/// Returns the default RFC 9457 error code catalog shared across all `tram` APIs.
+pub fun DefaultErrorCodes() -> List[ErrorCodeSpec] {
+	[
+		ErrorCodeSpec{
+			code: "BAD_REQUEST"
+			httpStatus: 400
+			title: "Bad Request"
+			description: "Malformed JSON payload, missing required parameter, or invalid cursor."
+		},
+		ErrorCodeSpec{
+			code: "AUTH_REQUIRED"
+			httpStatus: 401
+			title: "Unauthorized"
+			description: "Missing, expired, or invalid Bearer JWT or HttpOnly session cookie."
+		},
+		ErrorCodeSpec{
+			code: "POLICY_DENIED"
+			httpStatus: 403
+			title: "Policy Denied"
+			description: "Default-deny RBAC/ABAC policy, CSRF check, or MLPS3 three-officer rule rejected the operation."
+		},
+		ErrorCodeSpec{
+			code: "ROUTE_NOT_FOUND"
+			httpStatus: 404
+			title: "Not Found"
+			description: "Resource or endpoint does not exist (also returned on cross-tenant IDOR protection)."
+		},
+		ErrorCodeSpec{
+			code: "IDEMPOTENCY_CONFLICT"
+			httpStatus: 409
+			title: "Conflict"
+			description: "Duplicate resource, optimistic-lock version conflict, or Idempotency-Key payload mismatch."
+		},
+		ErrorCodeSpec{
+			code: "VALIDATION_FAILED"
+			httpStatus: 422
+			title: "Validation Failed"
+			description: "DTO field validation failed or unknown field blocked (mass assignment protection)."
+		},
+		ErrorCodeSpec{
+			code: "RATE_LIMITED"
+			httpStatus: 429
+			title: "Too Many Requests"
+			description: "Rate limit or 5-fail lockout exceeded; inspect Retry-After header."
+		},
+		ErrorCodeSpec{
+			code: "INTERNAL_ERROR"
+			httpStatus: 500
+			title: "Internal Server Error"
+			description: "Unexpected server failure; internal SQL/secrets/IPs are stripped in prod (use trace_id)."
+		},
+	]
+}
+
+/// Escapes `</` inside embedded JSON `<script>` blocks so untrusted values can never break out of `<script>`.
+fun EscapeJsonForScriptTag(rawJson: String) -> String {
+	let bs = rawJson.Bytes()
+	let n = bs.Len()
+	let sb = StringBuilder.WithCapacity(n + 16)
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'<' && i + 1 < n && bs[i + 1] == b'/' {
+			sb.Append("<\\/")
+			i += 2
+		} else {
+			sb.AppendByte(bs[i])
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+/// Renders a zero-CDN, pure-Lin interactive `/_docs` HTML5 page with module grouping, HTTP method badges,
+/// keyword search, collapsible schemas/examples, "Try It Out" `fetch` debugger (Bearer + RFC 9457),
+/// and strict CSPRNG CSP `nonce`.
+pub fun RenderApiDocsHtml(
+	appName: String,
+	version: String,
+	routes: List[RouteMeta],
+	schemas: List[ApiSchemaSpec],
+	errorCodes: List[ErrorCodeSpec],
+	openApiJson: String,
+	cspNonce: String,
+) -> String {
+	let safeApp = EscapeHtmlText(appName)
+	let safeVer = EscapeHtmlText(version)
+	let safeNonce = EscapeHtmlText(cspNonce)
+	let safeSpecJson = EscapeJsonForScriptTag(openApiJson)
+
+	// Collect unique sorted module tags.
+	let modules: List[String] = []
+	var i: I64 = 0
+	for i < routes.Len() {
+		let modName = if routes[i].moduleName.Trim().Len() > 0 {
+			routes[i].moduleName.Trim()
+		} else {
+			"core"
+		}
+		if !StrListHas(modules, modName) {
+			modules.Push(modName)
+		}
+		i += 1
+	}
+
+	let sb = StringBuilder.WithCapacity(6144 + routes.Len() * 512 + schemas.Len() * 256)
+	sb.Append(#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">"#)
+	sb.Append(#"<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">"#)
+	sb.Append("<title>")
+	sb.Append(safeApp)
+	sb.Append(" — Interactive API Docs</title>")
+	sb.Append("<style>:root{--bg:#0b1120;--panel:#111827;--card:#1e293b;--border:#334155;--fg:#f8fafc;--muted:#94a3b8;--accent:#06b6d4;--get:#0ea5e9;--post:#10b981;--put:#f59e0b;--patch:#8b5cf6;--del:#f43f5e}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);line-height:1.5}.layout{display:grid;grid-template-columns:250px 1fr;min-height:100vh}@media(max-width:860px){.layout{grid-template-columns:1fr}}.side{background:var(--panel);border-right:1px solid var(--border);padding:1rem}.main{padding:1.25rem;max-width:1100px}.brand{font-size:1.1rem;font-weight:800;color:var(--accent);margin-bottom:.25rem}.muted{color:var(--muted);font-size:.85rem}.search{width:100%;padding:.55rem .7rem;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--fg);margin:.75rem 0}.tag-btn{display:block;width:100%;text-align:left;background:transparent;border:1px solid transparent;color:var(--fg);padding:.4rem .6rem;border-radius:6px;cursor:pointer;margin-bottom:.2rem}.tag-btn:hover,.tag-btn.active{background:#1e293b;border-color:var(--accent)}.auth-bar{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:.85rem;margin-bottom:1rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center}.auth-bar input{flex:1;min-width:220px;padding:.45rem .65rem;border-radius:6px;border:1px solid var(--border);background:#0f172a;color:var(--fg)}.route{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:1rem;margin-bottom:.85rem}.route-head{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}.badge{font-size:.75rem;font-weight:800;padding:.2rem .55rem;border-radius:6px;text-transform:uppercase;color:#fff}.m-get{background:var(--get)}.m-post{background:var(--post)}.m-put{background:var(--put)}.m-patch{background:var(--patch)}.m-delete{background:var(--del)}.path{font-family:ui-monospace,monospace;font-weight:700}.pill{font-size:.72rem;padding:.15rem .45rem;border-radius:999px;background:#334155;color:#cbd5e1}.pill-dep{background:#7f1d1d;color:#fecaca}details{margin-top:.65rem;border-top:1px solid #334155;padding-top:.5rem}summary{cursor:pointer;font-weight:600;color:var(--accent)}pre{background:#020617;padding:.7rem;border-radius:8px;overflow:auto;font-size:.8rem;color:#e2e8f0}table{width:100%;border-collapse:collapse;font-size:.84rem;margin-top:.4rem}th,td{border-bottom:1px solid #334155;text-align:left;padding:.35rem .5rem}.try-box{margin-top:.75rem;padding:.75rem;background:#0f172a;border-radius:8px;border:1px solid #334155}.try-box textarea,.try-box input{width:100%;background:#020617;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:.45rem;font-family:ui-monospace,monospace;font-size:.82rem}.btn{margin-top:.5rem;padding:.45rem .9rem;border:0;border-radius:6px;background:var(--accent);color:#042f2e;font-weight:700;cursor:pointer}.problem{border:1px solid #f43f5e;background:#4c0519;color:#ffe4e6;border-radius:8px;padding:.65rem;margin-top:.5rem;font-size:.83rem}.hidden{display:none}</style>")
+	sb.Append(#"</head><body><div class="layout"><aside class="side"><div class="brand">"#)
+	sb.Append(safeApp)
+	sb.Append(#"</div><div class="muted">tram v"#)
+	sb.Append(safeVer)
+	sb.Append(" • OpenAPI 3.1 • Zero-CDN</div>")
+	sb.Append(#"<input id="docs-search" class="search" type="search" placeholder="Search path, method, module...">"#)
+	sb.Append(#"<div id="module-nav"><button class="tag-btn active" data-mod="all">All Modules ("#)
+	sb.AppendI64(routes.Len())
+	sb.Append(")</button>")
+	var mi: I64 = 0
+	for mi < modules.Len() {
+		let safeMod = EscapeHtmlText(modules[mi])
+		sb.Append(#"<button class="tag-btn" data-mod=""#)
+		sb.Append(safeMod)
+		sb.Append(#"">"#)
+		sb.Append(safeMod)
+		sb.Append("</button>")
+		mi += 1
+	}
+	sb.Append(#"</div><hr style="border-color:#334155;margin:1rem 0"><div class="muted"><a href="/openapi.json" style="color:#06b6d4">Download /openapi.json</a> · <a href="/_admin" style="color:#06b6d4">/_admin</a></div></aside><main class="main">"#)
+
+	// Global Bearer Auth bar for Try It Out
+	sb.Append(#"<section class="auth-bar"><strong>Bearer Token</strong><input id="global-bearer" type="password" placeholder="Paste JWT access token (sent as Authorization: Bearer ...)"><span class="muted">Also supports Cookie + X-CSRF-Token</span></section>"#)
+
+	// Routes grouped by module
+	var ri: I64 = 0
+	for ri < routes.Len() {
+		let r = routes[ri]
+		let modName = if r.moduleName.Trim().Len() > 0 {
+			r.moduleName.Trim()
+		} else {
+			"core"
+		}
+		let mLower = r.method.ToAsciiLower()
+		let mClass = if mLower == "get" {
+			"m-get"
+		} else if mLower == "post" {
+			"m-post"
+		} else if mLower == "put" {
+			"m-put"
+		} else if mLower == "patch" {
+			"m-patch"
+		} else {
+			"m-delete"
+		}
+		sb.Append(#"<article class="route" data-mod=""#)
+		sb.Append(EscapeHtmlText(modName))
+		sb.Append(#"" data-search=""#)
+		sb.Append(EscapeHtmlText((r.method + " " + r.path + " " + modName + " " + r.handlerName + " " + r.summary).ToAsciiLower()))
+		sb.Append(#""><div class="route-head"><span class="badge "#)
+		sb.Append(mClass)
+		sb.Append(#"">"#)
+		sb.Append(EscapeHtmlText(r.method))
+		sb.Append(#"</span><span class="path">"#)
+		sb.Append(EscapeHtmlText(r.path))
+		sb.Append(#"</span><span class="pill">"#)
+		sb.Append(EscapeHtmlText(modName))
+		sb.Append("</span>")
+		if r.isPublic {
+			sb.Append(#"<span class="pill">public</span>"#)
+		} else {
+			sb.Append(#"<span class="pill">auth: "#)
+			sb.Append(EscapeHtmlText(if r.policyName.Len() > 0 {
+				r.policyName
+			} else {
+				"bearer/cookie"
+			}))
+			sb.Append("</span>")
+		}
+		if r.idempotent {
+			sb.Append(#"<span class="pill">Idempotency-Key</span>"#)
+		}
+		if r.deprecated {
+			sb.Append(#"<span class="pill pill-dep">DEPRECATED</span>"#)
+		}
+		sb.Append("</div>")
+		if r.summary.Len() > 0 {
+			sb.Append(#"<p class="muted" style="margin:.4rem 0 0">"#)
+			sb.Append(EscapeHtmlText(r.summary))
+			sb.Append("</p>")
+		}
+
+		// Collapsible Schemas & Examples
+		sb.Append("<details><summary>Schemas &amp; Examples</summary>")
+		if r.requestSchema.Len() > 0 {
+			sb.Append("<p><strong>Request Schema:</strong> <code>")
+			sb.Append(EscapeHtmlText(r.requestSchema))
+			sb.Append("</code></p>")
+			AppendSchemaTableHtml(sb, schemas, r.requestSchema)
+		}
+		if r.exampleRequestJson.Len() > 0 {
+			sb.Append("<p><strong>Example Request:</strong></p><pre>")
+			sb.Append(EscapeHtmlText(r.exampleRequestJson))
+			sb.Append("</pre>")
+		}
+		if r.responseSchema.Len() > 0 {
+			sb.Append("<p><strong>Response Schema:</strong> <code>")
+			sb.Append(EscapeHtmlText(r.responseSchema))
+			sb.Append("</code></p>")
+			AppendSchemaTableHtml(sb, schemas, r.responseSchema)
+		}
+		if r.exampleResponseJson.Len() > 0 {
+			sb.Append("<p><strong>Example Response:</strong></p><pre>")
+			sb.Append(EscapeHtmlText(r.exampleResponseJson))
+			sb.Append("</pre>")
+		}
+		if r.errorCodes.Len() > 0 {
+			sb.Append("<p><strong>Declared Error Codes:</strong> ")
+			var ei: I64 = 0
+			for ei < r.errorCodes.Len() {
+				if ei > 0 {
+					sb.Append(", ")
+				}
+				sb.Append("<code>")
+				sb.Append(EscapeHtmlText(r.errorCodes[ei]))
+				sb.Append("</code>")
+				ei += 1
+			}
+			sb.Append("</p>")
+		}
+		sb.Append("</details>")
+
+		// Built-in Try It Out debugger
+		sb.Append(#"<details><summary>Try It Out</summary><div class="try-box" data-method=""#)
+		sb.Append(EscapeHtmlText(r.method))
+		sb.Append(#"" data-path=""#)
+		sb.Append(EscapeHtmlText(r.path))
+		sb.Append(#""><label class="muted">Path</label><input class="try-path" value=""#)
+		sb.Append(EscapeHtmlText(r.path))
+		sb.Append(#"">"#)
+		if r.idempotent {
+			sb.Append(#"<label class="muted">Idempotency-Key</label><input class="try-idem" placeholder="optional-idempotency-key">"#)
+		}
+		if r.method == "POST" || r.method == "PUT" || r.method == "PATCH" {
+			sb.Append(#"<label class="muted">JSON Body</label><textarea class="try-body" rows="4">"#)
+			sb.Append(EscapeHtmlText(if r.exampleRequestJson.Len() > 0 {
+				r.exampleRequestJson
+			} else {
+				"{}"
+			}))
+			sb.Append("</textarea>")
+		}
+		sb.Append(#"<button class="btn try-send" type="button">Send Request</button><div class="try-problem hidden"></div><pre class="try-out hidden"></pre></div></details></article>"#)
+		ri += 1
+	}
+
+	// Registered Schemas section
+	if schemas.Len() > 0 {
+		sb.Append(#"<section class="route"><h2>Components &amp; Schemas</h2>"#)
+		var si: I64 = 0
+		for si < schemas.Len() {
+			let sc = schemas[si]
+			sb.Append("<details><summary>")
+			sb.Append(EscapeHtmlText(sc.name))
+			sb.Append("</summary>")
+			if sc.description.Len() > 0 {
+				sb.Append(#"<p class="muted">"#)
+				sb.Append(EscapeHtmlText(sc.description))
+				sb.Append("</p>")
+			}
+			AppendSchemaFieldsHtml(sb, sc.fields)
+			sb.Append("</details>")
+			si += 1
+		}
+		sb.Append("</section>")
+	}
+
+	// RFC 9457 ProblemDetail & Error Code Catalog
+	let effErrors = if errorCodes.Len() > 0 {
+		errorCodes
+	} else {
+		DefaultErrorCodes()
+	}
+	sb.Append(#"<section class="route"><h2>RFC 9457 ProblemDetail &amp; Error Codes</h2><p class="muted">All error responses return <code>application/problem+json</code> with <code>type</code>, <code>title</code>, <code>status</code>, <code>detail</code>, <code>instance</code>, <code>trace_id</code>, <code>code</code>, and <code>errors[]</code>.</p><table><thead><tr><th>HTTP</th><th>Code</th><th>Title</th><th>Description</th></tr></thead><tbody>"#)
+	var ci: I64 = 0
+	for ci < effErrors.Len() {
+		let ec = effErrors[ci]
+		sb.Append("<tr><td><code>")
+		sb.AppendI64(ec.httpStatus)
+		sb.Append("</code></td><td><code>")
+		sb.Append(EscapeHtmlText(ec.code))
+		sb.Append("</code></td><td>")
+		sb.Append(EscapeHtmlText(ec.title))
+		sb.Append("</td><td>")
+		sb.Append(EscapeHtmlText(ec.description))
+		sb.Append("</td></tr>")
+		ci += 1
+	}
+	sb.Append("</tbody></table></section></main></div>")
+	sb.Append(#"<script id="tram-openapi-data" type="application/json">"#)
+	sb.Append(safeSpecJson)
+	sb.Append("</script>")
+	sb.Append(#"<script nonce=""#)
+	sb.Append(safeNonce)
+	sb.Append(#"">const q=document.getElementById('docs-search');let activeMod='all';function filterRoutes(){const term=(q.value||'').trim().toLowerCase();document.querySelectorAll('.route[data-mod]').forEach(el=>{const okMod=activeMod==='all'||el.dataset.mod===activeMod;const okQ=!term||(el.dataset.search||'').includes(term);el.classList.toggle('hidden',!(okMod&&okQ));});}q.addEventListener('input',filterRoutes);document.querySelectorAll('.tag-btn').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('.tag-btn').forEach(b=>b.classList.remove('active'));btn.classList.add('active');activeMod=btn.dataset.mod;filterRoutes();}));document.querySelectorAll('.try-send').forEach(btn=>btn.addEventListener('click',async()=>{const box=btn.closest('.try-box');const method=box.dataset.method;const path=box.querySelector('.try-path').value;const out=box.querySelector('.try-out');const prob=box.querySelector('.try-problem');const hdrs={'Accept':'application/json'};const tok=document.getElementById('global-bearer').value.trim();if(tok)hdrs['Authorization']='Bearer '+tok;const idem=box.querySelector('.try-idem');if(idem&&idem.value.trim())hdrs['Idempotency-Key']=idem.value.trim();const opts={method,headers:hdrs};const bodyEl=box.querySelector('.try-body');if(bodyEl){hdrs['Content-Type']='application/json';opts.body=bodyEl.value;}out.classList.remove('hidden');prob.classList.add('hidden');out.textContent='Sending...';try{const t0=performance.now();const r=await fetch(path,opts);const ms=Math.round(performance.now()-t0);const txt=await r.text();let pretty=txt;try{const parsed=JSON.parse(txt);pretty=JSON.stringify(parsed,null,2);if(r.status>=400&&(parsed.title||parsed.code)){prob.classList.remove('hidden');prob.className='problem';prob.textContent='RFC 9457 ['+r.status+'] '+(parsed.code||'')+' — '+(parsed.title||'')+': '+(parsed.detail||'')+(parsed.trace_id?' (trace_id='+parsed.trace_id+')':'');}}catch(_){}out.textContent='HTTP '+r.status+' ('+ms+' ms)\n'+pretty;}catch(err){out.textContent='Network error: '+err;}}));</script></body></html>"#)
+	sb.Build()
+}
+
+fun AppendSchemaTableHtml(sb: StringBuilder, schemas: List[ApiSchemaSpec], schemaName: String) {
+	var i: I64 = 0
+	for i < schemas.Len() {
+		if schemas[i].name == schemaName {
+			AppendSchemaFieldsHtml(sb, schemas[i].fields)
+			return
+		}
+		i += 1
+	}
+}
+
+fun AppendSchemaFieldsHtml(sb: StringBuilder, fields: List[SchemaFieldSpec]) {
+	if fields.Len() == 0 {
+		return
+	}
+	sb.Append("<table><thead><tr><th>Field</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>")
+	var i: I64 = 0
+	for i < fields.Len() {
+		let f = fields[i]
+		sb.Append("<tr><td><code>")
+		sb.Append(EscapeHtmlText(f.name))
+		sb.Append("</code></td><td><code>")
+		sb.Append(EscapeHtmlText(f.fieldType))
+		if f.format.Len() > 0 {
+			sb.Append(" (")
+			sb.Append(EscapeHtmlText(f.format))
+			sb.AppendByte(b')')
+		}
+		sb.Append("</code></td><td>")
+		sb.Append(if f.required { "yes" } else { "no" })
+		sb.Append("</td><td>")
+		sb.Append(EscapeHtmlText(f.description))
+		sb.Append("</td></tr>")
+		i += 1
+	}
+	sb.Append("</tbody></table>")
+}
+
+fun StrListHas(xs: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < xs.Len() {
+		if xs[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}

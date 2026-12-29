@@ -1,17 +1,15 @@
 # tram
 
-面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` 的 AI-Native 无状态全栈 Web 框架，内置纵向切片、`@Embed` 滚动迁移、三态前端（`html | api | spa`）、零依赖 TypeScript SDK 生成器（`fetch | uni | taro`）以及按需裁剪的三级等保 / 国密 TLCP / 抗量子合规基座。
+面向 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` 的 AI-Native 无状态全栈 Web 框架，内置纵向切片、`@Embed` 滚动迁移、5 层纵深安全 `/_install` 安装向导、零 CDN `/_docs` 交互式 API 文档、`TRAM001`–`TRAM010` 静态护栏、三态前端（`html | api | spa`）、零依赖 TypeScript SDK 生成器（`fetch | uni | taro`）以及按需裁剪的三级等保 / 国密 TLCP / 抗量子合规基座。
 
 ## 核心能力
 
-- **零黑魔法显式架构**：全链路强类型错误（`-> T ! TramError`）、显式 `TramApp` 路由注册表与 `TRAM001` 写接口策略护栏、面向 AI 的 `IntrospectJson()` 与 OpenAPI 3.1.0 导出。
-- **RFC 9457 统一错误（`application/problem+json`）**：生产模式硬剥离 SQL 片段、内部表名、密钥、堆栈与内网 IP。
-- **外置 4 层配置与 `ValidateProd()` Fail-Fast**：内置安全默认 → 外置 `tram.toml` → `TRAM__*` 环境变量 → CLI 覆盖，严禁内嵌运行期配置（`TRAM006`），启动前拦截弱密钥、通配代理与不安全 Cookie。
-- **双轨无状态认证**：浏览器 `HttpOnly; Secure; SameSite` Cookie + `Sec-Fetch-Site`/CSRF；App/小程序 `Authorization: Bearer` + 哈希 Refresh 旋转与重放全族吊销；小程序 WS/SSE 一次性短效 `TicketStore`；Argon2id 口令策略与 5 次失败账号/IP 双维锁定。
-- **默认安全与合规基座**：默认拒绝 RBAC/ABAC + 三员分立互斥（`sysadmin`/`secadmin`/`auditor`）、`@TenantScoped` 防 IDOR、`@SoftDelete` 谓词、防篡改可验签 `AuditChain`、`magic-mime` 流式魔数上传安检、支持 `kid` 轮换与清零的 `StandardProfile`（AES-256-GCM + Ed25519 + BLAKE3/SHA-256）及 `HsmSigner`/`HsmKeyWrap` 硬件密码机槽位。
-- **生产基础设施**：全栈统一 RFC 9562 UUIDv7（`uuid.NewV7()`）、`RecordMeta` / `AppendOnlyMeta` 四方言 DDL（`src/model.lin`）、基于 `grove.log` 的四通道自动脱敏日志 `TramLogger`、多后端 `ObjectStorage` DIP（`local` / `s3` RustFS/MinIO/R2/OSS / `custom`，强制 UUIDv7 路径与短效签名下载）、`db.ConnectionPool` + L3 `@Embed` 滚动 `migrate` 桥接、N+1 计数拦截与脱敏慢 SQL、有界 W-TinyLFU 缓存、防 OOM 限流器、`IdempotencyStore`、事务发件箱 `TransactionalOutbox`（`_tram_outbox` / `_tram_outbox_dlq`）、Sans-IO `DispatchRequest`/`DispatchJson`、SSE 帧安全编码、`/healthz` / `/readyz` / `/metrics` / `/api/v1/meta/client` 与优雅停机排空。
-- **双模视图与跨端 SDK**：`SafeHtml`、基于 `grove.tmpl` 的布局继承（`extends`/`block`/`super()`/`include`/`slot()`）、Mobile-First 壳页面、`loom-ui` `/_admin` 管理台、SPA History Fallback、默认安全响应头及零依赖 TS SDK 生成（`fetchAdapter` / `uniAdapter` / `taroAdapter`）。
-- **渐进 `[features]` 裁剪**：`starter`（默认 0 Redis / 0 AI / 0 OTel / 0 CK）、`pro`、`gov-pqc` 编译期精准裁剪。
+- **5 层纵深安全 `/_install` 图形化安装向导**：同时支持 Mobile-First HTML 与 Sans-IO JSON 的 5 步向导（`GET /_install`、`POST /_install/{check,test-db,configure,migrate,finish}`）：CSPRNG 32-hex 一次性 Bootstrap Token（支持 `TRAM_INSTALL_TOKEN`、常数时间比对与 5 次失败锁定）；HMAC-SHA256 签名外置 `install.lock`（`InstallLockStore` DIP，锁定后永久硬返 `404` 熔断、篡改 fail-closed）；CSRF + 逐响应 CSPRNG CSP `nonce` + `HttpOnly; SameSite=Strict` 会话 Cookie；管理员强口令（`>=12` 位 + 弱口令拦截 + Argon2id + UUIDv7 + 可选等保三员引导）；安全写出外置 `tram.toml`（严守 `TRAM006`）；真实执行 `@Embed` 滚动 SQL 迁移（回显逐文件 SHA-256，报错绝不落盘锁文件）并写入创世审计日志。
+- **零 CDN `/_docs` 交互式 API 文档与 OpenAPI 3.1 `components.schemas`**：纯 Lin 交互式文档页，支持模块标签分组、HTTP 方法徽章、关键词实时搜索、可折叠入参/出参 Schema 与 JSON 示例、内置 "Try It Out" `fetch` 调试器（支持 Bearer 认证与 RFC 9457 错误卡片）及逐响应 CSPRNG CSP `nonce`。`dev`/`test`/`staging` 默认启用，**`prod` 模式默认硬返 `404`**，仅允许显式开启并强制管理员鉴权。
+- **零漂移内部文档生成（`tram docs gen [--check]`）**：第 10 个 CLI 命令，扫描 `app/modules/*/`、`db/migrations/*.up.sql` 与 `tram.toml` 确定性生成 4 份文档（含 Mermaid 依赖图的 `ARCHITECTURE.md`、`API_REFERENCE.md`、`DB_DICTIONARY.md`、`SECURITY_AND_AUDIT.md`），支持 CI `--check` 漂移检测。
+- **强迫症级静态护栏（`TRAM001`–`TRAM010`）**：`tram check --strict` 全覆盖写接口策略（`TRAM001`）、参数化 SQL（`TRAM002`）、跨模块隔离（`TRAM003`/`TRAM009`）、N+1 拦截（`TRAM004`）、8 项必过安全测试（`TRAM005`）、外置配置卫生（`TRAM006`）、严格分层（`TRAM007`）、模块 7+1 文件白名单与迁移配对正则（`TRAM008`）、禁止 Handler 裸返实体（`TRAM009`）及 `snake_case`/DTO/Policy/Repo/Service 命名与行数复杂度上限（`TRAM010`）。
+- **零黑魔法显式架构与 RFC 9457 统一错误**：全链路强类型错误（`-> T ! TramError`）、显式 `TramApp` 路由/Schema/错误码注册表、生产敏感信息自动剥离及面向 AI 的 `IntrospectJson()`。
+- **双轨无状态认证、合规基座与渐进裁剪**：浏览器 Cookie+CSRF / App & 小程序 Bearer+Refresh 旋转与重放吊销、短效单次 WS/SSE `TicketStore`、Argon2id + 5 次失败锁定、三员分立互斥、防篡改 `AuditChain`、`magic-mime` 流式上传安检、`loom-ui` `/_admin` 运维门户（联动 `/_docs`、`/openapi.json`、迁移、拓扑与 `install.lock` 状态卡片）及 `starter` / `pro` / `gov-pqc` 精准裁剪。
 
 ## 许可证
 

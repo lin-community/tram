@@ -15,12 +15,14 @@
 //! - `outbox`: `JobQueue` DIP + `TransactionalOutbox` (`_tram_outbox` / `_tram_outbox_dlq`, exponential backoff, drain)
 //! - `upload`: `ObjectStorage` DIP, `LocalObjectStorage`, `S3StorageConfig` (RustFS/MinIO/S3/R2/OSS), `StorageRegistry`, `magic-mime` validation, forced UUIDv7 keys, signed download URLs
 //! - `view`: `SafeHtml`, `ViewEngine`, `grove.tmpl` extends/block/super/include/slot, Mobile-First HTML, `loom-ui` `/_admin`, SPA fallback
-//! - `http_app`: explicit `TramApp`, Sans-IO `DispatchRequest`/`DispatchJson`, `TRAM001` guardrail, cursor pagination, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, SSE, graceful shutdown
+//! - `http_app`: explicit `TramApp`, Sans-IO `DispatchRequest`/`DispatchJson`, `TRAM001` guardrail, cursor pagination, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/_docs`, `/_install`, SSE, graceful shutdown
+//! - `install_wizard`: 5-layer hardened `/_install` graphical + JSON installation wizard with CSPRNG bootstrap token, signed `install.lock` permanent `404` fuse, `@Embed` rolling SQL migrations, and external `tram.toml` generation
+//! - `api_docs`: zero-CDN pure-Lin interactive `/_docs` UI with CSPRNG CSP nonce, OpenAPI 3.1 `components.schemas`, and prod-default `404` admin guard
 //! - `sdk_gen`: zero-dependency TypeScript SDK generator (`fetch` / `uni` / `taro` adapters)
 //! - `traits_ext`: `McpToolAdapter`, `KnowledgeStore`, `AiProvider` DIP traits
 
 /// Semantic version of the `tram` framework library aligned with `lin.toml`.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.2.0"
 
 /// Returns the semantic version string of `tram`.
 pub fun Version() -> String {

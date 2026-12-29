@@ -204,16 +204,45 @@ fun EmitVerticalSliceFiles(
 		"\t\t.Ok(meta)\n\t}\n}\n"
 	try WriteFileChecked(projectDir, modDir + "/service.lin", serviceSrc)
 
-	// 6. handler.lin (STRICT TRAM007: NEVER imports `db` or `repo`!)
+	// 6. handler.lin (STRICT TRAM007/TRAM009/TRAM010: calls service only, returns DTOs only, registers OpenAPI schemas!)
+	let reqSchemaFieldsSb = StringBuilder.WithCapacity(256)
+	var fi: I64 = 0
+	for fi < fields.Len() {
+		let f = fields[fi]
+		let oaType = if f.linType == "I64" {
+			"integer"
+		} else if f.linType == "F64" {
+			"number"
+		} else if f.linType == "Bool" {
+			"boolean"
+		} else {
+			"string"
+		}
+		reqSchemaFieldsSb.Append("\t\t\ttram.SchemaFieldSpec{ name: \"" + f.colName + #""; fieldType: ""# + oaType + "\" },\n")
+		fi += 1
+	}
+	let reqFieldsCode = reqSchemaFieldsSb.Build()
 	let handlerSrc = "//! HTTP edge handler for `" + modName +
-		"` (strict TRAM007: calls service only, returns DTOs only).\n\n" + "import tram\n\n" +
-		"pub fun RouteMetas() -> List[tram.RouteMeta] {\n" + "\t[\n" +
+		"` (strict TRAM007/TRAM009: calls service only, returns DTOs only).\n\n" +
+		"import tram\n\n" + "pub fun RouteMetas() -> List[tram.RouteMeta] {\n" + "\t[\n" +
 		"\t\ttram.RouteMeta{ method: \"GET\"; path: \"/api/v1/" + modName + #""; moduleName: ""# +
 		modName + #""; handlerName: ""# + modName + #".List"; policyName: ""# + entity +
-		#"Policy.CanRead"; summary: "List "# + modName + "\" },\n" +
-		"\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/" + modName + #""; moduleName: ""# +
-		modName + #""; handlerName: ""# + modName + #".Create"; policyName: ""# + entity +
-		#"Policy.CanCreate"; summary: "Create "# + entity + "\"; idempotent: true },\n" + "\t]\n}\n"
+		#"Policy.CanRead"; summary: "List "# + modName + #"" ; responseSchema: ""# + entity +
+		#"Resp" },\#n"# + "\t\ttram.RouteMeta{ method: \"POST\"; path: \"/api/v1/" + modName +
+		#""; moduleName: ""# + modName + #""; handlerName: ""# + modName +
+		#".Create"; policyName: ""# + entity + #"Policy.CanCreate"; summary: "Create "# + entity +
+		#"" ; idempotent: true; requestSchema: "Create"# + entity + #"Req"; responseSchema: ""# +
+		entity + #"Resp" },\#n"# + "\t]\n}\n\n" +
+		"pub fun RegisterModuleSchemas(app: tram.TramApp) -> Unit ! tram.TramError {\n" +
+		"\ttry app.RegisterSchema(tram.ApiSchemaSpec{\n" + "\t\tname: \"Create" + entity +
+		"Req\"\n" + "\t\tdescription: \"Create request DTO for " + modName + "\"\n" +
+		"\t\tfields: [\n" + reqFieldsCode + "\t\t]\n\t})\n" +
+		"\ttry app.RegisterSchema(tram.ApiSchemaSpec{\n" + "\t\tname: \"" + entity + "Resp\"\n" +
+		"\t\tdescription: \"Response DTO for " + modName + "\"\n" + "\t\tfields: [\n" +
+		"\t\t\ttram.SchemaFieldSpec{ name: \"id\"; fieldType: \"string\"; format: \"uuid\" },\n" +
+		"\t\t\ttram.SchemaFieldSpec{ name: \"tenant_id\"; fieldType: \"string\" },\n" +
+		"\t\t\ttram.SchemaFieldSpec{ name: \"version\"; fieldType: \"integer\" },\n" +
+		reqFieldsCode + "\t\t]\n\t})\n\t.Ok(.())\n}\n"
 	try WriteFileChecked(projectDir, modDir + "/handler.lin", handlerSrc)
 
 	// 7. jobs.lin

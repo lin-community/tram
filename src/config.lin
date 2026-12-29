@@ -8,6 +8,7 @@ import std.strings
 pub enum AppEnv {
 	Dev
 	Test
+	Staging
 	Prod
 }
 
@@ -20,6 +21,7 @@ def AppEnv: Eq, ToString {
 		match self {
 			.Dev => "dev"
 			.Test => "test"
+			.Staging => "staging"
 			.Prod => "prod"
 		}
 	}
@@ -33,6 +35,9 @@ def AppEnv {
 		}
 		if v == "test" {
 			return .Ok(.Test)
+		}
+		if v == "staging" || v == "stage" {
+			return .Ok(.Staging)
 		}
 		if v == "prod" || v == "production" {
 			return .Ok(.Prod)
@@ -186,6 +191,8 @@ pub struct TramConfig {
 	pub shutdownTimeoutSec: I64 = 30
 	pub auditRetentionDays: I64 = 180
 	pub storeBackend: String = "memory"
+	pub apiDocsEnabledInProd: Bool = false
+	pub apiDocsRequireAdmin: Bool = true
 	pub configSourcePath: String = ""
 	pub embeddedConfigDetected: Bool = false
 }
@@ -231,6 +238,8 @@ def TramConfig {
 		b = try MapConfigErr(b.AddDefaultI64("server.shutdown_timeout_sec", 30))
 		b = try MapConfigErr(b.AddDefaultI64("audit.retention_days", 180))
 		b = try MapConfigErr(b.AddDefaultStr("store.backend", "memory"))
+		b = try MapConfigErr(b.AddDefaultBool("docs.enabled_in_prod", false))
+		b = try MapConfigErr(b.AddDefaultBool("docs.require_admin", true))
 
 		if let .Some(src) = tomlSrc {
 			if src.Trim().Len() > 0 {
@@ -275,6 +284,8 @@ def TramConfig {
 		let slowQueryMs = ParseConfigI64(cfg, "database.slow_query_ms", 200)
 		let shutdownSec = ParseConfigI64(cfg, "server.shutdown_timeout_sec", 30)
 		let auditDays = ParseConfigI64(cfg, "audit.retention_days", 180)
+		let apiDocsEnabledInProd = ParseConfigBool(cfg, "docs.enabled_in_prod", false)
+		let apiDocsRequireAdmin = ParseConfigBool(cfg, "docs.require_admin", true)
 
 		let proxies = SplitCsvTrimmed(cfg.GetStringOr("security.trusted_proxies", "127.0.0.1/32,::1/128"))
 		let origins = SplitCsvTrimmed(cfg.GetStringOr("security.allowed_origins", ""))
@@ -304,6 +315,8 @@ def TramConfig {
 			shutdownTimeoutSec: shutdownSec
 			auditRetentionDays: auditDays
 			storeBackend: cfg.GetStringOr("store.backend", "memory")
+			apiDocsEnabledInProd: apiDocsEnabledInProd
+			apiDocsRequireAdmin: apiDocsRequireAdmin
 		})
 	}
 

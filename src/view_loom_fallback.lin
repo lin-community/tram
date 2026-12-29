@@ -2,7 +2,45 @@
 
 @file:When(!BuildTarget.Feature("views-loom"))
 
+import std.strings
+
+/// Live operational status surfaced on the `/_admin` portal linking `/_docs`, `/openapi.json`, migrations, topology, and `install.lock`.
+pub struct AdminPortalStatus {
+	pub installLockStatus: String = "locked"
+	pub migrationStatus: String = "up-to-date"
+	pub modules: List[String] = []
+	pub routeCount: I64 = 0
+	pub docsUrl: String = "/_docs"
+	pub openApiUrl: String = "/openapi.json"
+}
+
 /// Renders a safe escaped `/_admin` shell page when `views-loom` is disabled.
 pub fun RenderPlainAdminPage(pageTitle: String, bodyHtml: SafeHtml) -> SafeHtml {
 	RenderMobileShellHtml(pageTitle, bodyHtml, true)
+}
+
+/// Renders a plain escaped `/_admin` operations portal with `/_docs`, `/openapi.json`, migration, topology, and `install.lock` cards.
+pub fun RenderPlainAdminPortal(pageTitle: String, status: AdminPortalStatus, note: String) -> SafeHtml {
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append(#"<nav class="admin-nav"><a href=""#)
+	sb.Append(EscapeHtmlText(status.docsUrl))
+	sb.Append(#"">Interactive API Docs</a> | <a href=""#)
+	sb.Append(EscapeHtmlText(status.openApiUrl))
+	sb.Append(#"">OpenAPI 3.1 Spec</a></nav><section class="admin-grid">"#)
+	sb.Append("<p><strong>install.lock:</strong> ")
+	sb.Append(EscapeHtmlText(status.installLockStatus))
+	sb.Append("</p><p><strong>Migrations:</strong> ")
+	sb.Append(EscapeHtmlText(status.migrationStatus))
+	sb.Append("</p><p><strong>Modules:</strong> ")
+	sb.AppendI64(status.modules.Len())
+	sb.Append(" (")
+	sb.AppendI64(status.routeCount)
+	sb.Append(" routes)</p>")
+	if note.Len() > 0 {
+		sb.Append("<p>")
+		sb.Append(EscapeHtmlText(note))
+		sb.Append("</p>")
+	}
+	sb.Append("</section>")
+	RenderMobileShellHtml(pageTitle, SafeHtml{ raw: sb.Build() }, true)
 }

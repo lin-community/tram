@@ -1,0 +1,959 @@
+//! 10th CLI command: `tram docs gen [dir] [--out docs/generated] [--check]`.
+//!
+//! Deterministically scans `app/modules/*/`, `db/migrations/*.up.sql`, and `tram.toml` / `tram.example.toml`
+//! to generate 4 zero-drift internal Markdown documents:
+//! - `ARCHITECTURE.md` (with Mermaid module dependency graph)
+//! - `API_REFERENCE.md` (endpoints, DTO schemas, RFC 9457 ProblemDetail catalog)
+//! - `DB_DICTIONARY.md` (parsed CREATE TABLE columns, types, defaults, indexes, foreign keys)
+//! - `SECURITY_AND_AUDIT.md` (guardrails, auth/audit settings, policy matrix, security tests)
+
+import migrate
+import std.fs
+import std.strings
+import tram
+
+struct DocStructField {
+	name: String
+	typ: String
+}
+
+struct DocStructDef {
+	name: String
+	fields: List[DocStructField]
+}
+
+struct DocRouteDef {
+	method: String
+	path: String
+	handler: String
+	policy: String
+	summary: String
+	idempotent: Bool
+	reqSchema: String
+	respSchema: String
+}
+
+struct DocModuleInfo {
+	name: String
+	entity: String
+	files: List[String]
+	dtos: List[DocStructDef]
+	routes: List[DocRouteDef]
+	policies: List[String]
+	serviceDeps: List[String]
+	securityTestCount: I64
+}
+
+struct DocSqlColumn {
+	name: String
+	sqlType: String
+	nullable: String
+	defaultVal: String
+	constraints: String
+}
+
+struct DocSqlTable {
+	name: String
+	columns: List[DocSqlColumn]
+	indexes: List[String]
+	foreignKeys: List[String]
+}
+
+/// Executes `tram docs gen [dir] [--out docs/generated] [--check]`.
+fun CmdDocs(args: List[String]) -> I64 {
+	if args.Len() < 3 || args[2] != "gen" {
+		Println("Usage: tram docs gen [dir] [--out docs/generated] [--check]")
+		return 2
+	}
+	let dir = FirstPositional(args, 3, ".")
+	let outRel = GetFlagValue(args, "--out", "docs/generated").Trim()
+	let checkOnly = HasFlag(args, "--check")
+	let outDir = if outRel.StartsWith("/") {
+		outRel
+	} else {
+		JoinPath(dir, outRel)
+	}
+
+	let appName = DetectAppName(dir)
+	let cfgSource = DetectConfigSource(dir)
+	let cfgText = match fs.ReadText(JoinPath(dir, cfgSource)) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	let preset = DetectPresetName(dir)
+	let uiMode = ExtractTomlStr(cfgText, "mode", "html")
+	let dbDriver = ExtractTomlStr(cfgText, "driver", "lindb")
+	let cryptoProfile = ExtractTomlStr(cfgText, "profile", "standard")
+
+	let modules = ScanModulesForDocs(dir)
+	let dialect = DetectDialect(dir)
+	let migDir = JoinPath(dir, "db/migrations")
+	let migrations: List[migrate.Migration] = if fs.IsDir(migDir) {
+		match migrate.LoadFromDir(migDir, dialect) {
+			.Ok(ms) => ms
+			.Err(_) => []
+		}
+	} else {
+		[]
+	}
+	let tables = ParseMigrationsToDictionary(migrations)
+
+	let archMd = RenderArchitectureMd(appName, preset, uiMode, dbDriver, cryptoProfile, cfgSource, modules)
+	let apiMd = RenderApiReferenceMd(appName, modules)
+	let dbMd = RenderDbDictionaryMd(appName, dialect.ToString(), migDir, migrations, tables)
+	let secMd = RenderSecurityAuditMd(appName, cfgSource, cfgText, modules)
+
+	let docNames: List[String] = [
+		"ARCHITECTURE.md", "API_REFERENCE.md", "DB_DICTIONARY.md", "SECURITY_AND_AUDIT.md",
+	]
+	let docBodies: List[String] = [archMd, apiMd, dbMd, secMd]
+
+	if checkOnly {
+		var driftCount: I64 = 0
+		var i: I64 = 0
+		for i < docNames.Len() {
+			let full = JoinPath(outDir, docNames[i])
+			match fs.ReadText(full) {
+				.Err(_) => {
+					Println("tram docs gen --check: DRIFT missing file " + full)
+					driftCount += 1
+				}
+				.Ok(existing) => {
+					if existing != docBodies[i] {
+						Println("tram docs gen --check: DRIFT content mismatch in " + full)
+						driftCount += 1
+					}
+				}
+			}
+			i += 1
+		}
+		if driftCount > 0 {
+			Println("tram docs gen --check: FAILED (" + driftCount.ToString() +
+				" drifted/missing doc(s)); re-run `tram docs gen`")
+			return 2
+		}
+		Println("tram docs gen --check: PASS (4/4 generated docs up-to-date in " + outDir + ")")
+		return 0
+	}
+
+	var wi: I64 = 0
+	for wi < docNames.Len() {
+		if let .Err(e) = WriteFileChecked(outDir, docNames[wi], docBodies[wi]) {
+			Println("tram docs gen: " + e)
+			return 1
+		}
+		wi += 1
+	}
+	Println("Generated 4 deterministic internal docs in " + outDir +
+		"/ (ARCHITECTURE.md, API_REFERENCE.md, DB_DICTIONARY.md, SECURITY_AND_AUDIT.md)")
+	0
+}
+
+fun DetectConfigSource(dir: String) -> String {
+	if fs.Exists(JoinPath(dir, "tram.toml")) {
+		return "tram.toml"
+	}
+	"tram.example.toml"
+}
+
+fun DetectPresetName(dir: String) -> String {
+	if let .Ok(lt) = fs.ReadText(JoinPath(dir, "lin.toml")) {
+		if lt.Contains(#""gov-pqc""#) {
+			return "gov-pqc"
+		}
+		if lt.Contains(#""pro""#) {
+			return "pro"
+		}
+	}
+	"starter"
+}
+
+fun ExtractTomlStr(src: String, key: String, fallback: String) -> String {
+	let prefix = key + " = \""
+	let lines = src.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.StartsWith(prefix) && t.EndsWith("\"") && t.Len() > prefix.Len() + 1 {
+			return t.Slice(prefix.Len(), t.Len() - 1)
+		}
+		i += 1
+	}
+	fallback
+}
+
+fun ExtractTomlRaw(src: String, key: String, fallback: String) -> String {
+	let prefix = key + " = "
+	let lines = src.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.StartsWith(prefix) {
+			return t.Slice(prefix.Len(), t.Len()).Trim()
+		}
+		i += 1
+	}
+	fallback
+}
+
+fun ScanModulesForDocs(dir: String) -> List[DocModuleInfo] {
+	let out: List[DocModuleInfo] = []
+	let modRoot = JoinPath(dir, "app/modules")
+	if !fs.IsDir(modRoot) {
+		return out
+	}
+	let entries = match fs.ListEntries(modRoot) {
+		.Ok(es) => es
+		.Err(_) => return out
+	}
+	SortStrings(entries)
+
+	var i: I64 = 0
+	for i < entries.Len() {
+		let m = entries[i]
+		let mDir = JoinPath(modRoot, m)
+		if fs.IsDir(mDir) && IsLowerSnakeCase(m) {
+			let files: List[String] = match fs.ListEntries(mDir) {
+				.Ok(fsList) => fsList
+				.Err(_) => []
+			}
+			SortStrings(files)
+			let schemaSrc = match fs.ReadText(JoinPath(mDir, "schema.lin")) {
+				.Ok(s) => s
+				.Err(_) => ""
+			}
+			let handlerSrc = match fs.ReadText(JoinPath(mDir, "handler.lin")) {
+				.Ok(s) => s
+				.Err(_) => ""
+			}
+			let policySrc = match fs.ReadText(JoinPath(mDir, "policy.lin")) {
+				.Ok(s) => s
+				.Err(_) => ""
+			}
+			let serviceSrc = match fs.ReadText(JoinPath(mDir, "service.lin")) {
+				.Ok(s) => s
+				.Err(_) => ""
+			}
+			let entity = ToEntityCamel(m)
+			let dtos = ParsePubStructs(schemaSrc)
+			let routes = ParseRoutesFromHandler(handlerSrc, m, entity)
+			let policies = ParsePolicyFunctions(policySrc)
+			let deps = DetectServiceDeps(serviceSrc, m, entries)
+			let secCount = CountMandatorySecurityTests(JoinPath(mDir, m + "_test.lin"))
+			out.Push(DocModuleInfo{
+				name: m
+				entity: entity
+				files: files
+				dtos: dtos
+				routes: routes
+				policies: policies
+				serviceDeps: deps
+				securityTestCount: secCount
+			})
+		}
+		i += 1
+	}
+	out
+}
+
+fun ParsePubStructs(src: String) -> List[DocStructDef] {
+	let out: List[DocStructDef] = []
+	let lines = src.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.StartsWith("pub struct ") && t.EndsWith("{") {
+			let rest = t.Slice(11, t.Len() - 1).Trim()
+			let name = FirstIdentToken(rest)
+			let fields: List[DocStructField] = []
+			i += 1
+			for i < lines.Len() {
+				let fl = lines[i].Trim()
+				if fl == "}" {
+					break
+				}
+				if fl.StartsWith("pub ") && fl.Contains(":") && !fl.StartsWith("pub fun") {
+					let body = fl.Slice(4, fl.Len()).Trim()
+					let colon = FindCharIndex(body, b':')
+					if colon > 0 {
+						let fName = body.Slice(0, colon).Trim()
+						var fType = body.Slice(colon + 1, body.Len()).Trim()
+						let eq = FindCharIndex(fType, b'=')
+						if eq > 0 {
+							fType = fType.Slice(0, eq).Trim()
+						}
+						fields.Push(DocStructField{ name: fName; typ: fType })
+					}
+				}
+				i += 1
+			}
+			if name.Len() > 0 {
+				out.Push(DocStructDef{ name: name; fields: fields })
+			}
+		}
+		i += 1
+	}
+	out
+}
+
+fun ParseRoutesFromHandler(src: String, modName: String, entity: String) -> List[DocRouteDef] {
+	let out: List[DocRouteDef] = []
+	let lines = src.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.Contains("RouteMeta{") {
+			let method = ExtractQuotedField(t, "method:")
+			let path = ExtractQuotedField(t, "path:")
+			let handler = ExtractQuotedField(t, "handlerName:")
+			let policy = ExtractQuotedField(t, "policyName:")
+			let summary = ExtractQuotedField(t, "summary:")
+			let reqSchema = ExtractQuotedField(t, "requestSchema:")
+			let respSchema = ExtractQuotedField(t, "responseSchema:")
+			let idem = t.Contains("idempotent: true")
+			if method.Len() > 0 && path.Len() > 0 {
+				out.Push(DocRouteDef{
+					method: method
+					path: path
+					handler: handler
+					policy: policy
+					summary: summary
+					idempotent: idem
+					reqSchema: reqSchema
+					respSchema: respSchema
+				})
+			}
+		}
+		i += 1
+	}
+	if out.Len() == 0 {
+		out.Push(DocRouteDef{
+			method: "GET"
+			path: "/api/v1/" + modName
+			handler: modName + ".List"
+			policy: entity + "Policy.CanRead"
+			summary: "List " + modName
+			idempotent: false
+			reqSchema: ""
+			respSchema: entity + "Resp"
+		})
+		out.Push(DocRouteDef{
+			method: "POST"
+			path: "/api/v1/" + modName
+			handler: modName + ".Create"
+			policy: entity + "Policy.CanCreate"
+			summary: "Create " + entity
+			idempotent: true
+			reqSchema: "Create" + entity + "Req"
+			respSchema: entity + "Resp"
+		})
+	}
+	out
+}
+
+fun ExtractQuotedField(line: String, key: String) -> String {
+	let idx = FindSubstrCli(line, key, 0)
+	if idx < 0 {
+		return ""
+	}
+	let q1 = FindSubstrCli(line, "\"", idx + key.Len())
+	if q1 < 0 {
+		return ""
+	}
+	let q2 = FindSubstrCli(line, "\"", q1 + 1)
+	if q2 <= q1 {
+		return ""
+	}
+	line.Slice(q1 + 1, q2)
+}
+
+fun ParsePolicyFunctions(src: String) -> List[String] {
+	let out: List[String] = []
+	let lines = src.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.StartsWith("pub fun ") {
+			let rest = t.Slice(8, t.Len()).Trim()
+			let fnName = FirstIdentToken(rest)
+			if fnName.Len() > 0 && fnName != "New" {
+				out.Push(fnName)
+			}
+		}
+		i += 1
+	}
+	SortStrings(out)
+	out
+}
+
+fun DetectServiceDeps(src: String, selfMod: String, allMods: List[String]) -> List[String] {
+	let deps: List[String] = []
+	var i: I64 = 0
+	for i < allMods.Len() {
+		let other = allMods[i]
+		if other != selfMod && IsLowerSnakeCase(other) {
+			let otherSvc = ToEntityCamel(other) + "Service"
+			if src.Contains(otherSvc) {
+				deps.Push(other)
+			}
+		}
+		i += 1
+	}
+	SortStrings(deps)
+	deps
+}
+
+fun ParseMigrationsToDictionary(migrations: List[migrate.Migration]) -> List[DocSqlTable] {
+	let tables: List[DocSqlTable] = []
+	let tblIdx = Map[String, I64].New()
+	var mi: I64 = 0
+	for mi < migrations.Len() {
+		let sql = migrations[mi].upSql
+		let stmts = sql.Split(";")
+		var si: I64 = 0
+		for si < stmts.Len() {
+			let st = stmts[si].Trim()
+			if st.Len() == 0 {
+				si += 1
+				continue
+			}
+			let upper = st.ToAsciiUpper()
+			if upper.StartsWith("CREATE TABLE") {
+				let parsedOpt = ParseCreateTableStmt(st)
+				if let .Some(tbl) = parsedOpt {
+					if let .Some(existingPos) = tblIdx.Get(tbl.name) {
+						// Merge columns if altered/redefined.
+						var ci: I64 = 0
+						for ci < tbl.columns.Len() {
+							tables[existingPos].columns.Push(tbl.columns[ci])
+							ci += 1
+						}
+					} else {
+						tblIdx.Set(tbl.name, tables.Len())
+						tables.Push(tbl)
+					}
+				}
+			} else if upper.StartsWith("CREATE UNIQUE INDEX") || upper.StartsWith("CREATE INDEX") {
+				let idxInfo = ParseCreateIndexStmt(st)
+				if idxInfo.0.Len() > 0 {
+					if let .Some(pos) = tblIdx.Get(idxInfo.0) {
+						tables[pos].indexes.Push(idxInfo.1)
+					}
+				}
+			}
+			si += 1
+		}
+		mi += 1
+	}
+	tables
+}
+
+fun ParseCreateTableStmt(stmt: String) -> ?DocSqlTable {
+	let openParen = FindCharIndex(stmt, b'(')
+	let closeParen = LastCharIndex(stmt, b')')
+	if openParen <= 0 || closeParen <= openParen {
+		return .None
+	}
+	let head = stmt.Slice(0, openParen).Trim()
+	let headTokens = SplitWhitespaceTokens(head)
+	if headTokens.Len() == 0 {
+		return .None
+	}
+	let tableName = StripSqlIdentQuotes(headTokens[headTokens.Len() - 1])
+	let body = stmt.Slice(openParen + 1, closeParen)
+	let rawLines = body.Split("\n")
+	let cols: List[DocSqlColumn] = []
+	let fks: List[String] = []
+	var i: I64 = 0
+	for i < rawLines.Len() {
+		var line = rawLines[i].Trim()
+		if line.Len() == 0 || line.StartsWith("--") {
+			i += 1
+			continue
+		}
+		if line.EndsWith(",") {
+			line = line.Slice(0, line.Len() - 1).Trim()
+		}
+		let upper = line.ToAsciiUpper()
+		if upper.StartsWith("PRIMARY KEY") || upper.StartsWith("UNIQUE") ||
+				upper.StartsWith("CONSTRAINT") || upper.StartsWith("FOREIGN KEY") {
+			if upper.Contains("FOREIGN KEY") || upper.Contains("REFERENCES") {
+				fks.Push(line)
+			}
+			i += 1
+			continue
+		}
+		let toks = SplitWhitespaceTokens(line)
+		if toks.Len() >= 2 {
+			let colName = StripSqlIdentQuotes(toks[0])
+			var colType = toks[1]
+			if toks.Len() >= 3 && (toks[1].ToAsciiUpper() == "DOUBLE" && toks[2].ToAsciiUpper() == "PRECISION") {
+				colType = "DOUBLE PRECISION"
+			}
+			let nullable = if upper.Contains("NOT NULL") {
+				"NO"
+			} else {
+				"YES"
+			}
+			let defVal = ExtractSqlDefault(line)
+			let cSb = StringBuilder.WithCapacity(64)
+			if upper.Contains("PRIMARY KEY") {
+				cSb.Append("PK")
+			}
+			if upper.Contains("UNIQUE") {
+				if cSb.Len() > 0 {
+					cSb.Append(", ")
+				}
+				cSb.Append("UNIQUE")
+			}
+			let refIdx = FindSubstrCli(upper, "REFERENCES ", 0)
+			if refIdx >= 0 {
+				let refText = line.Slice(refIdx, line.Len()).Trim()
+				if cSb.Len() > 0 {
+					cSb.Append(", ")
+				}
+				cSb.Append(refText)
+				fks.Push(colName + " -> " + refText)
+			}
+			cols.Push(DocSqlColumn{
+				name: colName
+				sqlType: colType
+				nullable: nullable
+				defaultVal: defVal
+				constraints: if cSb.Len() > 0 { cSb.Build() } else { "-" }
+			})
+		}
+		i += 1
+	}
+	.Some(DocSqlTable{
+		name: tableName
+		columns: cols
+		indexes: []
+		foreignKeys: fks
+	})
+}
+
+fun ParseCreateIndexStmt(stmt: String) -> struct(String, String) {
+	let upper = stmt.ToAsciiUpper()
+	let onIdx = FindSubstrCli(upper, " ON ", 0)
+	if onIdx < 0 {
+		return .("", "")
+	}
+	let afterOn = stmt.Slice(onIdx + 4, stmt.Len()).Trim()
+	let paren = FindCharIndex(afterOn, b'(')
+	if paren <= 0 {
+		return .("", "")
+	}
+	let tbl = StripSqlIdentQuotes(afterOn.Slice(0, paren).Trim())
+	let normalized = CollapseSpaces(stmt)
+	.(tbl, normalized)
+}
+
+fun ExtractSqlDefault(line: String) -> String {
+	let upper = line.ToAsciiUpper()
+	let idx = FindSubstrCli(upper, " DEFAULT ", 0)
+	if idx < 0 {
+		return "-"
+	}
+	let rest = line.Slice(idx + 9, line.Len()).Trim()
+	let toks = SplitWhitespaceTokens(rest)
+	if toks.Len() == 0 {
+		return "-"
+	}
+	toks[0]
+}
+
+fun RenderArchitectureMd(
+	appName: String,
+	preset: String,
+	uiMode: String,
+	dbDriver: String,
+	cryptoProfile: String,
+	cfgSource: String,
+	modules: List[DocModuleInfo],
+) -> String {
+	let sb = StringBuilder.WithCapacity(2048)
+	sb.Append("# Architecture — ")
+	sb.Append(appName)
+	sb.Append("\n\n")
+	sb.Append("> Generated deterministically by `tram docs gen` (tram v")
+	sb.Append(tram.VERSION)
+	sb.Append("). Do not hand-edit; re-run `tram docs gen` after structural changes.\n\n")
+	sb.Append("## Runtime Profile\n\n")
+	sb.Append("| Dimension | Value |\n| --- | --- |\n")
+	sb.Append("| Application | `" + appName + "` |\n")
+	sb.Append("| Preset | `" + preset + "` |\n")
+	sb.Append("| UI Mode | `" + uiMode + "` |\n")
+	sb.Append("| Database Driver | `" + dbDriver + "` |\n")
+	sb.Append("| Crypto Profile | `" + cryptoProfile + "` |\n")
+	sb.Append("| External Config Source | `" + cfgSource + "` (`TRAM006` external-only) |\n\n")
+
+	sb.Append("## Vertical-Slice Module Topology\n\n")
+	sb.Append("""
+		| Module | Entity | Files | Routes | Security Tests |
+		| --- | --- | --- | --- | --- |
+
+		""")
+	var i: I64 = 0
+	for i < modules.Len() {
+		let m = modules[i]
+		sb.Append("| `" + m.name + "` | `" + m.entity + "` | " + m.files.Len().ToString() + " | " +
+			m.routes.Len().ToString() + " | " + m.securityTestCount.ToString() + "/8 |\n")
+		i += 1
+	}
+
+	sb.Append("\n## Module Dependency Graph\n\n```mermaid\nflowchart TD\n")
+	sb.Append(#"    HTTP["HTTP Edge (TramApp)"]\#n"#)
+	sb.Append("    DB[(\"Database (" + dbDriver + ")\")]\n")
+	var j: I64 = 0
+	for j < modules.Len() {
+		let m = modules[j]
+		let hId = m.name + "_handler"
+		let pId = m.name + "_policy"
+		let sId = m.name + "_service"
+		let rId = m.name + "_repo"
+		sb.Append("    HTTP --> " + hId + "[\"" + m.name + "/handler.lin\"]\n")
+		sb.Append("    " + hId + " --> " + pId + "[\"" + m.name + "/policy.lin\"]\n")
+		sb.Append("    " + hId + " --> " + sId + "[\"" + m.name + "/service.lin\"]\n")
+		sb.Append("    " + sId + " --> " + rId + "[\"" + m.name + "/repo.lin\"]\n")
+		sb.Append("    " + rId + " --> DB\n")
+		var di: I64 = 0
+		for di < m.serviceDeps.Len() {
+			sb.Append("    " + sId + " -.-> " + m.serviceDeps[di] + "_service\n")
+			di += 1
+		}
+		j += 1
+	}
+	sb.Append("```\n")
+	sb.Build()
+}
+
+fun RenderApiReferenceMd(appName: String, modules: List[DocModuleInfo]) -> String {
+	let sb = StringBuilder.WithCapacity(2048)
+	sb.Append("# API Reference — ")
+	sb.Append(appName)
+	sb.Append("""
+
+
+		> Generated deterministically by `tram docs gen`. Live OpenAPI 3.1 JSON is served at `/openapi.json` and interactive UI at `/_docs`.
+
+
+		""")
+	sb.Append("## Built-in Operational Endpoints\n\n")
+	sb.Append("| Method | Path | Access | Description |\n| --- | --- | --- | --- |\n")
+	sb.Append(#"| `GET` | `/healthz` | Public | Liveness probe (`{"status":"ok"}`) |\#n"#)
+	sb.Append("| `GET` | `/readyz` | Public | Readiness probe (`200` Ready / `503` Draining) |\n")
+	sb.Append("| `GET` | `/metrics` | Internal | Prometheus text exposition metrics |\n")
+	sb.Append("| `GET` | `/openapi.json` | Dev/Auth | OpenAPI 3.1.0 specification with `components.schemas` |\n")
+	sb.Append("| `GET` | `/_docs` | Dev/Admin | Zero-CDN interactive API docs (`prod` default `404`) |\n")
+	sb.Append("""
+		| `GET/POST` | `/_install/*` | One-Time | 5-layer setup wizard (permanent `404` after `install.lock`) |
+
+
+		""")
+
+	sb.Append("## Module Endpoints\n\n")
+	var i: I64 = 0
+	for i < modules.Len() {
+		let m = modules[i]
+		sb.Append("### Module `" + m.name + "`\n\n")
+		sb.Append("""
+			| Method | Path | Handler | Policy | Idempotent | Request DTO | Response DTO |
+			| --- | --- | --- | --- | --- | --- | --- |
+
+			""")
+		var ri: I64 = 0
+		for ri < m.routes.Len() {
+			let r = m.routes[ri]
+			sb.Append("| `" + r.method + "` | `" + r.path + "` | `" + r.handler + "` | `" + r.policy +
+				"` | " + (if r.idempotent { "yes" } else { "no" }) + " | `" + (if r.reqSchema.Len() > 0 {
+				r.reqSchema
+			} else {
+				"-"
+			}) + "` | `" + (if r.respSchema.Len() > 0 {
+				r.respSchema
+			} else {
+				"-"
+			}) + "` |\n")
+			ri += 1
+		}
+		if m.dtos.Len() > 0 {
+			sb.Append("\n#### DTO Schemas (`app/modules/" + m.name + "/schema.lin`)\n\n")
+			var di: I64 = 0
+			for di < m.dtos.Len() {
+				let dto = m.dtos[di]
+				sb.Append("- **`" + dto.name + "`**:\n")
+				var fi: I64 = 0
+				for fi < dto.fields.Len() {
+					sb.Append("  - `" + dto.fields[fi].name + "`: `" + dto.fields[fi].typ + "`\n")
+					fi += 1
+				}
+				di += 1
+			}
+		}
+		sb.Append("\n")
+		i += 1
+	}
+
+	sb.Append("## RFC 9457 Error Format (`application/problem+json`)\n\n")
+	sb.Append("| HTTP | Code | Title | Description |\n| --- | --- | --- | --- |\n")
+	let errs = tram.DefaultErrorCodes()
+	var ei: I64 = 0
+	for ei < errs.Len() {
+		let ec = errs[ei]
+		sb.Append("| `" + ec.httpStatus.ToString() + "` | `" + ec.code + "` | " + ec.title + " | " + ec.description + " |\n")
+		ei += 1
+	}
+	sb.Build()
+}
+
+fun RenderDbDictionaryMd(
+	appName: String,
+	dialectName: String,
+	migDir: String,
+	migrations: List[migrate.Migration],
+	tables: List[DocSqlTable],
+) -> String {
+	let sb = StringBuilder.WithCapacity(2048)
+	sb.Append("# Database Dictionary — ")
+	sb.Append(appName)
+	sb.Append("""
+
+
+		> Generated deterministically by `tram docs gen` from `db/migrations/*.up.sql` (dialect: `
+		""" + dialectName + "`).\n\n")
+	sb.Append("## Migration Inventory\n\n")
+	sb.Append("| Version | Name | Down Paired | SHA-256 (prefix) |\n| --- | --- | --- | --- |\n")
+	var mi: I64 = 0
+	for mi < migrations.Len() {
+		let m = migrations[mi]
+		let prefix = FormatVersion4(m.version) + "_" + m.name
+		let hasDown = fs.Exists(JoinPath(migDir, prefix + ".down.sql"))
+		let shaShort = if m.sha256.Len() >= 16 {
+			m.sha256.Slice(0, 16)
+		} else {
+			m.sha256
+		}
+		sb.Append("| `v" + m.version.ToString() + "` | `" + m.name + "` | " +
+			(if hasDown { "yes" } else { "NO" }) + " | `" + shaShort + "` |\n")
+		mi += 1
+	}
+
+	sb.Append("\n## Table Definitions\n\n")
+	var ti: I64 = 0
+	for ti < tables.Len() {
+		let t = tables[ti]
+		sb.Append("### Table `" + t.name + "`\n\n")
+		sb.Append("""
+			| Column | SQL Type | Nullable | Default | Constraints |
+			| --- | --- | --- | --- | --- |
+
+			""")
+		var ci: I64 = 0
+		for ci < t.columns.Len() {
+			let c = t.columns[ci]
+			sb.Append("| `" + c.name + "` | `" + c.sqlType + "` | " + c.nullable + " | `" + c.defaultVal +
+				"` | " + c.constraints + " |\n")
+			ci += 1
+		}
+		if t.indexes.Len() > 0 {
+			sb.Append("\n**Indexes:**\n")
+			var ii: I64 = 0
+			for ii < t.indexes.Len() {
+				sb.Append("- `" + t.indexes[ii] + "`\n")
+				ii += 1
+			}
+		}
+		if t.foreignKeys.Len() > 0 {
+			sb.Append("\n**Foreign Keys:**\n")
+			var fi: I64 = 0
+			for fi < t.foreignKeys.Len() {
+				sb.Append("- `" + t.foreignKeys[fi] + "`\n")
+				fi += 1
+			}
+		}
+		sb.Append("\n")
+		ti += 1
+	}
+	sb.Build()
+}
+
+fun RenderSecurityAuditMd(appName: String, cfgSource: String, cfgText: String, modules: List[DocModuleInfo]) -> String {
+	let sb = StringBuilder.WithCapacity(2048)
+	sb.Append("# Security & Audit Baseline — ")
+	sb.Append(appName)
+	sb.Append("""
+
+
+		> Generated deterministically by `tram docs gen` (secrets strictly redacted).
+
+
+		""")
+	sb.Append("## Configuration Posture (`" + cfgSource + "`)\n\n")
+	sb.Append("| Control | Configured Value |\n| --- | --- |\n")
+	sb.Append("| `auth.access_ttl_sec` | `" + ExtractTomlRaw(cfgText, "access_ttl_sec", "900") + "` |\n")
+	sb.Append("| `auth.refresh_ttl_sec` | `" + ExtractTomlRaw(cfgText, "refresh_ttl_sec", "604800") + "` |\n")
+	sb.Append("| `auth.cookie_secure` | `" + ExtractTomlRaw(cfgText, "cookie_secure", "true") + "` |\n")
+	sb.Append("| `audit.retention_days` | `" + ExtractTomlRaw(cfgText, "retention_days", "180") + "` |\n")
+	sb.Append("| `docs.enabled_in_prod` | `" + ExtractTomlRaw(cfgText, "enabled_in_prod", "false") + "` |\n")
+	sb.Append("| `docs.require_admin` | `" + ExtractTomlRaw(cfgText, "require_admin", "true") + "` |\n")
+	sb.Append("| `auth.jwt_secret` | `[REDACTED]` |\n\n")
+
+	sb.Append("## Active Guardrails (`TRAM001`–`TRAM010`)\n\n")
+	sb.Append("- `TRAM001`–`TRAM007`: Mutation policy enforcement, parameterized SQL, cross-module isolation, N+1 guard, 8 mandatory security tests, external config (`TRAM006`), strict layering.\n")
+	sb.Append("- `TRAM008`: Module file whitelist (`7+1` + optional `README.md`), paired `NNNN_name.{up,down}.sql` migrations, zero catch-all directories.\n")
+	sb.Append("- `TRAM009`: Zero cross-module `*Repo` access in `service.lin`, zero raw `model.lin` entity returns in `handler.lin`, pure `model.lin`/`schema.lin`.\n")
+	sb.Append("- `TRAM010`: Strict `snake_case` module names, DTO/Policy/Repo/Service naming regexes, file/handler complexity ceilings.\n")
+	sb.Append("- `/_install`: 5-layer defense (32-hex CSPRNG token + 5-fail lockout, HMAC-SHA256 signed `install.lock` permanent `404` fuse, CSRF + CSP nonce + `HttpOnly; SameSite=Strict`, Argon2id >=12 strong password, fail-closed `@Embed` SQL migrations + genesis audit).\n")
+	sb.Append("""
+		- `/_docs`: Zero-CDN interactive UI with per-response CSPRNG CSP nonce; hard `404` by default in `prod`.
+
+
+		""")
+
+	sb.Append("## Module Policy & Security Regression Coverage\n\n")
+	sb.Append("| Module | Policy Functions | Mandatory Security Tests |\n| --- | --- | --- |\n")
+	var i: I64 = 0
+	for i < modules.Len() {
+		let m = modules[i]
+		let pols = if m.policies.Len() > 0 {
+			JoinStringsCli(m.policies, ", ")
+		} else {
+			"-"
+		}
+		sb.Append("| `" + m.name + "` | `" + pols + "` | " + m.securityTestCount.ToString() + "/8 |\n")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun FormatVersion4(v: I64) -> String {
+	if v < 10 {
+		return "000" + v.ToString()
+	}
+	if v < 100 {
+		return "00" + v.ToString()
+	}
+	if v < 1000 {
+		return "0" + v.ToString()
+	}
+	v.ToString()
+}
+
+fun JoinStringsCli(xs: List[String], sep: String) -> String {
+	let sb = StringBuilder.WithCapacity(64)
+	var i: I64 = 0
+	for i < xs.Len() {
+		if i > 0 {
+			sb.Append(sep)
+		}
+		sb.Append(xs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun FirstIdentToken(s: String) -> String {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			break
+		}
+		i += 1
+	}
+	s.Slice(0, i)
+}
+
+fun FindCharIndex(s: String, needle: U8) -> I64 {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == needle {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun LastCharIndex(s: String, needle: U8) -> I64 {
+	let bs = s.Bytes()
+	var i = bs.Len() - 1
+	for i >= 0 {
+		if bs[i] == needle {
+			return i
+		}
+		i -= 1
+	}
+	-1
+}
+
+fun FindSubstrCli(haystack: String, needle: String, from: I64) -> I64 {
+	let hb = haystack.Bytes()
+	let nb = needle.Bytes()
+	if nb.Len() == 0 {
+		return from
+	}
+	if from < 0 || nb.Len() > hb.Len() || from > hb.Len() - nb.Len() {
+		return -1
+	}
+	var i = from
+	let limit = hb.Len() - nb.Len()
+	for i <= limit {
+		var j: I64 = 0
+		var ok = true
+		for j < nb.Len() {
+			if hb[i + j] != nb[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun SplitWhitespaceTokens(s: String) -> List[String] {
+	let out: List[String] = []
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && (bs[i] == b' ' || bs[i] == b'\t' || bs[i] == b'\r' || bs[i] == b'\n') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let start = i
+		for i < n && bs[i] != b' ' && bs[i] != b'\t' && bs[i] != b'\r' && bs[i] != b'\n' {
+			i += 1
+		}
+		out.Push(s.Slice(start, i))
+	}
+	out
+}
+
+fun StripSqlIdentQuotes(s: String) -> String {
+	var t = s.Trim()
+	if t.Len() >= 2 {
+		let b0 = t.Bytes()[0]
+		let b1 = t.Bytes()[t.Len() - 1]
+		if (b0 == b'"' && b1 == b'"') || (b0 == b'`' && b1 == b'`') {
+			t = t.Slice(1, t.Len() - 1)
+		}
+	}
+	t
+}
+
+fun CollapseSpaces(s: String) -> String {
+	let toks = SplitWhitespaceTokens(s)
+	JoinStringsCli(toks, " ")
+}

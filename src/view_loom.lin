@@ -24,6 +24,16 @@ pub struct AdminMetric {
 	pub delta: String
 }
 
+/// Live operational status surfaced on the `/_admin` portal linking `/_docs`, `/openapi.json`, migrations, topology, and `install.lock`.
+pub struct AdminPortalStatus {
+	pub installLockStatus: String = "locked"
+	pub migrationStatus: String = "up-to-date"
+	pub modules: List[String] = []
+	pub routeCount: I64 = 0
+	pub docsUrl: String = "/_docs"
+	pub openApiUrl: String = "/openapi.json"
+}
+
 /// Builds a default `/_admin` dashboard card using `loom-ui` components.
 pub fun DefaultAdminMetricCard(title: String, value: String, delta: String) -> loom_ui.VNode {
 	loom_ui.MetricCard(loom_ui.MetricCardProps{
@@ -56,4 +66,64 @@ pub fun RenderLoomAdminDashboard(pageTitle: String, metrics: List[AdminMetric], 
 	}
 	let body = loom_ui.Div("admin-grid", children)
 	RenderLoomAdminPage(pageTitle, body)
+}
+
+/// Renders an enriched `/_admin` operations portal with cards & quick links for `/_docs`, `/openapi.json`,
+/// migration status, module topology, and `install.lock` state.
+pub fun RenderLoomAdminPortal(
+	pageTitle: String,
+	metrics: List[AdminMetric],
+	status: AdminPortalStatus,
+	note: String,
+) -> SafeHtml {
+	let children: List[loom_ui.VNode] = []
+	let navLinks: List[loom_ui.VNode] = [
+		loom_ui.Link(
+			status.docsUrl,
+			"admin-link",
+			"Interactive API Docs (" + status.docsUrl + ")",
+		),
+		loom_ui.Span("admin-sep", " | "),
+		loom_ui.Link(
+			status.openApiUrl,
+			"admin-link",
+			"OpenAPI 3.1 Spec (" + status.openApiUrl + ")",
+		),
+	]
+	children.Push(loom_ui.Div("admin-nav", navLinks))
+	children.Push(DefaultAdminMetricCard("install.lock", status.installLockStatus, "5-layer fuse"))
+	children.Push(DefaultAdminMetricCard("Migrations", status.migrationStatus, "@Embed rolling"))
+	children.Push(DefaultAdminMetricCard(
+		"Module Topology",
+		status.modules.Len().ToString() + " modules",
+		status.routeCount.ToString() + " routes",
+	))
+	var i: I64 = 0
+	for i < metrics.Len() {
+		let m = metrics[i]
+		children.Push(DefaultAdminMetricCard(m.title, m.value, m.delta))
+		i += 1
+	}
+	if status.modules.Len() > 0 {
+		let modLabel = JoinStrList(status.modules, ", ")
+		children.Push(loom_ui.P("admin-topology", "Active modules: " + modLabel))
+	}
+	if note.Len() > 0 {
+		children.Push(loom_ui.P("admin-note", note))
+	}
+	let body = loom_ui.Div("admin-grid", children)
+	RenderLoomAdminPage(pageTitle, body)
+}
+
+fun JoinStrList(xs: List[String], sep: String) -> String {
+	let sb = StringBuilder.WithCapacity(64)
+	var i: I64 = 0
+	for i < xs.Len() {
+		if i > 0 {
+			sb.Append(sep)
+		}
+		sb.Append(xs[i])
+		i += 1
+	}
+	sb.Build()
 }

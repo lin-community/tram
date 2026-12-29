@@ -1,6 +1,6 @@
 [package]
 name = "tram"
-version = "0.1.0"
+version = "0.2.0"
 lin = ">=0.22.0"
 entry = "src"
 description = "AI-native, stateless-first full-stack web framework for Lin with vertical slices, @Embed rolling migrations, tri-mode UI, and opt-in MLPS3/GM-TLCP/PQC compliance."

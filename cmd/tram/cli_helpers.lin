@@ -56,7 +56,8 @@ fun FirstPositional(args: List[String], startIdx: I64, fallback: String) -> Stri
 
 fun IsValueFlag(f: String) -> Bool {
 	f == "--preset" || f == "--ui" || f == "--db" || f == "--fields" || f == "--lang" ||
-		f == "--adapter" || f == "--out" || f == "--profile" || f == "--format" || f == "--target"
+		f == "--adapter" || f == "--out" || f == "--profile" || f == "--format" ||
+		f == "--target" || f == "--max-file-lines" || f == "--max-handler-lines"
 }
 
 /// Joins two path segments with `/`, avoiding duplicate slashes.
@@ -361,4 +362,114 @@ fun ParseNonNegDigits(s: String) -> I64 {
 		i += 1
 	}
 	acc
+}
+
+/// Parses a positive integer flag value, returning `fallback` when absent or invalid.
+fun GetPositiveIntFlag(args: List[String], flag: String, fallback: I64) -> I64 {
+	let raw = GetFlagValue(args, flag, "").Trim()
+	if raw.Len() == 0 {
+		return fallback
+	}
+	let bs = raw.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] < b'0' || bs[i] > b'9' {
+			return fallback
+		}
+		i += 1
+	}
+	let v = ParseNonNegDigits(raw)
+	if v > 0 { v } else { fallback }
+}
+
+/// Lexicographical comparison of two ASCII/UTF-8 strings (`<0`, `0`, `>0`).
+fun CompareStrings(a: String, b: String) -> I64 {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	let minLen = if ab.Len() < bb.Len() {
+		ab.Len()
+	} else {
+		bb.Len()
+	}
+	var i: I64 = 0
+	for i < minLen {
+		if ab[i] != bb[i] {
+			return ab[i] as I64 - bb[i] as I64
+		}
+		i += 1
+	}
+	ab.Len() - bb.Len()
+}
+
+/// Sorts a `List[String]` in-place deterministically (lexicographical ascending).
+fun SortStrings(xs: List[String]) {
+	var i: I64 = 1
+	for i < xs.Len() {
+		let key = xs[i]
+		var j = i - 1
+		for j >= 0 && CompareStrings(xs[j], key) > 0 {
+			xs.Set(j + 1, xs[j])
+			j -= 1
+		}
+		xs.Set(j + 1, key)
+		i += 1
+	}
+}
+
+/// Returns `true` if `name` matches strict lowercase `snake_case`: `^[a-z][a-z0-9_]*$`.
+fun IsLowerSnakeCase(name: String) -> Bool {
+	let bs = name.Bytes()
+	let n = bs.Len()
+	if n == 0 || n > 64 {
+		return false
+	}
+	if bs[0] < b'a' || bs[0] > b'z' {
+		return false
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = bs[i]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` if `filename` matches `^\d{4}_[a-z0-9_]+\.(up|down)\.sql$`.
+fun IsValidMigrationFilename(filename: String) -> Bool {
+	let suffixLen = if filename.EndsWith(".up.sql") {
+		7
+	} else if filename.EndsWith(".down.sql") {
+		9
+	} else {
+		return false
+	}
+	if filename.Len() <= 5 + suffixLen {
+		return false
+	}
+	let bs = filename.Bytes()
+	var i: I64 = 0
+	for i < 4 {
+		if bs[i] < b'0' || bs[i] > b'9' {
+			return false
+		}
+		i += 1
+	}
+	if bs[4] != b'_' {
+		return false
+	}
+	let slugEnd = filename.Len() - suffixLen
+	var j: I64 = 5
+	for j < slugEnd {
+		let b = bs[j]
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			return false
+		}
+		j += 1
+	}
+	true
 }

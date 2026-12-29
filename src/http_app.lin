@@ -6,7 +6,7 @@ import std.json
 import std.strings
 import std.time
 
-/// Explicit route metadata feeding OpenAPI 3.1, `tram introspect --json`, and `TRAM001` policy guardrails.
+/// Explicit route metadata feeding OpenAPI 3.1, `/_docs`, `tram introspect --json`, and `TRAM001` policy guardrails.
 pub struct RouteMeta {
 	pub method: String
 	pub path: String
@@ -17,6 +17,13 @@ pub struct RouteMeta {
 	pub isPublic: Bool = false
 	pub publicReason: String = ""
 	pub idempotent: Bool = false
+	pub requestSchema: String = ""
+	pub responseSchema: String = ""
+	pub errorCodes: List[String] = []
+	pub authScopes: List[String] = []
+	pub deprecated: Bool = false
+	pub exampleRequestJson: String = ""
+	pub exampleResponseJson: String = ""
 }
 
 /// Cursor-based pagination envelope (preferred over `OFFSET` for mobile feeds and large tables).
@@ -141,6 +148,10 @@ struct RegisteredRoute {
 struct TramAppState {
 	config: TramConfig
 	routes: List[RegisteredRoute]
+	schemas: List[ApiSchemaSpec]
+	errorCodes: List[ErrorCodeSpec]
+	apiDocsConfig: ApiDocsConfig
+	installWizard: ?InstallWizard
 	lifecycle: LifecycleState
 	inFlight: I64
 	metrics: prometheus.Registry
@@ -212,6 +223,13 @@ def TramApp {
 		let st = box TramAppState{
 			config: cfg
 			routes: []
+			schemas: []
+			errorCodes: DefaultErrorCodes()
+			apiDocsConfig: ApiDocsConfig{
+				enabledInProd: cfg.apiDocsEnabledInProd
+				requireAdminInProd: cfg.apiDocsRequireAdmin
+			}
+			installWizard: .None
 			lifecycle: .Starting
 			inFlight: 0
 			metrics: reg
@@ -219,6 +237,122 @@ def TramApp {
 			inFlightGauge: inFlightGauge
 		}
 		.Ok(TramApp{ state: st; lock: NewTramLock() })
+	}
+
+	/// Mounts the 5-layer hardened `/_install` wizard on this `TramApp`.
+	pub fun MountInstallWizard(self, wizard: InstallWizard) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).installWizard = .Some(wizard)
+		UnlockTram(lock)
+	}
+
+	/// Returns `true` if a mounted `InstallWizard` is locked/installed (or `true` when no wizard is mounted).
+	pub fun IsInstalled(self) -> Bool {
+		let lock = self.lock
+		LockTram(lock)
+		let wizOpt = (*self.state).installWizard
+		UnlockTram(lock)
+		match wizOpt {
+			.Some(w) => w.IsInstalled()
+			.None => true
+		}
+	}
+
+	/// Returns the `install.lock` status label (`"locked"`, `"unlocked"`, `"tampered"`, or `"disabled"`).
+	pub fun InstallLockStatusSummary(self) -> String {
+		let lock = self.lock
+		LockTram(lock)
+		let wizOpt = (*self.state).installWizard
+		UnlockTram(lock)
+		match wizOpt {
+			.Some(w) => w.LockStatus().Label()
+			.None => "disabled"
+		}
+	}
+
+	/// Configures interactive `/_docs` visibility and production admin-auth guardrails.
+	pub fun ConfigureApiDocs(self, docsCfg: ApiDocsConfig) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).apiDocsConfig = docsCfg
+		UnlockTram(lock)
+	}
+
+	/// Registers a named DTO/payload schema into OpenAPI 3.1 `components.schemas` and `/_docs`.
+	pub fun RegisterSchema(self, schema: ApiSchemaSpec) -> Unit ! TramError {
+		if schema.name.Trim().Len() == 0 {
+			return .Err(TramError.InvalidConfig("EMPTY_SCHEMA_NAME", "tram: schema name must not be empty"))
+		}
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		var i: I64 = 0
+		for i < (*self.state).schemas.Len() {
+			if (*self.state).schemas[i].name == schema.name {
+				(*self.state).schemas.Set(i, schema)
+				return .Ok(.())
+			}
+			i += 1
+		}
+		(*self.state).schemas.Push(schema)
+		.Ok(.())
+	}
+
+	/// Registers or overrides an API error code in the OpenAPI & `/_docs` RFC 9457 error catalog.
+	pub fun RegisterErrorCode(self, spec: ErrorCodeSpec) -> Unit ! TramError {
+		if spec.code.Trim().Len() == 0 {
+			return .Err(TramError.InvalidConfig("EMPTY_ERROR_CODE", "tram: error code must not be empty"))
+		}
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		var i: I64 = 0
+		for i < (*self.state).errorCodes.Len() {
+			if (*self.state).errorCodes[i].code == spec.code {
+				(*self.state).errorCodes.Set(i, spec)
+				return .Ok(.())
+			}
+			i += 1
+		}
+		(*self.state).errorCodes.Push(spec)
+		.Ok(.())
+	}
+
+	/// Returns a snapshot copy of all registered OpenAPI schemas.
+	pub fun Schemas(self) -> List[ApiSchemaSpec] {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		let out = List[ApiSchemaSpec].WithCapacity((*self.state).schemas.Len())
+		var i: I64 = 0
+		for i < (*self.state).schemas.Len() {
+			out.Push((*self.state).schemas[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Returns a snapshot copy of all registered API error code descriptors.
+	pub fun ErrorCodes(self) -> List[ErrorCodeSpec] {
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		let out = List[ErrorCodeSpec].WithCapacity((*self.state).errorCodes.Len())
+		var i: I64 = 0
+		for i < (*self.state).errorCodes.Len() {
+			out.Push((*self.state).errorCodes[i])
+			i += 1
+		}
+		out
 	}
 
 	/// Transitions lifecycle state to `Ready` (enabling `200 OK` on `/readyz`).
@@ -301,6 +435,13 @@ def TramApp {
 			isPublic: meta.isPublic
 			publicReason: meta.publicReason
 			idempotent: meta.idempotent
+			requestSchema: meta.requestSchema
+			responseSchema: meta.responseSchema
+			errorCodes: meta.errorCodes
+			authScopes: meta.authScopes
+			deprecated: meta.deprecated
+			exampleRequestJson: meta.exampleRequestJson
+			exampleResponseJson: meta.exampleResponseJson
 		}
 		let lock = self.lock
 		LockTram(lock)
@@ -335,10 +476,12 @@ def TramApp {
 		out
 	}
 
-	/// Renders deterministic OpenAPI 3.1.0 JSON for all registered routes.
+	/// Renders deterministic OpenAPI 3.1.0 JSON for all registered routes, schemas, and RFC 9457 errors.
 	pub fun OpenApiJson(self) -> String ! TramError {
 		let routes = self.Routes()
-		BuildOpenApiJson((*self.state).config.appName, VERSION, routes)
+		let schemas = self.Schemas()
+		let errorCodes = self.ErrorCodes()
+		BuildOpenApiJsonFull((*self.state).config.appName, VERSION, routes, schemas, errorCodes)
 	}
 
 	/// Renders Prometheus text exposition metrics (`/metrics`).
@@ -461,11 +604,115 @@ def TramApp {
 		}).ToJson()
 	}
 
-	/// Dispatches an HTTP request across built-in operational endpoints (`/healthz`, `/readyz`, `/metrics`,
-	/// `/openapi.json`, `/api/v1/meta/client`) and registered routes, tracking in-flight counters and RFC 9457 errors.
+	/// Dispatches an HTTP request across built-in operational endpoints (`/_install`, `/_docs`, `/healthz`,
+	/// `/readyz`, `/metrics`, `/openapi.json`, `/api/v1/meta/client`) and registered routes, tracking in-flight counters and RFC 9457 errors.
 	pub fun Dispatch(self, ctx: dyn RequestContext, method: String, path: String, body: String) -> TramResponse {
 		let m = method.ToAsciiUpper()
 		let prodMode = (*self.state).config.env == AppEnv.Prod
+
+		// Intercept `/_install` and `/_install/*` first (permanent 404 fuse once locked; fail-closed on tamper).
+		if path == "/_install" || path.StartsWith("/_install/") {
+			let lock = self.lock
+			LockTram(lock)
+			let wizOpt = (*self.state).installWizard
+			UnlockTram(lock)
+			match wizOpt {
+				.Some(w) => return w.Dispatch(ctx, m, path, body, prodMode)
+				.None => {
+					return ProblemResponse(
+						TramError.NotFound("ROUTE_NOT_FOUND", "tram: route not found"),
+						path,
+						ctx.TraceId(),
+						prodMode,
+					)
+				}
+			}
+		}
+
+		// Built-in zero-CDN interactive `/_docs` endpoint (prod default 404; explicit opt-in enforces admin auth).
+		if m == "GET" && (path == "/_docs" || path == "/_docs/") {
+			let lock = self.lock
+			LockTram(lock)
+			let docsCfg = (*self.state).apiDocsConfig
+			UnlockTram(lock)
+			if prodMode {
+				if !docsCfg.enabledInProd {
+					return ProblemResponse(
+						TramError.NotFound("ROUTE_NOT_FOUND", "tram: route not found"),
+						path,
+						ctx.TraceId(),
+						prodMode,
+					)
+				}
+				if docsCfg.requireAdminInProd {
+					match ctx.Actor() {
+						.None => {
+							return ProblemResponse(
+								TramError.Unauthorized(
+									"AUTH_REQUIRED",
+									"tram: admin authentication required for /_docs in production",
+								),
+								path,
+								ctx.TraceId(),
+								prodMode,
+							)
+						}
+						.Some(p) => {
+							var isAdmin = false
+							var ri: I64 = 0
+							for ri < docsCfg.adminRoles.Len() {
+								if p.HasRole(docsCfg.adminRoles[ri]) {
+									isAdmin = true
+									break
+								}
+								ri += 1
+							}
+							if !isAdmin {
+								return ProblemResponse(
+									TramError.Forbidden(
+										"ADMIN_ROLE_REQUIRED",
+										"tram: admin role required for /_docs in production",
+									),
+									path,
+									ctx.TraceId(),
+									prodMode,
+								)
+							}
+						}
+					}
+				}
+			}
+			let nonce = match GenerateCspNonce() {
+				.Ok(n) => n
+				.Err(e) => return ProblemResponse(e, path, ctx.TraceId(), prodMode)
+			}
+			let specJson = match self.OpenApiJson() {
+				.Ok(s) => s
+				.Err(e) => return ProblemResponse(e, path, ctx.TraceId(), prodMode)
+			}
+			let title = if docsCfg.title.Trim().Len() > 0 {
+				docsCfg.title.Trim()
+			} else {
+				(*self.state).config.appName
+			}
+			let html = RenderApiDocsHtml(
+				title,
+				VERSION,
+				self.Routes(),
+				self.Schemas(),
+				self.ErrorCodes(),
+				specJson,
+				nonce,
+			)
+			let hdrs = DefaultSecurityHeaders(nonce, prodMode)
+			hdrs.Set("Cache-Control", "no-store")
+			return TramResponse{
+				status: 200
+				contentType: "text/html; charset=utf-8"
+				headers: hdrs
+				body: html
+			}
+		}
 
 		// Built-in operational endpoints are always available even while draining.
 		if m == "GET" && path == "/healthz" {

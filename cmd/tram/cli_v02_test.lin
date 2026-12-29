@@ -1,0 +1,112 @@
+//! CLI unit tests for `tram check --strict` (`TRAM008`–`TRAM010`) and `tram docs gen [--check]`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+import uuid
+
+@Test
+fun TestCliGuardrailsTram008To010AndDocsGenCheck(t: ^testing.Test) {
+	let tmpRoot = "/tmp/p3-smoke/tram-v2/cli_unit_" + uuid.NewV7().ToString()
+	defer {
+		_ = fs.RemoveAll(tmpRoot)
+	}
+
+	// 1. Scaffold fresh app + generate `orders` module -> TRAM001-TRAM010 MUST PASS!
+	let appDir = JoinPath(tmpRoot, "demoapp")
+	match ScaffoldProject(appDir, "starter", "html", "lindb", .LinDb) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ScaffoldProject failed: " + e)
+			return
+		}
+	}
+	let orderFields = match ParseFieldsSpec("title:str,amount_cents:i64") {
+		.Ok(fsList) => fsList
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match EmitVerticalSliceFiles(appDir, "orders", orderFields, true, true, false, false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 0, "fresh scaffold + orders module passes TRAM001-TRAM010")
+
+	// 2. tram docs gen + tram docs gen --check PASS, then drift detection fails!
+	t.Equal(CmdDocs(["tram", "docs", "gen", appDir]), 0, "tram docs gen succeeds")
+	t.Equal(CmdDocs(["tram", "docs", "gen", appDir, "--check"]), 0, "tram docs gen --check passes with zero drift")
+	let archDoc = match fs.ReadText(JoinPath(appDir, "docs/generated/ARCHITECTURE.md")) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(archDoc.Contains("```mermaid"), true, "ARCHITECTURE.md contains Mermaid dependency graph")
+	let dbDoc = match fs.ReadText(JoinPath(appDir, "docs/generated/DB_DICTIONARY.md")) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(dbDoc.Contains("Table `users`"), true, "DB_DICTIONARY.md parsed users table")
+	// Induce drift -> --check must fail non-zero!
+	_ = fs.WriteText(JoinPath(appDir, "docs/generated/ARCHITECTURE.md"), archDoc + "\n<!-- drift -->\n")
+	t.Equal(CmdDocs(["tram", "docs", "gen", appDir, "--check"]), 2, "tram docs gen --check detects drift")
+
+	// 3. TRAM008: inject disallowed `misc.lin` inside `app/modules/orders/` -> blocked!
+	let miscPath = JoinPath(appDir, "app/modules/orders/misc.lin")
+	_ = fs.WriteText(miscPath, "fun Junk() {}\n")
+	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 2, "TRAM008 blocks misc.lin")
+	_ = fs.Remove(miscPath)
+
+	// 4. TRAM008: inject unpaired migration -> blocked!
+	let orphanMig = JoinPath(appDir, "db/migrations/0099_orphan.up.sql")
+	_ = fs.WriteText(orphanMig, "CREATE TABLE orphan (id TEXT);\n")
+	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 2, "TRAM008 blocks unpaired .up.sql migration")
+	_ = fs.Remove(orphanMig)
+
+	// 5. TRAM009: inject cross-module `UsersRepo` in `orders/service.lin` -> blocked!
+	let svcPath = JoinPath(appDir, "app/modules/orders/service.lin")
+	let origSvc = match fs.ReadText(svcPath) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	_ = fs.WriteText(svcPath, origSvc + "\nfun BadCross(r: UsersRepo) {}\n")
+	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 2, "TRAM009 blocks cross-module UsersRepo")
+	_ = fs.WriteText(svcPath, origSvc)
+
+	// 6. TRAM009: inject raw model return in `orders/handler.lin` -> blocked!
+	let hPath = JoinPath(appDir, "app/modules/orders/handler.lin")
+	let origH = match fs.ReadText(hPath) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	_ = fs.WriteText(hPath, origH + #"\#npub fun LeakEntity() -> Order { panic "no" }\#n"#)
+	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 2, "TRAM009 blocks raw entity return in handler.lin")
+	_ = fs.WriteText(hPath, origH)
+
+	// 7. TRAM010: inject bad DTO name in `orders/schema.lin` -> blocked!
+	let schPath = JoinPath(appDir, "app/modules/orders/schema.lin")
+	let origSch = match fs.ReadText(schPath) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	_ = fs.WriteText(schPath, origSch + "\npub struct BadPayload { pub x: I64 }\n")
+	t.Equal(
+		CmdCheck(["tram", "check", "--strict", appDir]),
+		2,
+		"TRAM010 blocks non-Req/Query/Resp/Dto/Item struct in schema.lin",
+	)
+	_ = fs.WriteText(schPath, origSch)
+
+	// Clean again -> PASS!
+	t.Equal(CmdCheck(["tram", "check", "--strict", appDir]), 0, "restored project passes TRAM001-TRAM010")
+}

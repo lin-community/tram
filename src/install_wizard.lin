@@ -1,0 +1,1713 @@
+//! 5-layer hardened ThinkPHP-style `/_install` graphical & Sans-IO JSON installation wizard.
+//!
+//! Defense-in-depth layers:
+//! 1. CSPRNG 32-hex one-time Bootstrap Token (`TRAM_INSTALL_TOKEN` or generated once) + constant-time verify + 5-fail lockout
+//! 2. Signed external `install.lock` (HMAC-SHA256 binding version/timestamp/db_driver/migrations_sha256/admin_id) via `InstallLockStore` DIP; permanent `404` fuse once locked; fail-closed on tamper
+//! 3. Constant-time CSRF token + per-response CSPRNG CSP `nonce` + `X-Frame-Options: DENY` + `Cache-Control: no-store` + `HttpOnly; SameSite=Strict` install session cookie
+//! 4. Safe external `tram.toml` generation (strict TOML escaping & path validation, `TRAM006`) + strong admin password (`>=12` + common-password blocklist + Argon2id) + UUIDv7 admin ID + optional MLPS3 Three-Officer bootstrap
+//! 5. Real `@Embed` rolling SQL migration execution via `DbMigrationExecutor`/`RunEmbeddedMigrations` with per-file SHA-256 echo + fail-closed rollback (never writes `install.lock` on SQL failure) + genesis audit log
+
+import core.embed
+import db
+import migrate
+import std.crypto
+import std.hash
+import std.json
+import std.rand
+import std.strings
+import std.time
+import uuid
+
+/// Default maximum consecutive invalid bootstrap token attempts before locking installation.
+pub const DEFAULT_INSTALL_MAX_TOKEN_FAILURES: I64 = 5
+
+/// Cookie names used exclusively by the `/_install` wizard (`Path=/_install`).
+pub const INSTALL_SESSION_COOKIE: String = "tram_install_sid"
+pub const INSTALL_CSRF_COOKIE: String = "tram_install_csrf"
+
+/// External `install.lock` persistence DIP trait (`FileInstallLockStore` under `HAS_FS` or `MemoryInstallLockStore` for WASM/tests).
+pub trait InstallLockStore {
+	pub fun Exists(self) -> Bool
+	pub fun Read(self) -> ?String ! TramError
+	pub fun WriteAtomic(self, content: String) -> Unit ! TramError
+}
+
+/// Signed metadata stored in external `install.lock`.
+pub struct InstallLockRecord {
+	pub version: String
+	pub installedAtMs: I64
+	pub dbDriver: String
+	pub migrationsSha256: String
+	pub adminId: String
+	pub signatureHex: String
+}
+
+/// Verified state of external `install.lock`.
+pub enum InstallLockStatus {
+	Unlocked
+	Locked(InstallLockRecord)
+	Tampered(String)
+}
+
+def InstallLockStatus {
+	/// Returns a concise status badge label (`"unlocked"`, `"locked"`, or `"tampered"`).
+	pub fun Label(self) -> String {
+		match self {
+			.Unlocked => "unlocked"
+			.Locked(_) => "locked"
+			.Tampered(_) => "tampered"
+		}
+	}
+}
+
+/// Per-migration execution receipt echoed by `POST /_install/migrate`.
+pub struct InstallMigrationFileResult {
+	pub version: I64
+	pub name: String
+	pub sha256: String
+	pub status: String
+	pub durationMs: I64
+}
+
+/// Aggregate report returned by `POST /_install/migrate`.
+pub struct InstallMigrationReport {
+	pub driver: String
+	pub appliedCount: I64
+	pub totalCount: I64
+	pub migrationsSha256: String
+	pub files: List[InstallMigrationFileResult]
+}
+
+/// Database connection & `@Embed` migration adapter DIP trait for `/_install`.
+pub trait InstallDbAdapter {
+	pub fun TestConnection(self, driver: DbDriverKind, dbUrl: String) -> String ! TramError
+	pub fun RunMigrations(self, driver: DbDriverKind, dbUrl: String) -> InstallMigrationReport ! TramError
+}
+
+/// Thread-safe in-memory `InstallLockStore` for WASM targets and deterministic unit tests.
+pub struct MemoryInstallLockStore {
+	state: ^MemoryLockState
+	lock: TramLock
+}
+
+struct MemoryLockState {
+	content: ?String
+}
+
+def MemoryInstallLockStore {
+	/// Creates an empty (unlocked) in-memory `InstallLockStore`.
+	pub fun New() -> MemoryInstallLockStore {
+		let st = box MemoryLockState{ content: .None }
+		MemoryInstallLockStore{ state: st; lock: NewTramLock() }
+	}
+
+	/// Returns the raw stored lock content if present.
+	pub fun Content(self) -> ?String {
+		let lock = self.lock
+		LockTram(lock)
+		let c = (*self.state).content
+		UnlockTram(lock)
+		c
+	}
+
+	/// Test helper simulating disk tampering of `install.lock`.
+	pub fun TamperForTest(self, corruptedContent: String) {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).content = .Some(corruptedContent)
+		UnlockTram(lock)
+	}
+}
+
+def MemoryInstallLockStore: InstallLockStore {
+	pub fun Exists(self) -> Bool {
+		let lock = self.lock
+		LockTram(lock)
+		let ok = match (*self.state).content {
+			.Some(_) => true
+			.None => false
+		}
+		UnlockTram(lock)
+		ok
+	}
+
+	pub fun Read(self) -> ?String ! TramError {
+		.Ok(self.Content())
+	}
+
+	pub fun WriteAtomic(self, content: String) -> Unit ! TramError {
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).content = .Some(content)
+		UnlockTram(lock)
+		.Ok(.())
+	}
+}
+
+/// Concrete `InstallDbAdapter` executing `@Embed` rolling SQL migrations via `DbMigrationExecutor` / `RunEmbeddedMigrations`.
+pub struct EmbeddedInstallDbAdapter {
+	migrationsFs: embed.Fs
+	database: ?db.Database
+	tableName: String
+	failOnRollingError: Bool
+}
+
+def EmbeddedInstallDbAdapter {
+	/// Creates an adapter backed by `@Embed` SQL migrations and an optional live `db.Database`.
+	///
+	/// When `database` is `.Some(d)`, executes migrations through `DbMigrationExecutor` + `RunEmbeddedMigrations`.
+	/// When `database` is `.None`, runs full rolling-safety checks and executes through `migrate.MockExecutor` for dry-run / Sans-IO installs.
+	pub fun New(
+		migrationsFs: embed.Fs,
+		database: ?db.Database,
+		tableName: String,
+		failOnRollingError: Bool,
+	) -> EmbeddedInstallDbAdapter {
+		EmbeddedInstallDbAdapter{
+			migrationsFs: migrationsFs
+			database: database
+			tableName: if tableName.Len() > 0 {
+				tableName
+			} else {
+				"_tram_migrations"
+			}
+			failOnRollingError: failOnRollingError
+		}
+	}
+}
+
+def EmbeddedInstallDbAdapter: InstallDbAdapter {
+	pub fun TestConnection(self, driver: DbDriverKind, dbUrl: String) -> String ! TramError {
+		try ValidateInstallDbUrl(driver, dbUrl)
+		if let .Some(database) = self.database {
+			if let .Err(e) = database.Exec("SELECT 1", []) {
+				return .Err(TramError.Database(
+					"INSTALL_DB_PING_FAILED",
+					"tram: database connectivity check failed: " + e.ToString(),
+				))
+			}
+			return .Ok("connected (" + driver.ToString() + ", live db ping ok)")
+		}
+		.Ok("validated (" + driver.ToString() + ", embedded dry-run adapter)")
+	}
+
+	pub fun RunMigrations(self, driver: DbDriverKind, dbUrl: String) -> InstallMigrationReport ! TramError {
+		try ValidateInstallDbUrl(driver, dbUrl)
+		let dialect = DriverToMigrateDialect(driver)
+		let migrations = match migrate.LoadFromEmbedFs(self.migrationsFs, dialect) {
+			.Ok(ms) => ms
+			.Err(e) => return .Err(TramError.Migration("INSTALL_MIGRATE_LOAD_FAILED", e.ToString()))
+		}
+		var cfg = migrate.RunnerConfig.Default("tram-install")
+		cfg.tableName = self.tableName
+
+		var rep = migrate.MigrateReport{
+			appliedCount: 0
+			rolledBackCount: 0
+			versions: []
+			totalDurationMs: 0
+		}
+		if let .Some(database) = self.database {
+			var exec = DbMigrationExecutor.New(database, dialect, self.tableName)
+			rep = try RunEmbeddedMigrations(var exec, self.migrationsFs, cfg, self.failOnRollingError)
+		} else {
+			var mockExec = migrate.MockExecutor.New(dialect)
+			rep = try RunEmbeddedMigrations(var mockExec, self.migrationsFs, cfg, self.failOnRollingError)
+		}
+
+		let files = List[InstallMigrationFileResult].WithCapacity(migrations.Len())
+		let aggSb = StringBuilder.WithCapacity(migrations.Len() * 80)
+		var i: I64 = 0
+		for i < migrations.Len() {
+			let m = migrations[i]
+			let status = if i < rep.appliedCount || rep.appliedCount == migrations.Len() {
+				"applied"
+			} else {
+				"up_to_date"
+			}
+			files.Push(InstallMigrationFileResult{
+				version: m.version
+				name: m.name
+				sha256: m.sha256
+				status: status
+				durationMs: if rep.appliedCount > 0 {
+					rep.totalDurationMs / rep.appliedCount
+				} else {
+					0
+				}
+			})
+			aggSb.AppendI64(m.version)
+			aggSb.AppendByte(b':')
+			aggSb.Append(m.name)
+			aggSb.AppendByte(b':')
+			aggSb.Append(m.sha256)
+			aggSb.AppendByte(b'\n')
+			i += 1
+		}
+		let aggregateSha = hash.Sha256Hex(aggSb.Build().Bytes())
+		.Ok(InstallMigrationReport{
+			driver: driver.ToString()
+			appliedCount: rep.appliedCount
+			totalCount: migrations.Len()
+			migrationsSha256: aggregateSha
+			files: files
+		})
+	}
+}
+
+/// Optional three-officer administrator records provisioned when MLPS3 mode is enabled in `/_install`.
+pub struct InstalledAdminAccount {
+	pub id: String
+	pub username: String
+	pub email: String
+	pub role: String
+	pub passwordHash: String
+}
+
+/// Configuration for `InstallWizard`.
+pub struct InstallWizardConfig {
+	pub appName: String = "tram-app"
+	pub version: String = VERSION
+	/// Optional explicit bootstrap token; if empty, reads `TRAM_INSTALL_TOKEN` env or generates a fresh CSPRNG 32-hex token.
+	pub bootstrapToken: String = ""
+	/// HMAC-SHA256 signing key protecting external `install.lock` integrity (auto-derived if empty).
+	pub lockSigningKey: String = ""
+	/// External output path for generated `tram.toml` (strictly validated; never `@Embed`).
+	pub configOutputPath: String = "tram.toml"
+	/// Optional custom config writer (overrides filesystem atomic write for WASM/memory tests).
+	pub configWriter: ?((String, String) -> Unit ! TramError) = .None
+	/// Optional tamper-evident `AuditSink` for writing the genesis install audit event.
+	pub auditSink: ?dyn AuditSink = .None
+	/// Maximum invalid bootstrap token attempts before locking (`default = 5`).
+	pub maxTokenFailures: I64 = DEFAULT_INSTALL_MAX_TOKEN_FAILURES
+	/// Password policy applied to the initial administrator account (Argon2id + `>=12` chars + 4 classes).
+	pub passwordPolicy: PasswordPolicy = PasswordPolicy.Mlps3Default()
+	/// Whether install cookies include `Secure` attribute.
+	pub cookieSecure: Bool = false
+}
+
+struct InstallSession {
+	sid: String
+	csrfToken: String
+	tokenVerified: Bool
+	createdAtMs: I64
+}
+
+struct PendingInstallConfig {
+	appName: String
+	env: AppEnv
+	host: String
+	port: I64
+	dbDriver: DbDriverKind
+	dbUrl: String
+	jwtSecret: String
+	adminId: String
+	adminUsername: String
+	adminEmail: String
+	adminPasswordHash: String
+	threeOfficerMode: Bool
+	officers: List[InstalledAdminAccount]
+	tomlPreview: String
+}
+
+struct InstallWizardState {
+	cfg: InstallWizardConfig
+	lockStore: dyn InstallLockStore
+	dbAdapter: dyn InstallDbAdapter
+	lockKeyBytes: List[U8]
+	bootstrapToken: String
+	failedTokenAttempts: I64
+	tokenLocked: Bool
+	installed: Bool
+	sessions: Map[String, InstallSession]
+	dbTested: Bool
+	testedDriver: DbDriverKind
+	testedDbUrl: String
+	configured: ?PendingInstallConfig
+	migrationReport: ?InstallMigrationReport
+	writtenToml: String
+}
+
+/// 5-layer hardened `/_install` wizard controller mountable on `TramApp`.
+pub struct InstallWizard {
+	state: ^InstallWizardState
+	lock: TramLock
+}
+
+/// Generates a 128-bit CSPRNG bootstrap token formatted as 32 lowercase hexadecimal characters.
+pub fun GenerateInstallBootstrapToken() -> String ! TramError {
+	let rnd = match rand.Bytes(16) {
+		.Ok(bs) => bs
+		.Err(e) => return .Err(TramError.Crypto("CSPRNG_FAILED", "tram: bootstrap token CSPRNG failed: " + e.ToString()))
+	}
+	let tok = HexEncode(rnd.AsSlice())
+	ZeroizeBytes(rnd)
+	.Ok(tok)
+}
+
+/// Validates an external output path (`tram.toml` / `install.lock`), rejecting traversal, NUL, and control characters.
+pub fun ValidateExternalFilePath(rawPath: String, label: String) -> String ! TramError {
+	let p = rawPath.Trim()
+	if p.Len() == 0 || p.Len() > 512 {
+		return .Err(TramError.InvalidConfig("INVALID_EXTERNAL_PATH", "tram: " + label + " path empty or too long"))
+	}
+	let bs = p.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == 0u8 || b == b'\r' || b == b'\n' || b == b'\\' {
+			return .Err(TramError.Forbidden("INVALID_EXTERNAL_PATH", "tram: forbidden character in " + label + " path"))
+		}
+		i += 1
+	}
+	let segs = p.Split("/")
+	var s: I64 = 0
+	for s < segs.Len() {
+		if segs[s] == ".." {
+			return .Err(TramError.Forbidden("PATH_TRAVERSAL", "tram: path traversal '..' forbidden in " + label + " path"))
+		}
+		s += 1
+	}
+	.Ok(p)
+}
+
+/// Escapes a string value safely for TOML double-quoted strings (prevents TOML injection).
+pub fun EscapeTomlString(s: String) -> String {
+	let bs = s.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len() + 8)
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'"' {
+			sb.Append(#"\""#)
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 || b == 0x7Fu8 {
+			sb.Append(" ")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Computes the canonical signing input for `install.lock`.
+fun CanonicalInstallLockPayload(
+	version: String,
+	installedAtMs: I64,
+	dbDriver: String,
+	migrationsSha256: String,
+	adminId: String,
+) -> String {
+	"tram-install-lock-v1|" + version + "|" + installedAtMs.ToString() + "|" + dbDriver + "|" +
+		migrationsSha256 + "|" + adminId
+}
+
+/// Signs an `InstallLockRecord` using HMAC-SHA256 over its canonical fields.
+pub fun SignInstallLock(rec: InstallLockRecord, signingKey: Slice[U8]) -> InstallLockRecord {
+	let payload = CanonicalInstallLockPayload(
+		rec.version,
+		rec.installedAtMs,
+		rec.dbDriver,
+		rec.migrationsSha256,
+		rec.adminId,
+	)
+	let mac = crypto.HmacSha256(signingKey, payload.Bytes())
+	let macList = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		macList.Push(mac[i])
+		i += 1
+	}
+	let sigHex = HexEncode(macList.AsSlice())
+	InstallLockRecord{
+		version: rec.version
+		installedAtMs: rec.installedAtMs
+		dbDriver: rec.dbDriver
+		migrationsSha256: rec.migrationsSha256
+		adminId: rec.adminId
+		signatureHex: sigHex
+	}
+}
+
+/// Serializes a signed `InstallLockRecord` to deterministic JSON.
+pub fun FormatInstallLockJson(rec: InstallLockRecord) -> String {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append(#"{"schema":"tram-install-lock-v1","version":"#)
+	AppendJsonQuoted(sb, rec.version)
+	sb.Append(#","installed_at_ms":"#)
+	sb.AppendI64(rec.installedAtMs)
+	sb.Append(#","db_driver":"#)
+	AppendJsonQuoted(sb, rec.dbDriver)
+	sb.Append(#","migrations_sha256":"#)
+	AppendJsonQuoted(sb, rec.migrationsSha256)
+	sb.Append(#","admin_id":"#)
+	AppendJsonQuoted(sb, rec.adminId)
+	sb.Append(#","signature_hex":"#)
+	AppendJsonQuoted(sb, rec.signatureHex)
+	sb.Append("}\n")
+	sb.Build()
+}
+
+/// Parses and cryptographically verifies an `install.lock` payload in constant time.
+pub fun VerifyInstallLock(raw: String, signingKey: Slice[U8]) -> InstallLockRecord ! TramError {
+	let v = match json.Parse(raw) {
+		.Ok(parsed) => parsed
+		.Err(_) => return .Err(TramError.AuditTampered("tram: install.lock is corrupted or malformed JSON"))
+	}
+	let schema = match v.Get("schema") {
+		.Some(.Str(s)) => s
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing schema version"))
+	}
+	if schema != "tram-install-lock-v1" {
+		return .Err(TramError.AuditTampered("tram: install.lock unsupported schema"))
+	}
+	let version = match v.Get("version") {
+		.Some(.Str(s)) => s
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing version"))
+	}
+	let installedAtMs = match v.Get("installed_at_ms") {
+		.Some(.Int(n)) => n
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing installed_at_ms"))
+	}
+	let dbDriver = match v.Get("db_driver") {
+		.Some(.Str(s)) => s
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing db_driver"))
+	}
+	let migrationsSha = match v.Get("migrations_sha256") {
+		.Some(.Str(s)) => s
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing migrations_sha256"))
+	}
+	let adminId = match v.Get("admin_id") {
+		.Some(.Str(s)) => s
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing admin_id"))
+	}
+	let sigHex = match v.Get("signature_hex") {
+		.Some(.Str(s)) => s
+		_ => return .Err(TramError.AuditTampered("tram: install.lock missing signature_hex"))
+	}
+	if version.Len() == 0 || dbDriver.Len() == 0 || migrationsSha.Len() < 32 ||
+			adminId.Len() == 0 || sigHex.Len() != 64 {
+		return .Err(TramError.AuditTampered("tram: install.lock contains invalid or truncated fields"))
+	}
+	let recomputed = SignInstallLock(
+		InstallLockRecord{
+			version: version
+			installedAtMs: installedAtMs
+			dbDriver: dbDriver
+			migrationsSha256: migrationsSha
+			adminId: adminId
+			signatureHex: ""
+		},
+		signingKey,
+	)
+	if !ConstantTimeStrEq(sigHex, recomputed.signatureHex) {
+		return .Err(TramError.AuditTampered("tram: install.lock HMAC-SHA256 verification failed (file tampered)"))
+	}
+	.Ok(recomputed)
+}
+
+/// Validates administrator password against MLPS3 complexity AND common weak-password blocklist.
+pub fun ValidateInstallAdminPassword(password: String, policy: PasswordPolicy) -> Unit ! TramError {
+	try policy.Validate(password)
+	let lower = password.ToAsciiLower()
+	let blocked = [
+		"123456", "password", "qwerty", "admin123", "changeme", "letmein", "welcome1", "000000",
+		"111111", "abc12345", "root1234", "tram1234",
+	]
+	var i: I64 = 0
+	for i < blocked.Len() {
+		if lower.Contains(blocked[i]) {
+			return .Err(TramError.Unprocessable(
+				"WEAK_COMMON_PASSWORD",
+				"tram: password contains a disallowed common/weak pattern",
+				[
+					FieldError.New("admin_password", "common_password", "choose a non-dictionary strong password"),
+				],
+			))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a database URL against the selected driver and blocks control-character / CRLF injection.
+pub fun ValidateInstallDbUrl(driver: DbDriverKind, dbUrl: String) -> Unit ! TramError {
+	let u = dbUrl.Trim()
+	if u.Len() == 0 || u.Len() > 1024 {
+		return .Err(TramError.Unprocessable(
+			"INVALID_DB_URL",
+			"tram: database URL must be non-empty and <= 1024 bytes",
+			[FieldError.New("db_url", "invalid", "database URL required")],
+		))
+	}
+	let bs = u.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] < 0x20u8 || bs[i] == 0x7Fu8 {
+			return .Err(TramError.BadRequest("INVALID_DB_URL", "tram: control characters forbidden in database URL"))
+		}
+		i += 1
+	}
+	let okPrefix = match driver {
+		.LinDb => u.StartsWith("lindb://") || u.StartsWith("postgres://") || u.StartsWith("postgresql://")
+		.Postgres => u.StartsWith("postgres://") || u.StartsWith("postgresql://")
+		.Mysql => u.StartsWith("mysql://")
+		.Sqlite => u.StartsWith("sqlite://") || u.StartsWith("file:") || u == ":memory:"
+	}
+	if !okPrefix {
+		return .Err(TramError.Unprocessable(
+			"DB_URL_SCHEME_MISMATCH",
+			"tram: database URL scheme does not match driver '" + driver.ToString() + "'",
+			[
+				FieldError.New("db_url", "scheme_mismatch", "URL scheme must match selected db_driver"),
+			],
+		))
+	}
+	.Ok(.())
+}
+
+def InstallWizard {
+	/// Constructs a new `InstallWizard` with a pluggable `InstallLockStore` and `InstallDbAdapter`.
+	pub fun New(
+		cfg: InstallWizardConfig,
+		lockStore: dyn InstallLockStore,
+		dbAdapter: dyn InstallDbAdapter,
+	) -> InstallWizard ! TramError {
+		_ = try ValidateExternalFilePath(cfg.configOutputPath, "tram.toml")
+		let maxFail = if cfg.maxTokenFailures > 0 {
+			cfg.maxTokenFailures
+		} else {
+			DEFAULT_INSTALL_MAX_TOKEN_FAILURES
+		}
+		let effCfg = InstallWizardConfig{
+			appName: if cfg.appName.Trim().Len() > 0 {
+				cfg.appName.Trim()
+			} else {
+				"tram-app"
+			}
+			version: if cfg.version.Trim().Len() > 0 {
+				cfg.version.Trim()
+			} else {
+				VERSION
+			}
+			bootstrapToken: cfg.bootstrapToken.Trim()
+			lockSigningKey: cfg.lockSigningKey
+			configOutputPath: cfg.configOutputPath.Trim()
+			configWriter: cfg.configWriter
+			auditSink: cfg.auditSink
+			maxTokenFailures: maxFail
+			passwordPolicy: cfg.passwordPolicy
+			cookieSecure: cfg.cookieSecure
+		}
+
+		let rawKey = if effCfg.lockSigningKey.Len() >= 16 {
+			effCfg.lockSigningKey
+		} else {
+			"tram-install-lock-key:" + effCfg.appName + ":" + effCfg.version
+		}
+		let keyArr = hash.Sha256(rawKey.Bytes())
+		let keyBytes = List[U8].WithCapacity(32)
+		var ki: I64 = 0
+		for ki < 32 {
+			keyBytes.Push(keyArr[ki])
+			ki += 1
+		}
+
+		let initialToken = if effCfg.bootstrapToken.Len() > 0 {
+			effCfg.bootstrapToken
+		} else {
+			match LookupInstallTokenEnv() {
+				.Some(envTok) => envTok
+				.None => try GenerateInstallBootstrapToken()
+			}
+		}
+
+		// Determine if already locked on startup.
+		var alreadyInstalled = false
+		if let .Ok(.Some(existingRaw)) = lockStore.Read() {
+			if let .Ok(_) = VerifyInstallLock(existingRaw, keyBytes.AsSlice()) {
+				alreadyInstalled = true
+			}
+		}
+
+		let st = box InstallWizardState{
+			cfg: effCfg
+			lockStore: lockStore
+			dbAdapter: dbAdapter
+			lockKeyBytes: keyBytes
+			bootstrapToken: if alreadyInstalled { "" } else { initialToken }
+			failedTokenAttempts: 0
+			tokenLocked: false
+			installed: alreadyInstalled
+			sessions: Map[String, InstallSession].New()
+			dbTested: false
+			testedDriver: .LinDb
+			testedDbUrl: ""
+			configured: .None
+			migrationReport: .None
+			writtenToml: ""
+		}
+		.Ok(InstallWizard{ state: st; lock: NewTramLock() })
+	}
+
+	/// Returns the active one-time bootstrap token while uninstalled (empty string once locked).
+	pub fun BootstrapToken(self) -> String {
+		let lock = self.lock
+		LockTram(lock)
+		let t = if (*self.state).installed {
+			""
+		} else {
+			(*self.state).bootstrapToken
+		}
+		UnlockTram(lock)
+		t
+	}
+
+	/// Returns `true` if the bootstrap token has been locked out after repeated failures.
+	pub fun IsTokenLocked(self) -> Bool {
+		let lock = self.lock
+		LockTram(lock)
+		let locked = (*self.state).tokenLocked
+		UnlockTram(lock)
+		locked
+	}
+
+	/// Returns the last generated external `tram.toml` text (for inspection/tests).
+	pub fun WrittenToml(self) -> String {
+		let lock = self.lock
+		LockTram(lock)
+		let s = (*self.state).writtenToml
+		UnlockTram(lock)
+		s
+	}
+
+	/// Verifies the current external `install.lock` state (Unlocked / Locked / Tampered).
+	pub fun LockStatus(self) -> InstallLockStatus {
+		let lock = self.lock
+		LockTram(lock)
+		let store = (*self.state).lockStore
+		let keySlice = CloneSlice((*self.state).lockKeyBytes.AsSlice())
+		let memInstalled = (*self.state).installed
+		UnlockTram(lock)
+
+		match store.Read() {
+			.Err(e) => InstallLockStatus.Tampered(e.message)
+			.Ok(.None) => {
+				if memInstalled {
+					// Installed in memory but lock file disappeared -> fail closed!
+					InstallLockStatus.Tampered("tram: install.lock missing after installation completed")
+				} else {
+					InstallLockStatus.Unlocked
+				}
+			}
+			.Ok(.Some(raw)) => {
+				match VerifyInstallLock(raw, keySlice.AsSlice()) {
+					.Ok(rec) => InstallLockStatus.Locked(rec)
+					.Err(e) => InstallLockStatus.Tampered(e.message)
+				}
+			}
+		}
+	}
+
+	/// Returns `true` when installation is complete and locked (so `/_install*` permanently returns `404`).
+	pub fun IsInstalled(self) -> Bool {
+		match self.LockStatus() {
+			.Locked(_) => true
+			_ => false
+		}
+	}
+
+	/// Dispatches any `/_install` or `/_install/*` request through all 5 defense layers.
+	pub fun Dispatch(
+		self,
+		ctx: dyn RequestContext,
+		method: String,
+		path: String,
+		body: String,
+		prodMode: Bool,
+	) -> TramResponse {
+		// Layer 2: Permanent 404 fuse once locked, and fail-closed on tampered install.lock!
+		match self.LockStatus() {
+			.Locked(_) => {
+				return ProblemResponse(
+					TramError.NotFound("ROUTE_NOT_FOUND", "tram: route not found"),
+					path,
+					ctx.TraceId(),
+					prodMode,
+				)
+			}
+			.Tampered(reason) => {
+				return ProblemResponse(
+					TramError.New(.AuditTampered, "INSTALL_LOCK_TAMPERED", reason),
+					path,
+					ctx.TraceId(),
+					prodMode,
+				)
+			}
+			.Unlocked => {}
+		}
+
+		// Layer 3: Per-response CSPRNG CSP nonce (fail-closed 500 on CSPRNG error).
+		let cspNonce = match GenerateCspNonce() {
+			.Ok(n) => n
+			.Err(e) => return ProblemResponse(e, path, ctx.TraceId(), prodMode)
+		}
+		let m = method.ToAsciiUpper()
+
+		if m == "GET" && (path == "/_install" || path == "/_install/") {
+			return self.HandleGetIndex(ctx, cspNonce, prodMode)
+		}
+		if m != "POST" {
+			return ProblemResponse(
+				TramError.NotFound("ROUTE_NOT_FOUND", "tram: route not found"),
+				path,
+				ctx.TraceId(),
+				prodMode,
+			)
+		}
+
+		// Parse optional JSON body cleanly.
+		let parsedOpt: ?json.Value = if body.Trim().Len() > 0 {
+			match json.Parse(body) {
+				.Ok(v) => .Some(v)
+				.Err(_) => {
+					return self.InstallErrorResponse(
+						TramError.BadRequest("INVALID_JSON", "tram: install request body must be valid JSON"),
+						path,
+						ctx.TraceId(),
+						cspNonce,
+						prodMode,
+					)
+				}
+			}
+		} else {
+			.None
+		}
+
+		// Layer 3 + Layer 1: Constant-time CSRF + Bootstrap Token (5-fail lockout).
+		if let .Err(e) = self.VerifyCsrfAndToken(ctx, parsedOpt) {
+			return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+
+		if path == "/_install/check" {
+			return self.HandleStepCheck(cspNonce, prodMode)
+		}
+		if path == "/_install/test-db" {
+			return self.HandleStepTestDb(ctx, parsedOpt, path, cspNonce, prodMode)
+		}
+		if path == "/_install/configure" {
+			return self.HandleStepConfigure(ctx, parsedOpt, path, cspNonce, prodMode)
+		}
+		if path == "/_install/migrate" {
+			return self.HandleStepMigrate(ctx, path, cspNonce, prodMode)
+		}
+		if path == "/_install/finish" {
+			return self.HandleStepFinish(ctx, path, cspNonce, prodMode)
+		}
+
+		ProblemResponse(TramError.NotFound("ROUTE_NOT_FOUND", "tram: route not found"), path, ctx.TraceId(), prodMode)
+	}
+
+	fun InstallSecurityHeaders(self, cspNonce: String, prodMode: Bool) -> Map[String, String] {
+		let hdrs = DefaultSecurityHeaders(cspNonce, prodMode)
+		hdrs.Set("Cache-Control", "no-store")
+		hdrs.Set("Referrer-Policy", "no-referrer")
+		hdrs.Set("X-Frame-Options", "DENY")
+		hdrs
+	}
+
+	fun InstallJsonResponse(self, status: I64, body: String, cspNonce: String, prodMode: Bool) -> TramResponse {
+		TramResponse{
+			status: status
+			contentType: "application/json; charset=utf-8"
+			headers: self.InstallSecurityHeaders(cspNonce, prodMode)
+			body: body
+		}
+	}
+
+	fun InstallErrorResponse(
+		self,
+		err: TramError,
+		path: String,
+		traceId: String,
+		cspNonce: String,
+		prodMode: Bool,
+	) -> TramResponse {
+		let pd = err.ToProblemDetail(path, traceId, prodMode)
+		let hdrs = self.InstallSecurityHeaders(cspNonce, prodMode)
+		if err.retryAfterSec > 0 {
+			hdrs.Set("Retry-After", err.retryAfterSec.ToString())
+		}
+		TramResponse{
+			status: pd.status
+			contentType: PROBLEM_JSON_CONTENT_TYPE
+			headers: hdrs
+			body: pd.ToJson()
+		}
+	}
+
+	fun IssueInstallSession(self) -> InstallSession ! TramError {
+		let sidRnd = match rand.Bytes(16) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+		}
+		let csrfRnd = match rand.Bytes(16) {
+			.Ok(bs) => bs
+			.Err(e) => {
+				ZeroizeBytes(sidRnd)
+				return .Err(TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+			}
+		}
+		let sid = HexEncode(sidRnd.AsSlice())
+		let csrf = HexEncode(csrfRnd.AsSlice())
+		ZeroizeBytes(sidRnd)
+		ZeroizeBytes(csrfRnd)
+		let sess = InstallSession{
+			sid: sid
+			csrfToken: csrf
+			tokenVerified: false
+			createdAtMs: time.SystemTime.Now().UnixMillis()
+		}
+		let lock = self.lock
+		LockTram(lock)
+		if (*self.state).sessions.Len() >= 64 {
+			(*self.state).sessions.Clear()
+		}
+		(*self.state).sessions.Set(sid, sess)
+		UnlockTram(lock)
+		.Ok(sess)
+	}
+
+	fun HandleGetIndex(self, ctx: dyn RequestContext, cspNonce: String, prodMode: Bool) -> TramResponse {
+		let sess = match self.IssueInstallSession() {
+			.Ok(s) => s
+			.Err(e) => return self.InstallErrorResponse(e, "/_install", ctx.TraceId(), cspNonce, prodMode)
+		}
+		let hdrs = self.InstallSecurityHeaders(cspNonce, prodMode)
+		let cookieSecure = (*self.state).cfg.cookieSecure || prodMode
+		let sidCookie = FormatInstallCookie(INSTALL_SESSION_COOKIE, sess.sid, cookieSecure, true)
+		hdrs.Set("Set-Cookie", sidCookie)
+		hdrs.Set("X-Install-CSRF", sess.csrfToken)
+
+		let accept = (ctx.Header("Accept") ?? "").ToAsciiLower()
+		if accept.Contains("application/json") {
+			let sb = StringBuilder.WithCapacity(256)
+			sb.Append(#"{"status":"ready_to_install","version":"#)
+			AppendJsonQuoted(sb, (*self.state).cfg.version)
+			sb.Append(#","app_name":"#)
+			AppendJsonQuoted(sb, (*self.state).cfg.appName)
+			sb.Append(#","csrf_token":"#)
+			AppendJsonQuoted(sb, sess.csrfToken)
+			sb.Append(#","session_cookie":"#)
+			AppendJsonQuoted(sb, INSTALL_SESSION_COOKIE + "=" + sess.sid)
+			sb.Append(#","steps":["check","test-db","configure","migrate","finish"]}"#)
+			return TramResponse{
+				status: 200
+				contentType: "application/json; charset=utf-8"
+				headers: hdrs
+				body: sb.Build()
+			}
+		}
+
+		let html = RenderInstallWizardHtml(
+			(*self.state).cfg.appName,
+			(*self.state).cfg.version,
+			sess.csrfToken,
+			cspNonce,
+		)
+		TramResponse{
+			status: 200
+			contentType: "text/html; charset=utf-8"
+			headers: hdrs
+			body: html
+		}
+	}
+
+	fun VerifyCsrfAndToken(self, ctx: dyn RequestContext, bodyJson: ?json.Value) -> Unit ! TramError {
+		// Reject cross-site browser requests unconditionally.
+		if let .Some(site) = ctx.Header("Sec-Fetch-Site") {
+			if site.Trim().ToAsciiLower() == "cross-site" {
+				return .Err(TramError.Forbidden("CSRF_CROSS_SITE", "tram: cross-site install request blocked"))
+			}
+		}
+
+		let cookieHdr = ctx.Header("Cookie") ?? ""
+		let sidOpt = ExtractCookieFromRaw(cookieHdr, INSTALL_SESSION_COOKIE)
+		let sid = match sidOpt {
+			.Some(s) => s
+			.None => return .Err(TramError.Forbidden(
+				"INSTALL_SESSION_REQUIRED",
+				"tram: missing tram_install_sid session cookie; visit GET /_install first",
+			))
+		}
+
+		var submittedCsrf = (ctx.Header("X-CSRF-Token") ?? "").Trim()
+		if submittedCsrf.Len() == 0 {
+			if let .Some(v) = bodyJson {
+				if let .Some(.Str(c)) = v.Get("csrf_token") {
+					submittedCsrf = c.Trim()
+				}
+			}
+		}
+		if submittedCsrf.Len() < 16 {
+			return .Err(TramError.Forbidden("CSRF_MISSING", "tram: missing X-CSRF-Token"))
+		}
+
+		var submittedToken = (ctx.Header("X-Install-Token") ?? "").Trim()
+		if submittedToken.Len() == 0 {
+			if let .Some(v) = bodyJson {
+				if let .Some(.Str(t)) = v.Get("bootstrap_token") {
+					submittedToken = t.Trim()
+				}
+			}
+		}
+
+		let lock = self.lock
+		LockTram(lock)
+		defer {
+			UnlockTram(lock)
+		}
+		if (*self.state).installed {
+			return .Err(TramError.NotFound("ROUTE_NOT_FOUND", "tram: route not found"))
+		}
+		let sess = match (*self.state).sessions.Get(sid) {
+			.Some(s) => s
+			.None => return .Err(TramError.Forbidden("INSTALL_SESSION_INVALID", "tram: invalid or expired install session"))
+		}
+		if !ConstantTimeStrEq(submittedCsrf, sess.csrfToken) {
+			return .Err(TramError.Forbidden("CSRF_MISMATCH", "tram: install CSRF token verification failed"))
+		}
+		if (*self.state).tokenLocked {
+			return .Err(TramError.New(
+				.TooManyRequests,
+				"INSTALL_TOKEN_LOCKED",
+				"tram: installation locked after repeated invalid bootstrap token attempts",
+			))
+		}
+		if submittedToken.Len() > 0 {
+			if !ConstantTimeStrEq(submittedToken, (*self.state).bootstrapToken) {
+				(*self.state).failedTokenAttempts += 1
+				if (*self.state).failedTokenAttempts >= (*self.state).cfg.maxTokenFailures {
+					(*self.state).tokenLocked = true
+					return .Err(TramError.New(.TooManyRequests, "INSTALL_TOKEN_LOCKED", "tram: installation locked after " +
+						(*self.state).cfg.maxTokenFailures.ToString() +
+						" failed bootstrap token attempts"))
+				}
+				return .Err(TramError.Unauthorized("INVALID_INSTALL_TOKEN", "tram: invalid bootstrap token"))
+			}
+			(*self.state).failedTokenAttempts = 0
+			(*self.state).sessions.Set(sid, InstallSession{
+				sid: sess.sid
+				csrfToken: sess.csrfToken
+				tokenVerified: true
+				createdAtMs: sess.createdAtMs
+			})
+			return .Ok(.())
+		}
+		if !sess.tokenVerified {
+			return .Err(TramError.Unauthorized("INSTALL_TOKEN_REQUIRED", "tram: X-Install-Token or bootstrap_token required"))
+		}
+		.Ok(.())
+	}
+
+	fun HandleStepCheck(self, cspNonce: String, prodMode: Bool) -> TramResponse {
+		let hasFs = InstallHostHasFs()
+		let csprngOk = match GenerateCspNonce() {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+		let sb = StringBuilder.WithCapacity(384)
+		sb.Append(#"{"step":"check","ok":true,"checks":[{"name":"csprng","status":"#)
+		sb.Append(if csprngOk { #""pass""# } else { #""fail""# })
+		sb.Append(#"},{"name":"install_lock","status":"unlocked"},{"name":"filesystem","status":"#)
+		sb.Append(if hasFs { #""pass""# } else { #""memory_mode""# })
+		sb.Append(#"},{"name":"external_config_target","status":"pass","path":"#)
+		AppendJsonQuoted(sb, (*self.state).cfg.configOutputPath)
+		sb.Append("}]}")
+		self.InstallJsonResponse(200, sb.Build(), cspNonce, prodMode)
+	}
+
+	fun HandleStepTestDb(
+		self,
+		ctx: dyn RequestContext,
+		bodyJson: ?json.Value,
+		path: String,
+		cspNonce: String,
+		prodMode: Bool,
+	) -> TramResponse {
+		let v = match bodyJson {
+			.Some(j) => j
+			.None => return self.InstallErrorResponse(
+				TramError.BadRequest("MISSING_BODY", "tram: db_driver and db_url required"),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+		let driverStr = JsonStrField(v, "db_driver", "lindb")
+		let dbUrl = JsonStrField(v, "db_url", "")
+		let driver = match DbDriverKind.Parse(driverStr) {
+			.Ok(d) => d
+			.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+		let detail = match (*self.state).dbAdapter.TestConnection(driver, dbUrl) {
+			.Ok(msg) => msg
+			.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+		let lock = self.lock
+		LockTram(lock)
+		(*self.state).dbTested = true
+		(*self.state).testedDriver = driver
+		(*self.state).testedDbUrl = dbUrl.Trim()
+		UnlockTram(lock)
+
+		let sb = StringBuilder.WithCapacity(192)
+		sb.Append(#"{"step":"test-db","ok":true,"db_driver":"#)
+		AppendJsonQuoted(sb, driver.ToString())
+		sb.Append(#","detail":"#)
+		AppendJsonQuoted(sb, detail)
+		sb.AppendByte(b'}')
+		self.InstallJsonResponse(200, sb.Build(), cspNonce, prodMode)
+	}
+
+	fun HandleStepConfigure(
+		self,
+		ctx: dyn RequestContext,
+		bodyJson: ?json.Value,
+		path: String,
+		cspNonce: String,
+		prodMode: Bool,
+	) -> TramResponse {
+		let v = match bodyJson {
+			.Some(j) => j
+			.None => return self.InstallErrorResponse(
+				TramError.BadRequest("MISSING_BODY", "tram: configuration payload required"),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+		let appName = JsonStrField(v, "app_name", (*self.state).cfg.appName).Trim()
+		if appName.Len() == 0 || appName.Len() > 64 {
+			return self.InstallErrorResponse(
+				TramError.Unprocessable(
+					"INVALID_APP_NAME",
+					"tram: app_name must be 1..64 bytes",
+					[FieldError.New("app_name", "invalid", "app_name must be 1..64 bytes")],
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+		let env = match AppEnv.Parse(JsonStrField(v, "env", "prod")) {
+			.Ok(e) => e
+			.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+		let host = JsonStrField(v, "host", "0.0.0.0").Trim()
+		let port = JsonIntField(v, "port", 8080)
+		if port <= 0 || port > 65535 {
+			return self.InstallErrorResponse(
+				TramError.Unprocessable(
+					"INVALID_PORT",
+					"tram: port must be in 1..65535",
+					[FieldError.New("port", "range", "port must be in 1..65535")],
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+
+		let lock = self.lock
+		LockTram(lock)
+		let defaultDriver = if (*self.state).dbTested {
+			(*self.state).testedDriver.ToString()
+		} else {
+			"lindb"
+		}
+		let defaultDbUrl = if (*self.state).dbTested {
+			(*self.state).testedDbUrl
+		} else {
+			"lindb://127.0.0.1:5432/" + appName
+		}
+		UnlockTram(lock)
+
+		let dbDriver = match DbDriverKind.Parse(JsonStrField(v, "db_driver", defaultDriver)) {
+			.Ok(d) => d
+			.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+		let dbUrl = JsonStrField(v, "db_url", defaultDbUrl).Trim()
+		if let .Err(e) = ValidateInstallDbUrl(dbDriver, dbUrl) {
+			return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+
+		let adminUsername = JsonStrField(v, "admin_username", "sysadmin").Trim()
+		let adminEmail = JsonStrField(v, "admin_email", "admin@example.com").Trim()
+		let adminPassword = JsonStrField(v, "admin_password", "")
+		if adminUsername.Len() < 3 || adminUsername.Len() > 64 {
+			return self.InstallErrorResponse(
+				TramError.Unprocessable(
+					"INVALID_ADMIN_USERNAME",
+					"tram: admin_username must be 3..64 chars",
+					[FieldError.New("admin_username", "length", "must be 3..64 characters")],
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+		if !adminEmail.Contains("@") || adminEmail.Len() < 5 {
+			return self.InstallErrorResponse(
+				TramError.Unprocessable(
+					"INVALID_ADMIN_EMAIL",
+					"tram: admin_email must be a valid email",
+					[FieldError.New("admin_email", "format", "valid email address required")],
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+		let policy = (*self.state).cfg.passwordPolicy
+		if let .Err(e) = ValidateInstallAdminPassword(adminPassword, policy) {
+			return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+		let adminHash = match policy.Hash(adminPassword) {
+			.Ok(h) => h
+			.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+		let adminId = uuid.NewV7().ToString()
+
+		// Optional MLPS3 Three-Officer provisioning (distinct accounts for sysadmin, secadmin, auditor).
+		let threeOfficer = JsonBoolField(v, "three_officer", false)
+		let officers: List[InstalledAdminAccount] = []
+		if threeOfficer {
+			let secUser = JsonStrField(v, "secadmin_username", "secadmin").Trim()
+			let secPass = JsonStrField(v, "secadmin_password", "")
+			let audUser = JsonStrField(v, "auditor_username", "auditor").Trim()
+			let audPass = JsonStrField(v, "auditor_password", "")
+			if secUser.Len() < 3 || audUser.Len() < 3 || secUser == adminUsername ||
+					audUser == adminUsername || secUser == audUser {
+				return self.InstallErrorResponse(
+					TramError.Unprocessable(
+						"MLPS3_THREE_OFFICER_DUPLICATE",
+						"tram: MLPS3 three-officer accounts must use 3 distinct usernames",
+						[
+							FieldError.New(
+								"three_officer",
+								"distinct_accounts",
+								"sysadmin, secadmin, and auditor must be distinct",
+							),
+						],
+					),
+					path,
+					ctx.TraceId(),
+					cspNonce,
+					prodMode,
+				)
+			}
+			if let .Err(e) = ValidateInstallAdminPassword(secPass, policy) {
+				return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			if let .Err(e) = ValidateInstallAdminPassword(audPass, policy) {
+				return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			let secHash = match policy.Hash(secPass) {
+				.Ok(h) => h
+				.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			let audHash = match policy.Hash(audPass) {
+				.Ok(h) => h
+				.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			if let .Err(e) = AssertThreeOfficerSeparation(["sysadmin"]) {
+				return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			if let .Err(e) = AssertThreeOfficerSeparation(["secadmin"]) {
+				return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			if let .Err(e) = AssertThreeOfficerSeparation(["auditor"]) {
+				return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+			officers.Push(InstalledAdminAccount{
+				id: adminId
+				username: adminUsername
+				email: adminEmail
+				role: "sysadmin"
+				passwordHash: adminHash
+			})
+			officers.Push(InstalledAdminAccount{
+				id: uuid.NewV7().ToString()
+				username: secUser
+				email: JsonStrField(v, "secadmin_email", "secadmin@example.com").Trim()
+				role: "secadmin"
+				passwordHash: secHash
+			})
+			officers.Push(InstalledAdminAccount{
+				id: uuid.NewV7().ToString()
+				username: audUser
+				email: JsonStrField(v, "auditor_email", "auditor@example.com").Trim()
+				role: "auditor"
+				passwordHash: audHash
+			})
+		} else {
+			officers.Push(InstalledAdminAccount{
+				id: adminId
+				username: adminUsername
+				email: adminEmail
+				role: "admin"
+				passwordHash: adminHash
+			})
+		}
+
+		// Generate high-entropy CSPRNG JWT secret (64 hex chars = 256 bits) if not supplied.
+		var jwtSecret = JsonStrField(v, "jwt_secret", "").Trim()
+		if jwtSecret.Len() == 0 {
+			let secRnd = match rand.Bytes(32) {
+				.Ok(bs) => bs
+				.Err(e) => return self.InstallErrorResponse(
+					TramError.Crypto("CSPRNG_FAILED", e.ToString()),
+					path,
+					ctx.TraceId(),
+					cspNonce,
+					prodMode,
+				)
+			}
+			jwtSecret = HexEncode(secRnd.AsSlice())
+			ZeroizeBytes(secRnd)
+		} else if !IsStrongSecret(jwtSecret) {
+			return self.InstallErrorResponse(
+				TramError.Unprocessable(
+					"WEAK_SECRET",
+					"tram: jwt_secret must be >= 32 high-entropy bytes",
+					[
+						FieldError.New("jwt_secret", "weak_secret", "must be >= 32 high-entropy bytes"),
+					],
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+
+		let tomlText = BuildExternalTramToml(appName, env, host, port, dbDriver, dbUrl, jwtSecret)
+		// Validate generated TOML parses cleanly via TramConfig.Load!
+		if let .Err(e) = TramConfig.Load(.Some(tomlText), Map[String, String].New(), Map[String, String].New()) {
+			return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+
+		let pending = PendingInstallConfig{
+			appName: appName
+			env: env
+			host: host
+			port: port
+			dbDriver: dbDriver
+			dbUrl: dbUrl
+			jwtSecret: jwtSecret
+			adminId: adminId
+			adminUsername: adminUsername
+			adminEmail: adminEmail
+			adminPasswordHash: adminHash
+			threeOfficerMode: threeOfficer
+			officers: officers
+			tomlPreview: tomlText
+		}
+		LockTram(lock)
+		(*self.state).configured = .Some(pending)
+		UnlockTram(lock)
+
+		let sb = StringBuilder.WithCapacity(384)
+		sb.Append(#"{"step":"configure","ok":true,"admin_id":"#)
+		AppendJsonQuoted(sb, adminId)
+		sb.Append(#","admin_username":"#)
+		AppendJsonQuoted(sb, adminUsername)
+		sb.Append(#","password_hash_scheme":"#)
+		let scheme = if adminHash.StartsWith("$argon2id$") {
+			"argon2id"
+		} else {
+			"fallback"
+		}
+		AppendJsonQuoted(sb, scheme)
+		sb.Append(#","three_officer":"#)
+		sb.Append(if threeOfficer { "true" } else { "false" })
+		sb.Append(#","officers_count":"#)
+		sb.AppendI64(officers.Len())
+		sb.Append(#","config_output_path":"#)
+		AppendJsonQuoted(sb, (*self.state).cfg.configOutputPath)
+		sb.AppendByte(b'}')
+		self.InstallJsonResponse(200, sb.Build(), cspNonce, prodMode)
+	}
+
+	fun HandleStepMigrate(
+		self,
+		ctx: dyn RequestContext,
+		path: String,
+		cspNonce: String,
+		prodMode: Bool,
+	) -> TramResponse {
+		let lock = self.lock
+		LockTram(lock)
+		let cfgOpt = (*self.state).configured
+		let tested = (*self.state).dbTested
+		let fallbackDriver = (*self.state).testedDriver
+		let fallbackUrl = (*self.state).testedDbUrl
+		UnlockTram(lock)
+
+		let driver = match cfgOpt {
+			.Some(c) => c.dbDriver
+			.None => {
+				if !tested {
+					return self.InstallErrorResponse(
+						TramError.Conflict(
+							"CONFIGURE_REQUIRED",
+							"tram: complete /_install/test-db or /_install/configure before running migrations",
+						),
+						path,
+						ctx.TraceId(),
+						cspNonce,
+						prodMode,
+					)
+				}
+				fallbackDriver
+			}
+		}
+		let dbUrl = match cfgOpt {
+			.Some(c) => c.dbUrl
+			.None => fallbackUrl
+		}
+
+		// Fail-closed: any SQL / rolling-safety error clears migrationReport and NEVER writes install.lock!
+		let report = match (*self.state).dbAdapter.RunMigrations(driver, dbUrl) {
+			.Ok(r) => r
+			.Err(e) => {
+				LockTram(lock)
+				(*self.state).migrationReport = .None
+				UnlockTram(lock)
+				return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+		}
+		LockTram(lock)
+		(*self.state).migrationReport = .Some(report)
+		UnlockTram(lock)
+
+		let sb = StringBuilder.WithCapacity(512)
+		sb.Append(#"{"step":"migrate","ok":true,"driver":"#)
+		AppendJsonQuoted(sb, report.driver)
+		sb.Append(#","applied_count":"#)
+		sb.AppendI64(report.appliedCount)
+		sb.Append(#","total_count":"#)
+		sb.AppendI64(report.totalCount)
+		sb.Append(#","migrations_sha256":"#)
+		AppendJsonQuoted(sb, report.migrationsSha256)
+		sb.Append(#","files":["#)
+		var i: I64 = 0
+		for i < report.files.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			let f = report.files[i]
+			sb.Append(#"{"version":"#)
+			sb.AppendI64(f.version)
+			sb.Append(#","name":"#)
+			AppendJsonQuoted(sb, f.name)
+			sb.Append(#","sha256":"#)
+			AppendJsonQuoted(sb, f.sha256)
+			sb.Append(#","status":"#)
+			AppendJsonQuoted(sb, f.status)
+			sb.Append(#","duration_ms":"#)
+			sb.AppendI64(f.durationMs)
+			sb.AppendByte(b'}')
+			i += 1
+		}
+		sb.Append("]}")
+		self.InstallJsonResponse(200, sb.Build(), cspNonce, prodMode)
+	}
+
+	fun HandleStepFinish(
+		self,
+		ctx: dyn RequestContext,
+		path: String,
+		cspNonce: String,
+		prodMode: Bool,
+	) -> TramResponse {
+		let lock = self.lock
+		LockTram(lock)
+		let pendingOpt = (*self.state).configured
+		let migOpt = (*self.state).migrationReport
+		let outPath = (*self.state).cfg.configOutputPath
+		let customWriter = (*self.state).cfg.configWriter
+		let auditSink = (*self.state).cfg.auditSink
+		let version = (*self.state).cfg.version
+		let keyBytes = CloneSlice((*self.state).lockKeyBytes.AsSlice())
+		let lockStore = (*self.state).lockStore
+		UnlockTram(lock)
+
+		let pending = match pendingOpt {
+			.Some(c) => c
+			.None => return self.InstallErrorResponse(
+				TramError.Conflict(
+					"CONFIGURE_REQUIRED",
+					"tram: complete /_install/configure before finishing installation",
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+		let mig = match migOpt {
+			.Some(m) => m
+			.None => return self.InstallErrorResponse(
+				TramError.Conflict(
+					"MIGRATIONS_REQUIRED",
+					"tram: SQL migrations must succeed before writing install.lock",
+				),
+				path,
+				ctx.TraceId(),
+				cspNonce,
+				prodMode,
+			)
+		}
+
+		// 1. Write external tram.toml safely (TRAM006).
+		let writeRes = match customWriter {
+			.Some(writerFn) => writerFn(outPath, pending.tomlPreview)
+			.None => WriteExternalTramTomlAtomic(outPath, pending.tomlPreview)
+		}
+		if let .Err(e) = writeRes {
+			return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+
+		let nowMs = time.SystemTime.Now().UnixMillis()
+		// 2. Write genesis audit record (if AuditSink configured).
+		var auditSeq: I64 = 0
+		if let .Some(sink) = auditSink {
+			let ev = AuditEvent{
+				eventId: uuid.NewV7().ToString()
+				action: "system.install.complete"
+				resource: "system"
+				resourceId: pending.adminId
+				outcome: "allow"
+				actorId: pending.adminId
+				tenantId: DEFAULT_TENANT_ID
+				clientIp: ctx.ClientIp()
+				traceId: ctx.TraceId()
+				platform: ctx.ClientMeta().platform.ToString()
+				clientVersion: ctx.ClientMeta().clientVersion
+				detail: "driver=" + pending.dbDriver.ToString() + " migrations_sha256=" +
+					mig.migrationsSha256 + " three_officer=" + (if pending.threeOfficerMode {
+					"true"
+				} else {
+					"false"
+				})
+				timestampMs: nowMs
+			}
+			match sink.Append(ev) {
+				.Ok(receipt) => {
+					auditSeq = receipt.seq
+					_ = sink.Flush()
+				}
+				.Err(e) => return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+			}
+		}
+
+		// 3. Sign and atomically persist external install.lock.
+		let signedLock = SignInstallLock(
+			InstallLockRecord{
+				version: version
+				installedAtMs: nowMs
+				dbDriver: pending.dbDriver.ToString()
+				migrationsSha256: mig.migrationsSha256
+				adminId: pending.adminId
+				signatureHex: ""
+			},
+			keyBytes.AsSlice(),
+		)
+		let lockJson = FormatInstallLockJson(signedLock)
+		if let .Err(e) = lockStore.WriteAtomic(lockJson) {
+			return self.InstallErrorResponse(e, path, ctx.TraceId(), cspNonce, prodMode)
+		}
+
+		// 4. Permanently seal wizard state & purge bootstrap token / install sessions.
+		LockTram(lock)
+		(*self.state).installed = true
+		(*self.state).bootstrapToken = ""
+		(*self.state).sessions.Clear()
+		(*self.state).writtenToml = pending.tomlPreview
+		UnlockTram(lock)
+
+		let sb = StringBuilder.WithCapacity(384)
+		sb.Append(#"{"step":"finish","ok":true,"installed":true,"admin_id":"#)
+		AppendJsonQuoted(sb, pending.adminId)
+		sb.Append(#","db_driver":"#)
+		AppendJsonQuoted(sb, pending.dbDriver.ToString())
+		sb.Append(#","migrations_sha256":"#)
+		AppendJsonQuoted(sb, mig.migrationsSha256)
+		sb.Append(#","lock_signature_hex":"#)
+		AppendJsonQuoted(sb, signedLock.signatureHex)
+		sb.Append(#","genesis_audit_seq":"#)
+		sb.AppendI64(auditSeq)
+		sb.Append(#","next_url":"/_admin"}"#)
+		self.InstallJsonResponse(200, sb.Build(), cspNonce, prodMode)
+	}
+}
+
+/// Builds a strictly escaped external `tram.toml` file (TRAM006 compliant).
+pub fun BuildExternalTramToml(
+	appName: String,
+	env: AppEnv,
+	host: String,
+	port: I64,
+	dbDriver: DbDriverKind,
+	dbUrl: String,
+	jwtSecret: String,
+) -> String {
+	let sb = StringBuilder.WithCapacity(512)
+	sb.Append("# Generated by tram /_install wizard (external runtime config; NEVER @Embed)\n\n")
+	sb.Append("[app]\nname = \"")
+	sb.Append(EscapeTomlString(appName))
+	sb.Append(#""\#nenv = ""#)
+	sb.Append(EscapeTomlString(env.ToString()))
+	sb.Append(#""\#n\#n[server]\#nhost = ""#)
+	sb.Append(EscapeTomlString(host))
+	sb.Append("\"\nport = ")
+	sb.AppendI64(port)
+	sb.Append("\nshutdown_timeout_sec = 30\n\n[database]\ndriver = \"")
+	sb.Append(EscapeTomlString(dbDriver.ToString()))
+	sb.Append(#""\#nurl = ""#)
+	sb.Append(EscapeTomlString(dbUrl))
+	sb.Append("""
+		"
+		max_open = 16
+		max_idle = 8
+		max_queries_per_request = 30
+		slow_query_ms = 200
+
+		[auth]
+		jwt_secret = "
+		""")
+	sb.Append(EscapeTomlString(jwtSecret))
+	sb.Append("""
+		"
+		access_ttl_sec = 900
+		refresh_ttl_sec = 604800
+		cookie_secure = true
+
+		[audit]
+		retention_days = 180
+
+		[docs]
+		enabled_in_prod = false
+		require_admin = true
+
+		""")
+	sb.Build()
+}
+
+fun FormatInstallCookie(name: String, value: String, secure: Bool, httpOnly: Bool) -> String {
+	let sb = StringBuilder.WithCapacity(128)
+	sb.Append(name)
+	sb.AppendByte(b'=')
+	sb.Append(value)
+	sb.Append("; Path=/_install; SameSite=Strict")
+	if httpOnly {
+		sb.Append("; HttpOnly")
+	}
+	if secure {
+		sb.Append("; Secure")
+	}
+	sb.Build()
+}
+
+fun ExtractCookieFromRaw(raw: String, cookieName: String) -> ?String {
+	if raw.Len() == 0 {
+		return .None
+	}
+	let parts = raw.Split(";")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let kv = parts[i].Trim()
+		let eqIdx = FindByteIndex(kv, b'=')
+		if eqIdx > 0 {
+			let name = kv.Slice(0, eqIdx).Trim()
+			if name == cookieName {
+				return .Some(kv.Slice(eqIdx + 1, kv.Len()).Trim())
+			}
+		}
+		i += 1
+	}
+	.None
+}
+
+fun JsonStrField(v: json.Value, key: String, fallback: String) -> String {
+	match v.Get(key) {
+		.Some(.Str(s)) => s
+		_ => fallback
+	}
+}
+
+fun JsonIntField(v: json.Value, key: String, fallback: I64) -> I64 {
+	match v.Get(key) {
+		.Some(.Int(n)) => n
+		_ => fallback
+	}
+}
+
+fun JsonBoolField(v: json.Value, key: String, fallback: Bool) -> Bool {
+	match v.Get(key) {
+		.Some(.Bool(b)) => b
+		_ => fallback
+	}
+}
+
+/// Renders the zero-CDN Mobile-First HTML5 5-step ThinkPHP-style `/_install` wizard UI with strict CSPRNG CSP nonce.
+fun RenderInstallWizardHtml(appName: String, version: String, csrfToken: String, cspNonce: String) -> String {
+	let safeName = EscapeHtmlText(appName)
+	let safeVer = EscapeHtmlText(version)
+	let safeCsrf = EscapeHtmlText(csrfToken)
+	let safeNonce = EscapeHtmlText(cspNonce)
+	let sb = StringBuilder.WithCapacity(4096)
+	sb.Append(#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">"#)
+	sb.Append(#"<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">"#)
+	sb.Append(#"<meta name="tram-install-csrf" content=""#)
+	sb.Append(safeCsrf)
+	sb.Append(#""><title>"#)
+	sb.Append(safeName)
+	sb.Append(" — Tram Setup Wizard</title>")
+	sb.Append("<style>:root{--bg:#0f172a;--card:#1e293b;--fg:#f8fafc;--muted:#94a3b8;--accent:#06b6d4;--err:#f43f5e;--ok:#10b981}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);padding:1rem}.wrap{max-width:760px;margin:0 auto}.card{background:var(--card);border:1px solid #334155;border-radius:12px;padding:1.25rem;margin-bottom:1rem}.steps{display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem}.pill{padding:.25rem .65rem;border-radius:999px;background:#334155;font-size:.8rem}.pill.active{background:var(--accent);color:#042f2e;font-weight:700}label{display:block;font-size:.85rem;color:var(--muted);margin:.5rem 0 .2rem}input,select{width:100%;padding:.55rem .7rem;border-radius:8px;border:1px solid #475569;background:#0f172a;color:var(--fg)}button{margin-top:.75rem;padding:.6rem 1rem;border:0;border-radius:8px;background:var(--accent);color:#042f2e;font-weight:700;cursor:pointer}pre{background:#020617;padding:.75rem;border-radius:8px;overflow:auto;font-size:.8rem;color:#cbd5e1}</style>")
+	sb.Append(#"</head><body><main class="wrap"><header class="card"><h1>"#)
+	sb.Append(safeName)
+	sb.Append(" Installer</h1><p>tram v")
+	sb.Append(safeVer)
+	sb.Append(" • 5-Layer Hardened Setup Wizard (CSPRNG Token + Signed install.lock + @Embed Migrations)</p></header>")
+	sb.Append(#"<nav class="steps"><span class="pill active">1. Check</span><span class="pill">2. Test DB</span><span class="pill">3. Configure</span><span class="pill">4. Migrate</span><span class="pill">5. Finish</span></nav>"#)
+	sb.Append(#"<section class="card"><h2>Step 1 — Bootstrap Token &amp; Preflight</h2><label>One-Time Bootstrap Token (X-Install-Token)</label><input id="tok" type="password" placeholder="32-hex CSPRNG token"><button id="btn-check">1. Verify Environment</button></section>"#)
+	sb.Append(#"<section class="card"><h2>Step 2 — Database Connection</h2><label>Driver</label><select id="db-driver"><option value="lindb">lindb</option><option value="postgres">postgres</option><option value="mysql">mysql</option><option value="sqlite">sqlite</option></select><label>Database URL</label><input id="db-url" value="lindb://127.0.0.1:5432/"#)
+	sb.Append(safeName)
+	sb.Append(#""><button id="btn-db">2. Test DB Connection</button></section>"#)
+	sb.Append(#"<section class="card"><h2>Step 3 — Application &amp; Administrator</h2><label>App Name</label><input id="app-name" value=""#)
+	sb.Append(safeName)
+	sb.Append(#""><label>Admin Username</label><input id="adm-user" value="sysadmin"><label>Admin Email</label><input id="adm-email" value="admin@example.com"><label>Strong Admin Password (&gt;=12 chars, Upper/Lower/Digit/Symbol)</label><input id="adm-pass" type="password"><button id="btn-cfg">3. Validate &amp; Prepare Config</button></section>"#)
+	sb.Append(#"<section class="card"><h2>Step 4 &amp; 5 — Execute @Embed Migrations &amp; Seal install.lock</h2><button id="btn-mig">4. Run @Embed SQL Migrations</button> <button id="btn-fin">5. Write tram.toml &amp; Seal install.lock</button></section>"#)
+	sb.Append(#"<section class="card"><h2>Result</h2><pre id="out">Ready.</pre></section></main>"#)
+	sb.Append(#"<script nonce=""#)
+	sb.Append(safeNonce)
+	sb.Append(#"">const csrf=document.querySelector('meta[name="tram-install-csrf"]').content;const out=document.getElementById('out');async function postStep(url,payload){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf,'X-Install-Token':document.getElementById('tok').value},body:JSON.stringify(payload)});const t=await r.text();out.textContent='HTTP '+r.status+'\n'+t;}document.getElementById('btn-check').onclick=()=>postStep('/_install/check',{});document.getElementById('btn-db').onclick=()=>postStep('/_install/test-db',{db_driver:document.getElementById('db-driver').value,db_url:document.getElementById('db-url').value});document.getElementById('btn-cfg').onclick=()=>postStep('/_install/configure',{app_name:document.getElementById('app-name').value,db_driver:document.getElementById('db-driver').value,db_url:document.getElementById('db-url').value,admin_username:document.getElementById('adm-user').value,admin_email:document.getElementById('adm-email').value,admin_password:document.getElementById('adm-pass').value});document.getElementById('btn-mig').onclick=()=>postStep('/_install/migrate',{});document.getElementById('btn-fin').onclick=()=>postStep('/_install/finish',{});</script></body></html>"#)
+	sb.Build()
+}

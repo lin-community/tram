@@ -1,4 +1,4 @@
-//! `tram db`, `tram introspect --json`, `tram check --strict` (`TRAM001`–`TRAM007` + WASM sandbox), and `tram compliance check`.
+//! `tram db`, `tram introspect --json`, `tram check --strict` (`TRAM001`–`TRAM010` + WASM sandbox), and `tram compliance check`.
 
 import migrate
 import std.fs
@@ -237,7 +237,7 @@ fun CountMandatorySecurityTests(testPath: String) -> I64 {
 }
 
 // ============================================================================
-// `tram check --strict [dir]` (All 7 Static Guards TRAM001-TRAM007 + WASM Sandbox)
+// `tram check --strict [dir]` (All 10 Static Guards TRAM001-TRAM010 + WASM Sandbox)
 // ============================================================================
 
 struct CheckViolation {
@@ -250,6 +250,8 @@ struct CheckViolation {
 fun CmdCheck(args: List[String]) -> I64 {
 	let dir = FirstPositional(args, 2, ".")
 	let targetMode = GetFlagValue(args, "--target", "server").Trim().ToAsciiLower()
+	let maxFileLines = GetPositiveIntFlag(args, "--max-file-lines", 600)
+	let maxHandlerLines = GetPositiveIntFlag(args, "--max-handler-lines", 80)
 	let violations: List[CheckViolation] = []
 
 	// Check lin.toml for TRAM006 (path/pure hygiene) and Two-Tier WASM/Extension sandbox limits.
@@ -291,6 +293,15 @@ fun CmdCheck(args: List[String]) -> I64 {
 			}
 		}
 		let lines = src.Split("\n")
+		// TRAM010: File complexity ceiling on non-test `.lin` files under `app/`.
+		if !isTest && path.Contains("app/") && lines.Len() > maxFileLines {
+			violations.Push(CheckViolation{
+				file: path
+				line: lines.Len()
+				rule: "TRAM010"
+				message: "file exceeds max-file-lines ceiling (" + lines.Len().ToString() + " > " + maxFileLines.ToString() + ")"
+			})
+		}
 		var inForLoop = false
 		var loopDepth: I64 = 0
 		var li: I64 = 0
@@ -391,23 +402,140 @@ fun CmdCheck(args: List[String]) -> I64 {
 		fi += 1
 	}
 
-	// TRAM003 / TRAM005 / TRAM007 module-level checks across app/modules/<mod>/
+	// TRAM008: Block catch-all top-level directories under `app/`.
+	let appRoot = JoinPath(dir, "app")
+	if fs.IsDir(appRoot) {
+		if let .Ok(appEntries) = fs.ListEntries(appRoot) {
+			SortStrings(appEntries)
+			var ai: I64 = 0
+			for ai < appEntries.Len() {
+				let entry = appEntries[ai]
+				let full = JoinPath(appRoot, entry)
+				if fs.IsDir(full) && IsForbiddenJunkDirName(entry) {
+					violations.Push(CheckViolation{
+						file: full
+						line: 1
+						rule: "TRAM008"
+						message: "catch-all directory 'app/" + entry +
+							"' is forbidden; place domain code under app/modules/<mod>/"
+					})
+				}
+				ai += 1
+			}
+		}
+	}
+
+	// TRAM008: Enforce strict `^\d{4}_[a-z0-9_]+\.(up|down)\.sql$` naming & up/down pairing under `db/migrations/`.
+	let migRoot = JoinPath(dir, "db/migrations")
+	if fs.IsDir(migRoot) {
+		if let .Ok(migEntries) = fs.ListEntries(migRoot) {
+			SortStrings(migEntries)
+			let upSet = Map[String, Bool].New()
+			let downSet = Map[String, Bool].New()
+			let migKeys: List[String] = []
+			var gi: I64 = 0
+			for gi < migEntries.Len() {
+				let fname = migEntries[gi]
+				let full = JoinPath(migRoot, fname)
+				if fs.IsDir(full) || !IsValidMigrationFilename(fname) {
+					violations.Push(CheckViolation{
+						file: full
+						line: 1
+						rule: "TRAM008"
+						message: "migration entry '" + fname + #"' must match ^\d{4}_[a-z0-9_]+\.(up|down)\.sql$"#
+					})
+				} else if fname.EndsWith(".up.sql") {
+					let base = fname.Slice(0, fname.Len() - 7)
+					upSet.Set(base, true)
+					if !downSet.Has(base) {
+						migKeys.Push(base)
+					}
+				} else if fname.EndsWith(".down.sql") {
+					let base = fname.Slice(0, fname.Len() - 9)
+					downSet.Set(base, true)
+					if !upSet.Has(base) {
+						migKeys.Push(base)
+					}
+				}
+				gi += 1
+			}
+			var ki: I64 = 0
+			for ki < migKeys.Len() {
+				let base = migKeys[ki]
+				if upSet.Has(base) && !downSet.Has(base) {
+					violations.Push(CheckViolation{
+						file: JoinPath(migRoot, base + ".up.sql")
+						line: 1
+						rule: "TRAM008"
+						message: "migration '" + base + ".up.sql' is missing its paired '" + base + ".down.sql'"
+					})
+				} else if downSet.Has(base) && !upSet.Has(base) {
+					violations.Push(CheckViolation{
+						file: JoinPath(migRoot, base + ".down.sql")
+						line: 1
+						rule: "TRAM008"
+						message: "orphan migration '" + base + ".down.sql' has no paired '" + base + ".up.sql'"
+					})
+				}
+				ki += 1
+			}
+		}
+	}
+
+	// TRAM003 / TRAM005 / TRAM007 / TRAM008 / TRAM009 / TRAM010 module-level checks across app/modules/<mod>/
 	let modRoot = JoinPath(dir, "app/modules")
 	if fs.IsDir(modRoot) {
 		if let .Ok(mods) = fs.ListEntries(modRoot) {
+			SortStrings(mods)
 			var mi: I64 = 0
 			for mi < mods.Len() {
 				let m = mods[mi]
 				let mDir = JoinPath(modRoot, m)
 				if fs.IsDir(mDir) {
-					if m == "utils" || m == "common" {
+					if IsForbiddenJunkDirName(m) {
 						violations.Push(CheckViolation{
 							file: mDir
 							line: 1
-							rule: "TRAM007"
+							rule: "TRAM008"
 							message: "catch-all directory app/modules/" + m + " is forbidden; use domain vertical slices"
 						})
 					}
+					// TRAM010: Module directory MUST be lowercase snake_case.
+					if !IsLowerSnakeCase(m) {
+						violations.Push(CheckViolation{
+							file: mDir
+							line: 1
+							rule: "TRAM010"
+							message: "module directory '" + m + "' must be lowercase snake_case (^[a-z][a-z0-9_]*$)"
+						})
+					}
+
+					// TRAM008: Strict 7+1 (+ optional README.md) file whitelist inside app/modules/<mod>/.
+					if let .Ok(modFiles) = fs.ListEntries(mDir) {
+						SortStrings(modFiles)
+						var mfi: I64 = 0
+						for mfi < modFiles.Len() {
+							let fn = modFiles[mfi]
+							let full = JoinPath(mDir, fn)
+							let allowed = !fs.IsDir(full) &&
+								(fn == "model.lin" || fn == "schema.lin" || fn == "policy.lin" ||
+								fn == "repo.lin" || fn == "service.lin" || fn == "handler.lin" ||
+								fn == "jobs.lin" || fn == m + "_test.lin" || fn == "README.md")
+							if !allowed {
+								violations.Push(CheckViolation{
+									file: full
+									line: 1
+									rule: "TRAM008"
+									message: "disallowed file/directory '" + fn + "' in app/modules/" +
+										m +
+										"/ (allowed: model/schema/policy/repo/service/handler/jobs/" +
+										m + "_test.lin, README.md)"
+								})
+							}
+							mfi += 1
+						}
+					}
+
 					let testPath = JoinPath(mDir, m + "_test.lin")
 					let secCount = CountMandatorySecurityTests(testPath)
 					if secCount < 8 {
@@ -429,21 +557,43 @@ fun CmdCheck(args: List[String]) -> I64 {
 							})
 						}
 					}
-					// TRAM003: cross-module repo import check.
-					if let .Ok(svcSrc) = fs.ReadText(JoinPath(mDir, "service.lin")) {
-						var oi: I64 = 0
-						for oi < mods.Len() {
-							let other = mods[oi]
-							if other != m && svcSrc.Contains(other + ".repo") {
-								violations.Push(CheckViolation{
-									file: JoinPath(mDir, "service.lin")
-									line: 1
-									rule: "TRAM003"
-									message: "cross-module repo import '" + other + ".repo' forbidden; call service layer only"
-								})
-							}
-							oi += 1
-						}
+
+					let entity = ToEntityCamel(m)
+					let pluralCamel = ToUpperCamel(m)
+
+					// TRAM009 + TRAM010 on service.lin: no cross-module *Repo references & struct ends with Service.
+					let svcPath = JoinPath(mDir, "service.lin")
+					if let .Ok(svcSrc) = fs.ReadText(svcPath) {
+						CheckServiceGuardrails(svcPath, svcSrc, m, entity, pluralCamel, mods, violations)
+					}
+
+					// TRAM009 on model.lin & schema.lin + TRAM010 DTO suffix check on schema.lin.
+					let modelPath = JoinPath(mDir, "model.lin")
+					let modelNames: List[String] = []
+					if let .Ok(modelSrc) = fs.ReadText(modelPath) {
+						CheckPureDomainFile(modelPath, modelSrc, violations)
+						CollectPubStructNames(modelSrc, modelNames)
+					}
+					let schemaPath = JoinPath(mDir, "schema.lin")
+					if let .Ok(schemaSrc) = fs.ReadText(schemaPath) {
+						CheckPureDomainFile(schemaPath, schemaSrc, violations)
+						CheckSchemaNaming(schemaPath, schemaSrc, violations)
+					}
+
+					// TRAM010 on policy.lin (pub fun starts with Can/Authorize/Require) & repo.lin (pub struct ends with Repo).
+					let policyPath = JoinPath(mDir, "policy.lin")
+					if let .Ok(policySrc) = fs.ReadText(policyPath) {
+						CheckPolicyNaming(policyPath, policySrc, violations)
+					}
+					let repoPath = JoinPath(mDir, "repo.lin")
+					if let .Ok(repoSrc) = fs.ReadText(repoPath) {
+						CheckRepoNaming(repoPath, repoSrc, violations)
+					}
+
+					// TRAM009 (no raw model returns) & TRAM010 (--max-handler-lines) on handler.lin.
+					let handlerPath = JoinPath(mDir, "handler.lin")
+					if let .Ok(handlerSrc) = fs.ReadText(handlerPath) {
+						CheckHandlerGuardrails(handlerPath, handlerSrc, modelNames, maxHandlerLines, violations)
 					}
 				}
 				mi += 1
@@ -461,8 +611,351 @@ fun CmdCheck(args: List[String]) -> I64 {
 		Println("tram check --strict: FAILED (" + violations.Len().ToString() + " violation(s))")
 		return 2
 	}
-	Println("tram check --strict: PASS (TRAM001-TRAM007 clean, " + linFiles.Len().ToString() + " files checked)")
+	Println("tram check --strict: PASS (TRAM001-TRAM010 clean, " + linFiles.Len().ToString() + " files checked)")
 	0
+}
+
+fun IsForbiddenJunkDirName(name: String) -> Bool {
+	let lower = name.ToAsciiLower()
+	lower == "utils" || lower == "common" || lower == "helpers" || lower == "misc" || lower == "temp"
+}
+
+fun CollectPubStructNames(src: String, out: List[String]) {
+	let lines = src.Split("\n")
+	var i: I64 = 0
+	for i < lines.Len() {
+		let t = lines[i].Trim()
+		if t.StartsWith("pub struct ") {
+			let name = FirstIdentToken(t.Slice(11, t.Len()).Trim())
+			if name.Len() > 0 {
+				out.Push(name)
+			}
+		}
+		i += 1
+	}
+}
+
+fun CheckServiceGuardrails(
+	path: String,
+	src: String,
+	selfMod: String,
+	selfEntity: String,
+	selfPluralCamel: String,
+	allMods: List[String],
+	violations: List[CheckViolation],
+) {
+	let lines = src.Split("\n")
+	let allowedRepo1 = selfEntity + "Repo"
+	let allowedRepo2 = selfPluralCamel + "Repo"
+	var li: I64 = 0
+	for li < lines.Len() {
+		let code = StripLineCommentAndStrings(lines[li])
+		let t = code.Trim()
+		let lineNo = li + 1
+		if t.Len() > 0 {
+			// TRAM010: service.lin pub struct must end with Service.
+			if t.StartsWith("pub struct ") {
+				let sName = FirstIdentToken(t.Slice(11, t.Len()).Trim())
+				if sName.Len() > 0 && !sName.EndsWith("Service") {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM010"
+						message: "service.lin struct '" + sName + "' must end with 'Service'"
+					})
+				}
+			}
+			// TRAM009: check explicit `<other>.repo` references.
+			var oi: I64 = 0
+			for oi < allMods.Len() {
+				let other = allMods[oi]
+				if other != selfMod && code.Contains(other + ".repo") {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM009"
+						message: "cross-module repo reference '" + other + ".repo' forbidden; call *Service only"
+					})
+				}
+				oi += 1
+			}
+			// TRAM009: scan all `*Repo` identifiers; reject any Repo not belonging to this module.
+			let idents = ExtractIdentTokens(code)
+			var ii: I64 = 0
+			for ii < idents.Len() {
+				let id = idents[ii]
+				if id.Len() > 4 && id.EndsWith("Repo") && id != allowedRepo1 && id != allowedRepo2 {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM009"
+						message: "cross-module repository '" + id + "' forbidden in app/modules/" +
+							selfMod + "/service.lin; call cross-module *Service instead"
+					})
+				}
+				ii += 1
+			}
+		}
+		li += 1
+	}
+}
+
+fun CheckPureDomainFile(path: String, src: String, violations: List[CheckViolation]) {
+	let lines = src.Split("\n")
+	var li: I64 = 0
+	for li < lines.Len() {
+		let code = StripLineCommentAndStrings(lines[li])
+		let t = code.Trim()
+		let lineNo = li + 1
+		if t == "import db" || t.StartsWith("import db.") || t == "import sql_builder" ||
+				t.Contains(".repo") || t.Contains(".service") || t.Contains(".handler") {
+			violations.Push(CheckViolation{
+				file: path
+				line: lineNo
+				rule: "TRAM009"
+				message: "model.lin/schema.lin must stay pure and must not import db/repo/service/handler"
+			})
+		} else if t.Len() > 0 {
+			let idents = ExtractIdentTokens(code)
+			var ii: I64 = 0
+			for ii < idents.Len() {
+				let id = idents[ii]
+				if (id.Len() > 4 && id.EndsWith("Repo")) ||
+						(id.Len() > 7 && id.EndsWith("Service")) ||
+						(id.Len() > 7 && id.EndsWith("Handler")) {
+					violations.Push(CheckViolation{
+						file: path
+						line: lineNo
+						rule: "TRAM009"
+						message: "model.lin/schema.lin must not depend on '" + id + "'"
+					})
+				}
+				ii += 1
+			}
+		}
+		li += 1
+	}
+}
+
+fun CheckSchemaNaming(path: String, src: String, violations: List[CheckViolation]) {
+	let lines = src.Split("\n")
+	var li: I64 = 0
+	for li < lines.Len() {
+		let t = StripLineCommentAndStrings(lines[li]).Trim()
+		if t.StartsWith("pub struct ") {
+			let sName = FirstIdentToken(t.Slice(11, t.Len()).Trim())
+			let ok = sName.EndsWith("Req") || sName.EndsWith("Query") || sName.EndsWith("Resp") ||
+				sName.EndsWith("Dto") || sName.EndsWith("Item")
+			if sName.Len() > 0 && !ok {
+				violations.Push(CheckViolation{
+					file: path
+					line: li + 1
+					rule: "TRAM010"
+					message: "schema.lin pub struct '" + sName + "' must end with Req|Query|Resp|Dto|Item"
+				})
+			}
+		}
+		li += 1
+	}
+}
+
+fun CheckPolicyNaming(path: String, src: String, violations: List[CheckViolation]) {
+	let lines = src.Split("\n")
+	var li: I64 = 0
+	for li < lines.Len() {
+		let t = StripLineCommentAndStrings(lines[li]).Trim()
+		if t.StartsWith("pub fun ") {
+			let fnName = FirstIdentToken(t.Slice(8, t.Len()).Trim())
+			let ok = fnName == "New" || fnName.StartsWith("Can") || fnName.StartsWith("Authorize") ||
+				fnName.StartsWith("Require")
+			if fnName.Len() > 0 && !ok {
+				violations.Push(CheckViolation{
+					file: path
+					line: li + 1
+					rule: "TRAM010"
+					message: "policy.lin pub fun '" + fnName + "' must start with Can|Authorize|Require"
+				})
+			}
+		}
+		li += 1
+	}
+}
+
+fun CheckRepoNaming(path: String, src: String, violations: List[CheckViolation]) {
+	let lines = src.Split("\n")
+	var li: I64 = 0
+	for li < lines.Len() {
+		let t = StripLineCommentAndStrings(lines[li]).Trim()
+		if t.StartsWith("pub struct ") {
+			let sName = FirstIdentToken(t.Slice(11, t.Len()).Trim())
+			if sName.Len() > 0 && !sName.EndsWith("Repo") {
+				violations.Push(CheckViolation{
+					file: path
+					line: li + 1
+					rule: "TRAM010"
+					message: "repo.lin pub struct '" + sName + "' must end with 'Repo'"
+				})
+			}
+		}
+		li += 1
+	}
+}
+
+fun CheckHandlerGuardrails(
+	path: String,
+	src: String,
+	modelNames: List[String],
+	maxHandlerLines: I64,
+	violations: List[CheckViolation],
+) {
+	let lines = src.Split("\n")
+	var inFun = false
+	var funStartLine: I64 = 0
+	var funName = ""
+	var braceDepth: I64 = 0
+
+	var li: I64 = 0
+	for li < lines.Len() {
+		let code = StripLineCommentAndStrings(lines[li])
+		let t = code.Trim()
+		let lineNo = li + 1
+
+		// TRAM009: forbid returning raw model.lin entity from any pub fun in handler.lin.
+		if t.StartsWith("pub fun ") {
+			let arrowIdx = FindSubstrCli(t, "->", 0)
+			if arrowIdx > 0 {
+				var retPart = t.Slice(arrowIdx + 2, t.Len())
+				let braceIdx = FindCharIndex(retPart, b'{')
+				if braceIdx >= 0 {
+					retPart = retPart.Slice(0, braceIdx)
+				}
+				let retTokens = ExtractIdentTokens(retPart)
+				var ti: I64 = 0
+				for ti < retTokens.Len() {
+					var mi: I64 = 0
+					for mi < modelNames.Len() {
+						if retTokens[ti] == modelNames[mi] {
+							violations.Push(CheckViolation{
+								file: path
+								line: lineNo
+								rule: "TRAM009"
+								message: "handler.lin must not return raw model entity '" +
+									modelNames[mi] +
+									"'; return *Resp / CursorPage / TramResponse / SafeHtml instead"
+							})
+						}
+						mi += 1
+					}
+					ti += 1
+				}
+			}
+		}
+
+		// TRAM010: enforce --max-handler-lines per function in handler.lin.
+		if !inFun && (t.StartsWith("pub fun ") || t.StartsWith("fun ")) {
+			inFun = true
+			funStartLine = lineNo
+			let offset = if t.StartsWith("pub fun ") { 8 } else { 4 }
+			funName = FirstIdentToken(t.Slice(offset, t.Len()).Trim())
+			braceDepth = CountByte(code, b'{') - CountByte(code, b'}')
+			if braceDepth <= 0 && code.Contains("{") {
+				inFun = false
+			}
+		} else if inFun {
+			braceDepth = braceDepth + CountByte(code, b'{') - CountByte(code, b'}')
+			if braceDepth <= 0 {
+				let span = lineNo - funStartLine + 1
+				if span > maxHandlerLines {
+					violations.Push(CheckViolation{
+						file: path
+						line: funStartLine
+						rule: "TRAM010"
+						message: "handler function '" + funName + "' spans " + span.ToString() +
+							" lines (exceeds --max-handler-lines=" + maxHandlerLines.ToString() +
+							")"
+					})
+				}
+				inFun = false
+				braceDepth = 0
+			}
+		}
+		li += 1
+	}
+}
+
+fun StripLineCommentAndStrings(line: String) -> String {
+	let bs = line.Bytes()
+	let n = bs.Len()
+	let sb = StringBuilder.WithCapacity(n)
+	var inStr = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if inStr {
+			if b == b'\\' && i + 1 < n {
+				i += 2
+				continue
+			}
+			if b == b'"' {
+				inStr = false
+			}
+			sb.AppendByte(b' ')
+			i += 1
+			continue
+		}
+		if b == b'"' {
+			inStr = true
+			sb.AppendByte(b' ')
+			i += 1
+			continue
+		}
+		if b == b'/' && i + 1 < n && bs[i + 1] == b'/' {
+			break
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ExtractIdentTokens(code: String) -> List[String] {
+	let out: List[String] = []
+	let bs = code.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		let isStart = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+		if isStart {
+			let start = i
+			i += 1
+			for i < n {
+				let c = bs[i]
+				let ok = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+				if !ok {
+					break
+				}
+				i += 1
+			}
+			out.Push(code.Slice(start, i))
+		} else {
+			i += 1
+		}
+	}
+	out
+}
+
+fun CountByte(s: String, target: U8) -> I64 {
+	let bs = s.Bytes()
+	var c: I64 = 0
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == target {
+			c += 1
+		}
+		i += 1
+	}
+	c
 }
 
 // ============================================================================
