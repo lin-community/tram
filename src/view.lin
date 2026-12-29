@@ -303,10 +303,16 @@ def HtmlViewEngine {
 def HtmlViewEngine: ViewEngine {
 	pub fun RenderHtml(self, tplPath: String, ctx: tmpl.Context, slots: Map[String, SafeHtml]) -> SafeHtml ! TramError {
 		let composed = try self.ComposeTemplate(tplPath)
-		// Replace {{ slot("name") }} with unique placeholder tokens before grove.tmpl auto-escaping,
-		// then substitute the trusted SafeHtml fragments after grove.tmpl renders!
-		let tokenMap = Map[String, String].New()
-		let prepared = ReplaceSlotCallsWithTokens(composed, slots, tokenMap)
+		// Generate a fresh 128-bit CSPRNG nonce prefix per render so untrusted template variables
+		// can NEVER forge or hijack a slot placeholder token, then inject slots in a single pass.
+		let rnd = match rand.Bytes(16) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(TramError.Crypto("CSPRNG_FAILED", e.ToString()))
+		}
+		let slotPrefix = "__TRAM_SLOT_" + HexEncode(rnd.AsSlice()) + "_"
+		ZeroizeBytes(rnd)
+		let slotValues: List[String] = []
+		let prepared = ReplaceSlotCallsWithTokens(composed, slots, slotPrefix, slotValues)
 		let compiled = match tmpl.Template.Compile(prepared) {
 			.Ok(t) => t
 			.Err(e) => return .Err(TramError.Internal("TEMPLATE_COMPILE_FAILED", "tram: template compile error: " + e.ToString()))
@@ -315,7 +321,7 @@ def HtmlViewEngine: ViewEngine {
 			.Ok(s) => s
 			.Err(e) => return .Err(TramError.Internal("TEMPLATE_RENDER_FAILED", "tram: template render error: " + e.ToString()))
 		}
-		let finalHtml = InjectSlotTokens(rendered, tokenMap)
+		let finalHtml = InjectSlotTokensSinglePass(rendered, slotPrefix, slotValues)
 		.Ok(SafeHtml{ raw: finalHtml })
 	}
 
@@ -582,10 +588,14 @@ fun StripBlockTags(src: String) -> String {
 	sb.Build()
 }
 
-fun ReplaceSlotCallsWithTokens(src: String, slots: Map[String, SafeHtml], tokenMap: Map[String, String]) -> String {
+fun ReplaceSlotCallsWithTokens(
+	src: String,
+	slots: Map[String, SafeHtml],
+	slotPrefix: String,
+	slotValues: List[String],
+) -> String {
 	let sb = StringBuilder.WithCapacity(src.Len())
 	var pos: I64 = 0
-	var tokIdx: I64 = 0
 	let n = src.Len()
 	for pos < n {
 		let start = FindSubstr(src, "{{", pos)
@@ -602,14 +612,15 @@ fun ReplaceSlotCallsWithTokens(src: String, slots: Map[String, SafeHtml], tokenM
 		if expr.StartsWith("slot(") && expr.EndsWith(")") {
 			let arg = UnquoteDirectiveArg(expr.Slice(5, expr.Len() - 1).Trim())
 			sb.Append(src.Slice(pos, start))
-			let token = "__TRAM_SAFE_SLOT_" + tokIdx.ToString() + "__"
-			tokIdx += 1
+			let tokIdx = slotValues.Len()
 			let htmlVal = match slots.Get(arg) {
 				.Some(sh) => sh.AsString()
 				.None => ""
 			}
-			tokenMap.Set(token, htmlVal)
-			sb.Append(token)
+			slotValues.Push(htmlVal)
+			sb.Append(slotPrefix)
+			sb.AppendI64(tokIdx)
+			sb.Append("__")
 			pos = end + 2
 		} else {
 			sb.Append(src.Slice(pos, end + 2))
@@ -619,32 +630,40 @@ fun ReplaceSlotCallsWithTokens(src: String, slots: Map[String, SafeHtml], tokenM
 	sb.Build()
 }
 
-fun InjectSlotTokens(rendered: String, tokenMap: Map[String, String]) -> String {
-	var cur = rendered
-	for tok in tokenMap.Keys() {
-		if let .Some(val) = tokenMap.Get(tok) {
-			cur = ReplaceAllPlain(cur, tok, val)
-		}
+/// Replaces CSPRNG-prefixed slot tokens in a single forward pass so injected HTML is never re-scanned.
+fun InjectSlotTokensSinglePass(rendered: String, slotPrefix: String, slotValues: List[String]) -> String {
+	if slotValues.Len() == 0 {
+		return rendered
 	}
-	cur
-}
-
-fun ReplaceAllPlain(src: String, needle: String, repl: String) -> String {
-	if needle.Len() == 0 {
-		return src
-	}
-	let sb = StringBuilder.WithCapacity(src.Len() + repl.Len())
+	let sb = StringBuilder.WithCapacity(rendered.Len() + 64)
 	var pos: I64 = 0
-	let n = src.Len()
+	let n = rendered.Len()
+	let pLen = slotPrefix.Len()
 	for pos < n {
-		let idx = FindSubstr(src, needle, pos)
-		if idx < 0 {
-			sb.Append(src.Slice(pos, n))
+		let start = FindSubstr(rendered, slotPrefix, pos)
+		if start < 0 {
+			sb.Append(rendered.Slice(pos, n))
 			break
 		}
-		sb.Append(src.Slice(pos, idx))
-		sb.Append(repl)
-		pos = idx + needle.Len()
+		let numStart = start + pLen
+		let end = FindSubstr(rendered, "__", numStart)
+		if end < 0 {
+			sb.Append(rendered.Slice(pos, n))
+			break
+		}
+		sb.Append(rendered.Slice(pos, start))
+		let idxStr = rendered.Slice(numStart, end)
+		var replaced = false
+		if let .Ok(idx) = ParseI64Strict(idxStr) {
+			if idx >= 0 && idx < slotValues.Len() {
+				sb.Append(slotValues[idx])
+				replaced = true
+			}
+		}
+		if !replaced {
+			sb.Append(rendered.Slice(start, end + 2))
+		}
+		pos = end + 2
 	}
 	sb.Build()
 }

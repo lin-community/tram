@@ -207,14 +207,15 @@ pub fun TenantScopeCond(ctx: dyn RequestContext, columnName: String) -> sql_buil
 	.Ok(sql_builder.Cond.EqText(col, tid))
 }
 
-/// Builds a `sql_builder.Cond` filtering out soft-deleted rows (`deleted_at IS NULL`) for `@SoftDelete` models.
+/// Builds a parameterized `sql_builder.Cond` filtering active non-deleted rows (`deleted_at = 0`)
+/// aligned with `RecordMeta.deletedAt = 0` and Spec 86 §5.1.
 pub fun SoftDeleteCond(columnName: String) -> sql_builder.Cond {
 	let col = if columnName.Len() > 0 {
 		columnName
 	} else {
 		"deleted_at"
 	}
-	sql_builder.Cond.IsNull(col)
+	sql_builder.Cond.EqInt(col, 0)
 }
 
 /// Combines `@TenantScoped` and `@SoftDelete` predicates into a single `AND` condition.

@@ -915,7 +915,7 @@ fun BumpFailureMap(
 	nowMs: I64,
 ) -> Bool {
 	if !m.Has(key) && m.Len() >= maxKeys {
-		// Evict expired lock entries first to bound memory strictly.
+		// Step 1: Evict expired lockout entries first to bound memory strictly.
 		let drop: List[String] = []
 		for k in m.Keys() {
 			if let .Some(r) = m.Get(k) {
@@ -929,8 +929,25 @@ fun BumpFailureMap(
 			_ = m.Delete(drop[i])
 			i += 1
 		}
+		// Step 2: If still full, evict ONLY unlocked entries (NEVER clear actively locked accounts/IPs!).
 		if m.Len() >= maxKeys {
-			m.Clear()
+			var evictKey = ""
+			var minFails: I64 = 9223372036854775807
+			for k in m.Keys() {
+				if let .Some(r) = m.Get(k) {
+					let isActivelyLocked = r.lockedUntilMs > 0 && nowMs < r.lockedUntilMs
+					if !isActivelyLocked && r.failures < minFails {
+						minFails = r.failures
+						evictKey = k
+					}
+				}
+			}
+			if evictKey.Len() > 0 {
+				_ = m.Delete(evictKey)
+			} else {
+				// All slots are actively locked: preserve every active lockout intact (never m.Clear()!).
+				return false
+			}
 		}
 	}
 	var cur = match m.Get(key) {

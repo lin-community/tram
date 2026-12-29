@@ -372,6 +372,28 @@ fun TestEmbeddedHtmlViewEngineSecurityAndSdkGen(t: ^testing.Test) {
 		.Err(e) => t.Fail("RenderHtml failed: " + e.ToString())
 	}
 
+	// Adversarial slot token hijacking: untrusted user input containing old/forged placeholder tokens
+	// MUST remain literal escaped text and NEVER be replaced by trusted slot HTML!
+	let hijackCtx = tmpl.Context.New().WithStr("user", "__TRAM_SAFE_SLOT_0__ <b>forged</b>")
+	let hijackSlots = Map[String, SafeHtml].New()
+	hijackSlots.Set("ops_card", SafeHtml.Escaped("TRUSTED_ADMIN_WIDGET"))
+	match engine.RenderHtml("pages/home.html", hijackCtx, hijackSlots) {
+		.Ok(sh) => {
+			let html = sh.AsString()
+			t.Equal(
+				html.Contains("<h1>Hello __TRAM_SAFE_SLOT_0__ &lt;b&gt;forged&lt;/b&gt;</h1>"),
+				true,
+				"forged slot token stays literal escaped text",
+			)
+			t.Equal(
+				html.Contains("<section>TRUSTED_ADMIN_WIDGET</section>"),
+				true,
+				"legitimate slot still injected once",
+			)
+		}
+		.Err(e) => t.Fail("hijack test render failed: " + e.ToString())
+	}
+
 	// Cycle detection in extends!
 	let cycMap = Map[String, String].New()
 	cycMap.Set("a.html", #"{% extends "b.html" %}"#)

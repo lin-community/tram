@@ -247,8 +247,17 @@ fun TestSecurity02_TenantIdorPolicyThreeOfficerAndTram001(t: ^testing.Test) {
 		}
 	}
 	t.Equal(built.sql.Contains("tenant_id") && built.sql.Contains("$1"), true, "tenant predicate parameterized")
-	t.Equal(built.sql.Contains("deleted_at") && built.sql.Contains("IS NULL"), true, "soft-delete predicate attached")
-	t.Equal(built.params.Len(), 1, "tenant_id passed as bound parameter, never interpolated")
+	t.Equal(
+		built.sql.Contains("deleted_at") && built.sql.Contains("$2"),
+		true,
+		"soft-delete deleted_at = 0 parameterized",
+	)
+	t.Equal(built.sql.Contains("IS NULL"), false, "deleted_at uses = 0, never IS NULL")
+	t.Equal(built.params.Len(), 2, "tenant_id and deleted_at=0 passed as bound parameters")
+	match built.params[1] {
+		.Int(v) => t.Equal(v, 0, "deleted_at bound parameter is 0")
+		_ => t.Fail("expected Int(0) parameter for deleted_at")
+	}
 }
 
 @Test

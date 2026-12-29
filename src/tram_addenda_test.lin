@@ -394,4 +394,80 @@ fun TestAddendum_FourChannelLoggingRedactionAndCrlfNeutralization(t: ^testing.Te
 		.Err(e) => t.Fail("sql NDJSON must parse as valid JSON: " + e.ToString())
 	}
 	t.Equal(logger.CapturedRecords().Len(), 3, "3 channel records captured")
+
+	// 5. Hot-reloadable per-module level filtering via SetModuleLevel().
+	let debugSuppressed = logger.LogApp(
+		.Some(ctx),
+		"orders",
+		log.Level.Debug,
+		"hidden at info",
+		Map[String, String].New(),
+	)
+	t.Equal(debugSuppressed, "", "Debug suppressed by default info level")
+	match logger.SetModuleLevel("orders", "debug") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let debugAllowed = logger.LogApp(
+		.Some(ctx),
+		"orders",
+		log.Level.Debug,
+		"visible after hot-reload",
+		Map[String, String].New(),
+	)
+	t.Equal(
+		debugAllowed.Contains("visible after hot-reload"),
+		true,
+		"SetModuleLevel('orders', 'debug') enables Debug immediately",
+	)
+	let otherStillSuppressed = logger.LogApp(
+		.Some(ctx),
+		"auth",
+		log.Level.Debug,
+		"auth stays info",
+		Map[String, String].New(),
+	)
+	t.Equal(otherStillSuppressed, "", "other modules remain governed by default info level")
+	match logger.SetModuleLevel("orders", "error") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let warnSuppressed = logger.LogApp(
+		.Some(ctx),
+		"orders",
+		log.Level.Warn,
+		"warn suppressed at error",
+		Map[String, String].New(),
+	)
+	t.Equal(warnSuppressed, "", "SetModuleLevel('orders', 'error') suppresses Warn")
+	t.Equal(logger.CapturedRecords().Len(), 4, "only enabled module records captured")
+}
+
+@Test
+fun TestBounceRegressions_LockoutFloodAndSlotHijackBlocked(t: ^testing.Test) {
+	// 1. Lockout flood attack: flooding maxKeys fake accounts MUST NEVER evict an actively locked account/IP!
+	let lockout = match LoginLockoutGuard.New(3, 600000, 4) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = lockout.RecordFailureAt("victim", "203.0.113.99", 1000)
+	_ = lockout.RecordFailureAt("victim", "203.0.113.99", 1001)
+	_ = lockout.RecordFailureAt("victim", "203.0.113.99", 1002)
+	// Flood with 20 bogus accounts/IPs (5x maxKeys=4).
+	var k: I64 = 0
+	for k < 20 {
+		_ = lockout.RecordFailureAt("flood_" + k.ToString(), "198.51.100." + (k + 1).ToString(), 2000 + k)
+		k += 1
+	}
+	match lockout.CheckAllowedAt("victim", "192.0.2.1", 5000) {
+		.Ok(_) => t.Fail("actively locked account must NEVER be cleared by maxKeys flood")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "locked account survived flood intact")
+	}
+	match lockout.CheckAllowedAt("other_user", "203.0.113.99", 5000) {
+		.Ok(_) => t.Fail("actively locked IP must NEVER be cleared by maxKeys flood")
+		.Err(e) => t.Equal(e.kind, TramErrorKind.TooManyRequests, "locked IP survived flood intact")
+	}
 }

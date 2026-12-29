@@ -325,8 +325,25 @@ def TramLogger {
 		line
 	}
 
-	/// Emits a structured application log record on the `app` channel with automatic secret redaction
-	/// and `RequestContext` (`trace_id`, `tenant_id`, `subject_id`, `platform`) injection.
+	/// Returns the effective minimum log level for `moduleName` (honoring hot-reloaded `moduleLevels`).
+	pub fun EffectiveLevel(self, moduleName: String) -> log.Level {
+		let lock = self.lock
+		LockTram(lock)
+		let raw = match (*self.state).config.moduleLevels.Get(moduleName) {
+			.Some(lvl) => lvl
+			.None => (*self.state).config.level
+		}
+		UnlockTram(lock)
+		match log.Level.Parse(raw) {
+			.Ok(l) => l
+			.Err(_) => log.Level.Info
+		}
+	}
+
+	/// Emits a structured application log record on the `app` channel with automatic secret redaction,
+	/// hot-reloadable per-module level filtering, and `RequestContext` injection.
+	///
+	/// Returns `""` when `level` is below the effective minimum level for `moduleName`.
 	pub fun LogApp(
 		self,
 		ctx: ?dyn RequestContext,
@@ -335,6 +352,10 @@ def TramLogger {
 		msg: String,
 		fields: Map[String, String],
 	) -> String {
+		let minLevel = self.EffectiveLevel(moduleName)
+		if level.Rank() < minLevel.Rank() {
+			return ""
+		}
 		let safeMsg = SanitizeLogValue(msg)
 		let sb = StringBuilder.WithCapacity(256)
 		sb.Append(#"{"channel":"app","level":"#)
