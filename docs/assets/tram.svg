@@ -1,8 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 36" fill="none">
-  <rect x="3" y="4" width="34" height="23" rx="6" fill="currentColor" opacity="0.12" stroke="currentColor" stroke-width="2.4"/>
-  <rect x="8" y="9" width="24" height="10" rx="2.5" stroke="currentColor" stroke-width="2"/>
-  <circle cx="12" cy="23" r="1.8" fill="currentColor"/>
-  <circle cx="28" cy="23" r="1.8" fill="currentColor"/>
-  <path d="M11 27l-3.5 5M29 27l3.5 5M12 31h16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-  <path d="M16 4V2h8v2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
+  <defs>
+    <linearGradient id="tramBg" x1="4" y1="2" x2="36" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="55%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+    <linearGradient id="tramGlass" x1="10" y1="10" x2="30" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.88"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="36" height="36" rx="10" fill="url(#tramBg)"/>
+  <path d="M15.5 7.5h9M20 7.5v2.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  <rect x="9.5" y="10" width="21" height="17" rx="4.5" stroke="#ffffff" stroke-width="2.1" fill="#ffffff" fill-opacity="0.12"/>
+  <rect x="12.5" y="13" width="15" height="7" rx="2" fill="url(#tramGlass)"/>
+  <circle cx="14.5" cy="23.5" r="1.6" fill="#34d399"/>
+  <circle cx="25.5" cy="23.5" r="1.6" fill="#38bdf8"/>
+  <path d="M14.5 27l-3.5 5.5M25.5 27l3.5 5.5M12.5 31h15" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>
 </svg>
